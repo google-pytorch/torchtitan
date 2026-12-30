@@ -102,6 +102,18 @@ def parallelize_deepseekv3(
     compile_config = local_compile if local_compile is not None else LocalCompileConfig()
   effective_ac = activation_remat if activation_remat is not None else ac_config
   compile_enabled = bool(getattr(compile_config, "enable", False))
+  # Imported here: the deepseek_v32 package imports this one.
+  from torchtitan.experiments.tpu.deepseek_v32.model import IndexerLoss  # pylint: disable=g-import-not-at-top
+
+  if parallelism_context.tp_enabled and any(
+      isinstance(m, IndexerLoss) for m in model.modules()
+  ):
+    # Its KL target sums MLA's attention over all heads, and a TP rank holds
+    # only n_heads / tp of them (colwise wq_b / wkv_b).
+    raise NotImplementedError(
+        "DeepSeek-V3.2's indexer_loss does not support tensor parallelism; "
+        "set parallelism.tensor_parallel_degree=1 or indexer_loss=None."
+    )
   effective_compile_config = compile_config
   if tpu_compile_mode in ("fullgraph", "aot_fx_trace") and compile_enabled:
     effective_compile_config = dataclasses.replace(compile_config, enable=False)

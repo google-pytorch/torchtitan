@@ -34,6 +34,7 @@ from torchtitan.components.data.packing import FirstFitPackingConfig
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.components.data.text_datasets import ChatProcessor
+from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa
 from torchtitan.experiments.graph_trainer.llama3.model import (
     GraphTrainerLlama3Model,
 )
@@ -118,7 +119,10 @@ def llama3_debugmodel() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model=model_registry("debugmodel", attn_backend="sdpa"),
+      # No Splash patch: the SDPA itself must mask the packed documents.
+      model=use_packed_document_sdpa(
+          model_registry("debugmodel", attn_backend="sdpa")
+      ),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -178,7 +182,8 @@ def llama3_1b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model=model_registry("1B", attn_backend="sdpa"),
+      # No Splash patch: the SDPA itself must mask the packed documents.
+      model=use_packed_document_sdpa(model_registry("1B", attn_backend="sdpa")),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4),
           lr_scheduler=LRSchedulersContainer.Config(

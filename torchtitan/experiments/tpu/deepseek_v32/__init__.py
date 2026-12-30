@@ -13,7 +13,7 @@ import copy
 
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 import torchtitan.models.common as common_models
-import torchtitan.models.deepseek_v3 as deepseek_v3_models
+import torchtitan.models.deepseek_v3.flavors as deepseek_v3_models
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.deepseek_v32.model import (
     INDEXER_HEAD_DIM,
@@ -21,16 +21,23 @@ from torchtitan.experiments.tpu.deepseek_v32.model import (
     INDEXER_TOPK,
     DeepSeekV32Attention,
     Indexer,
+    IndexerLoss,
     SparseAttention,
     ThresholdSearch,
 )
-from torchtitan.models.common.linear import HiMidLoLinear, Linear
+from torchtitan.experiments.tpu.components.attention import ScaledDotProductInnerAttention
+from torchtitan.experiments.tpu.muse_glimmer.attention import (
+    SlidingWindowScaledDotProductInnerAttention,
+)
+from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 from torchtitan.models.deepseek_v3.flavors import _LINEAR_INIT, _NORM_INIT
 
 __all__ = [
     "DeepSeekV32Attention",
+    "IndexerLoss",
     "deepseekv32_configs",
     "indexer_attention",
     "with_indexer",
@@ -55,6 +62,7 @@ def indexer_attention(
     topk: int = INDEXER_TOPK,
     threshold_search: ThresholdSearch = "sort",
     sparse_attention: SparseAttention = "reference",
+    indexer_loss: IndexerLoss.Config | None = None,
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
 
@@ -92,9 +100,18 @@ def indexer_attention(
       topk=topk,
       threshold_search=threshold_search,
   )
+  inner_attention = attention.inner_attention
+  if type(inner_attention) is ScaledDotProductInnerAttention.Config:
+    # Plain ScaledDotProductInnerAttention ignores positions/segment_ids on the
+    # short-sequence (S <= topk) reference fallback; swap for the packed-document-
+    # aware subclass (window_size=None), which Splash/Tokamax patches still match.
+    inner_attention = derive(
+        inner_attention, SlidingWindowScaledDotProductInnerAttention.Config
+    )
   return derive(
-      attention, DeepSeekV32Attention.Config, indexer=indexer,
-      sparse_attention=sparse_attention,
+      attention, DeepSeekV32Attention.Config, inner_attention=inner_attention,
+      indexer=indexer, sparse_attention=sparse_attention,
+      indexer_loss=indexer_loss,
   )
 
 
@@ -106,7 +123,8 @@ def with_indexer(
   Args:
     model: A DeepSeek-V3 model config with ``q_lora_rank > 0``; changed in place.
     **indexer_kwargs: ``num_index_heads``, ``index_head_dim``, ``topk``,
-      ``threshold_search``, ``sparse_attention`` of ``indexer_attention``.
+      ``threshold_search``, ``sparse_attention``, ``indexer_loss`` of
+      ``indexer_attention``.
 
   Returns:
     ``model``.

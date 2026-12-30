@@ -7,6 +7,8 @@ sequences, the masked attention math, and the gradient barrier.
 """
 
 import dataclasses
+import types
+from types import SimpleNamespace
 
 from absl.testing import absltest
 import torch
@@ -14,8 +16,18 @@ import torch.nn.functional as F
 import torchtitan.experiments.tpu.deepseek_v3 as deepseek_v3_tpu
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 import torchtitan.experiments.tpu.deepseek_v32 as deepseek_v32_tpu
+from torchtitan.experiments.graph_trainer.common_utils import (
+    annotate_module_fqns,
+)
+from torchtitan.experiments.tpu.components.unflatten_shim import (
+    set_unflatten_seq_len,
+)
+from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import (
+    parallelize_deepseekv3,
+)
 from torchtitan.experiments.tpu.deepseek_v32.model import (
     DeepSeekV32Attention,
+    IndexerLoss,
     _kth_largest,
     _order_key,
     allowed_keys,
@@ -25,6 +37,7 @@ from torchtitan.experiments.tpu.deepseek_v32.model import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
+from torchtitan.models.common.aux_loss import AuxLoss, _zero_aux_losses
 from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 
 
@@ -32,6 +45,15 @@ def _build(config):
   module = config.build()
   module.init_states(buffer_device=torch.device("cpu"))
   return module
+
+
+def _unchunked_kl(score, q, k, scale, keys):
+  """``IndexerLoss.per_query_sum`` over all queries at once, as first written."""
+  logits = torch.einsum("bthd,bshd->bhts", q, k).float() * scale
+  target = logits.masked_fill(~keys[:, None], float("-inf")).softmax(-1).sum(1)
+  target = target / (target.sum(-1, keepdim=True) + 1e-8)
+  prediction = score.float().masked_fill(~keys, float("-inf")).softmax(-1)
+  return (target * ((target + 1e-8).log() - (prediction + 1e-8).log())).sum()
 
 
 class DeepSeekV32IndexerTest(absltest.TestCase):
@@ -220,6 +242,151 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     x = torch.randn(self.topk, self.attention.dim)
     torch.testing.assert_close(self.attention(x, None), v3(x, None))
 
+  def test_short_sequence_packed_documents_do_not_leak(self):
+    # When seq_len <= topk on the reference path, packed sequences passing
+    # segment_ids or resetting positions must still isolate documents (matching
+    # the sparse S > topk path).
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    segment_ids = torch.zeros(seq_len, dtype=torch.int32)
+    segment_ids[half:] = 1
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    for label, kwargs in (
+        ("segment_ids", {"segment_ids": segment_ids}),
+        ("positions", {"positions": positions}),
+    ):
+      with self.subTest(mode=label):
+        out = self.attention(x, None, **kwargs)
+        out_perturbed = self.attention(x_perturbed, None, **kwargs)
+        torch.testing.assert_close(
+            out[half:], out_perturbed[half:], rtol=0, atol=0
+        )
+        self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+        if label == "positions":
+          torch.testing.assert_close(out[half:], self.attention(x[half:], None))
+
+  def test_short_sequence_simple_fsdp_subclass_isolates_packed_documents(self):
+    # SimpleFSDP rewrites module.__class__ without overriding forward
+    # (simple_fsdp.py:238); packed-document masking must still hold.
+    inner_cls = type(self.attention.inner_attention)
+    self.attention.inner_attention.__class__ = type(
+        f"SimpleFSDP{inner_cls.__name__}_0",
+        (inner_cls,),
+        {},
+    )
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    out = self.attention(x, None, positions=positions)
+    out_perturbed = self.attention(x_perturbed, None, positions=positions)
+    torch.testing.assert_close(out[half:], out_perturbed[half:], rtol=0, atol=0)
+    self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+
+  def test_short_sequence_instance_patched_forward_is_not_bypassed(self):
+    # Kernels like use_tokamax_splash_attention_patch bind a new forward on the
+    # inner_attention instance without changing its class; do not bypass them.
+    called = []
+    orig_forward = self.attention.inner_attention.forward
+
+    def patched_forward(module, q, k, v, **kwargs):
+      called.append((kwargs.get("positions"), kwargs.get("segment_ids")))
+      return orig_forward(q, k, v, **kwargs)
+
+    self.attention.inner_attention.forward = types.MethodType(
+        patched_forward, self.attention.inner_attention
+    )
+    seq_len = self.topk
+    x = torch.randn(seq_len, self.attention.dim)
+    positions = torch.arange(seq_len, dtype=torch.int32)
+    self.attention(x, None, positions=positions)
+    self.assertLen(called, 1)
+    self.assertIs(called[0][0], positions)
+
+  def test_short_sequence_batched_unflatten_isolates_packed_documents(self):
+    # Two folded sequences of length topk (total tokens > topk, sparse=False):
+    # _split_sequences must reshape into [2, topk, ...] and isolate documents.
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(2 * seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    one_row_pos = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    positions = torch.cat([one_row_pos, one_row_pos])
+    with set_unflatten_seq_len(seq_len):
+      out = self.attention(x, None, positions=positions)
+      out_perturbed = self.attention(x_perturbed, None, positions=positions)
+    # Doc 1 of sequence 0 and all of sequence 1 are unaffected by doc 0 of seq 0.
+    torch.testing.assert_close(out[half:], out_perturbed[half:], rtol=0, atol=0)
+    self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+
+  def test_short_sequence_packed_documents_fullgraph_compile(self):
+    # Confirm the unpatched-SDPA guard traces cleanly under fullgraph=True and
+    # takes the masked path (rather than silently falling through to plain SDPA).
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    compiled = torch.compile(self.attention, backend="aot_eager", fullgraph=True)
+    with torch.no_grad():
+      eager_out = self.attention(x, None, positions=positions)
+      compiled_out = compiled(x, None, positions=positions)
+    torch.testing.assert_close(compiled_out, eager_out)
+
+  def test_short_sequence_annotate_module_fqns_isolates_packed_documents(self):
+    # GraphTrainer's annotate_module_fqns wraps submodule.forward with
+    # annotate_fn (preserving __wrapped__); unpatched SDPA must still isolate
+    # packed documents in both eager and fullgraph=True compile, while a
+    # patched kernel wrapped by annotate_module_fqns must still be called.
+    seq_len = self.topk
+    half = seq_len // 2
+    x = torch.randn(seq_len, self.attention.dim)
+    x_perturbed = x.clone()
+    x_perturbed[:half] += 5.0
+    positions = torch.cat(
+        [torch.arange(half, dtype=torch.int32), torch.arange(half, dtype=torch.int32)]
+    )
+    annotate_module_fqns(self.attention)
+    compiled = torch.compile(self.attention, backend="aot_eager", fullgraph=True)
+    with torch.no_grad():
+      out = self.attention(x, None, positions=positions)
+      out_perturbed = self.attention(x_perturbed, None, positions=positions)
+      compiled_out = compiled(x, None, positions=positions)
+    torch.testing.assert_close(out[half:], out_perturbed[half:], rtol=0, atol=0)
+    self.assertFalse(torch.allclose(out[:half], out_perturbed[:half]))
+    torch.testing.assert_close(compiled_out, out)
+
+    # Instance-patched forward wrapped by annotate_module_fqns is not bypassed.
+    patched = _build(self.attention_config)
+    called = []
+    orig_forward = patched.inner_attention.forward
+
+    def patched_forward(module, q, k, v, **kwargs):
+      called.append(kwargs.get("positions"))
+      return orig_forward(q, k, v, **kwargs)
+
+    patched.inner_attention.forward = types.MethodType(
+        patched_forward, patched.inner_attention
+    )
+    annotate_module_fqns(patched)
+    with torch.no_grad():
+      patched(x, None, positions=positions)
+    self.assertLen(called, 1)
+    self.assertIs(called[0], positions)
+
   def test_long_sequence_uses_the_mask(self):
     # Same weights, a sequence past topk: the output differs from full causal
     # attention for queries that drop keys, and matches it for those that keep all.
@@ -242,6 +409,179 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
           torch.testing.assert_close(param.grad, torch.zeros_like(param))
         else:
           self.assertIsNotNone(param.grad, name)
+
+  def _with_loss(
+      self, sparse: bool, log_metric: bool = True
+  ) -> DeepSeekV32Attention:
+    config = dataclasses.replace(
+        self.attention_config,
+        indexer_loss=IndexerLoss.Config(
+            coeff=1.0, sparse=sparse, log_metric=log_metric
+        ),
+    )
+    attention = _build(config)
+    attention.load_state_dict(self.attention.state_dict())
+    return attention
+
+  def test_kl_is_zero_when_the_indexer_matches_attention(self):
+    batch, seq_len, heads, head_dim, scale = 1, 24, 4, 16, 0.25
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, heads, head_dim)
+    allowed = allowed_keys(seq_len, None, q.device)
+    logits = torch.einsum("bthd,bshd->bhts", q, k) * scale
+    target = logits.masked_fill(~allowed[:, None], float("-inf")).softmax(-1).sum(1)
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1.0))
+    matched = loss.per_query_sum(target.log(), q, k, scale, allowed, allowed)
+    unmatched = loss.per_query_sum(
+        torch.randn(batch, seq_len, seq_len), q, k, scale, allowed, allowed
+    )
+    self.assertLess(matched.abs().item(), 1e-4)
+    self.assertGreater(unmatched.item(), 0.1)
+
+  def test_kl_matches_the_unchunked_formula(self):
+    # Past two query chunks (the last one partial) and two documents, so the
+    # chunking, the document mask, and both stages' key sets all count.
+    batch, seq_len, heads, head_dim, scale = 1, 296, 2, 8, 0.3
+    segment_ids = torch.zeros(batch, seq_len, dtype=torch.int32)
+    segment_ids[:, 100:] = 1
+    allowed = allowed_keys(seq_len, segment_ids, torch.device("cpu"))
+    score = torch.randn(batch, seq_len, seq_len)
+    topk_mask = self.attention.indexer.topk_mask(score, allowed)
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, heads, head_dim)
+    for sparse, keys in ((False, allowed), (True, topk_mask)):
+      loss = IndexerLoss(IndexerLoss.Config(coeff=1.0, sparse=sparse))
+      with self.subTest(sparse=sparse):
+        torch.testing.assert_close(
+            loss.per_query_sum(score, q, k, scale, allowed, topk_mask),
+            _unchunked_kl(score, q, k, scale, keys),
+        )
+
+  def test_kl_takes_the_kernels_topk_lse(self):
+    # The MLA kernel's lse (over each query's top-k keys) replaces the sparse
+    # stage's softmax normalization; the dense stage ignores it.
+    batch, seq_len, heads, head_dim, scale = 1, 3 * self.topk, 2, 8, 0.3
+    allowed = allowed_keys(seq_len, None, torch.device("cpu"))
+    score = torch.randn(batch, seq_len, seq_len)
+    topk_mask = self.attention.indexer.topk_mask(score, allowed)
+    q = torch.randn(batch, seq_len, heads, head_dim)
+    k = torch.randn(batch, seq_len, heads, head_dim)
+    logits = torch.einsum("bthd,bshd->bhts", q, k) * scale
+    topk_lse = logits.masked_fill(~topk_mask[:, None], float("-inf")).logsumexp(-1)
+    for sparse in (False, True):
+      loss = IndexerLoss(IndexerLoss.Config(coeff=1.0, sparse=sparse))
+      with self.subTest(sparse=sparse):
+        torch.testing.assert_close(
+            loss.per_query_sum(
+                score, q, k, scale, allowed, topk_mask, topk_lse[:, :, None]
+            ),
+            loss.per_query_sum(score, q, k, scale, allowed, topk_mask),
+        )
+
+  def test_kl_bf16_with_fp32_topk_lse_computes_fp32_logits(self):
+    # The MLA Splash kernel computes topk_lse from FP32-accumulated logits.
+    # IndexerLoss._chunk_sum must widen BF16 q/k to FP32 before einsum so
+    # (logits - lse).exp() does not drift from the FP32 partition function.
+    batch, seq_len, heads, head_dim = 1, 3 * self.topk, 4, 192
+    scale = head_dim ** -0.5
+    allowed = allowed_keys(seq_len, None, torch.device("cpu"))
+    score = torch.randn(batch, seq_len, seq_len)
+    topk_mask = self.attention.indexer.topk_mask(score, allowed)
+    q = (torch.randn(batch, seq_len, heads, head_dim) * 1.5).bfloat16()
+    k = (torch.randn(batch, seq_len, heads, head_dim) * 1.5).bfloat16()
+    fp32_logits = (
+        torch.einsum("bthd,bshd->bhts", q.float(), k.float()) * scale
+    )
+    topk_lse = fp32_logits.masked_fill(
+        ~topk_mask[:, None], float("-inf")
+    ).logsumexp(-1)
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1.0, sparse=True))
+    got = loss.per_query_sum(
+        score, q, k, scale, allowed, topk_mask, topk_lse[:, :, None]
+    )
+    want = loss.per_query_sum(
+        score, q.float(), k.float(), scale, allowed, topk_mask,
+        topk_lse[:, :, None],
+    )
+    torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+
+  def test_indexer_loss_trains_only_the_indexer(self):
+    seq_len = 3 * self.topk
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    # Class state: later tests must not inherit this step's denominator.
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    x = torch.randn(seq_len, self.attention.dim)
+    for sparse in (False, True):
+      with_loss = self._with_loss(sparse)
+      x_with = x.clone().requires_grad_()
+      with_loss(x_with, None).square().mean().backward()
+      x_without = x.clone().requires_grad_()
+      self.attention.zero_grad()
+      self.attention(x_without, None).square().mean().backward()
+      # Same gradient into the layer input and MLA weights; the indexer gets one.
+      torch.testing.assert_close(x_with.grad, x_without.grad)
+      torch.testing.assert_close(
+          with_loss.wkv_b.weight.grad, self.attention.wkv_b.weight.grad
+      )
+      for name, param in with_loss.indexer.named_parameters():
+        self.assertGreater(param.grad.abs().sum().item(), 0.0, f"{sparse=} {name}")
+
+  def test_unlogged_indexer_loss_gives_the_same_gradients(self):
+    # log_metric=False keeps no buffer (so scan accepts it) and no metric
+    # group, and still trains the indexer exactly as the logged loss does.
+    seq_len = 3 * self.topk
+    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    self.addCleanup(AuxLoss.set_step_denominator, None)
+    x = torch.randn(seq_len, self.attention.dim)
+    groups_before = dict(AuxLoss._group_counts)
+    unlogged = self._with_loss(sparse=True, log_metric=False)
+    self.assertEqual(dict(AuxLoss._group_counts), groups_before)
+    self.assertNotIn("instance_acc", unlogged.indexer_loss._buffers)
+    logged = self._with_loss(sparse=True)
+    for attention in (logged, unlogged):
+      attention(x, None).square().mean().backward()
+    for name, param in logged.named_parameters():
+      torch.testing.assert_close(
+          unlogged.get_parameter(name).grad, param.grad, rtol=0, atol=0,
+          msg=name,
+      )
+    # The DeepSeek optimizer pre-hook reads instance_acc on every AuxLoss.
+    _zero_aux_losses([unlogged])
+    self.assertEqual(unlogged.indexer_loss.instance_acc.item(), 0.0)
+
+  def test_eval_skips_the_indexer_loss(self):
+    # Validation and forward-only traces run in eval mode with no step
+    # denominator set; the loss must neither raise nor add to the metric.
+    self.assertIsNone(AuxLoss._step_denominator)
+    attention = self._with_loss(sparse=True).eval()
+    attention(torch.randn(3 * self.topk, attention.dim), None)
+    self.assertEqual(attention.indexer_loss.instance_acc.item(), 0.0)
+
+  def test_short_sequence_warns_that_the_indexer_loss_is_off(self):
+    # Up to topk keys the layer runs as V3, with no indexer and no KL
+    # (MaxText attention_mla.py:378-381 also gives the indexer no gradient).
+    attention = self._with_loss(sparse=False)
+    with self.assertWarnsRegex(UserWarning, "indexer_loss"):
+      attention(torch.randn(self.topk, attention.dim), None)
+
+  def test_indexer_loss_refuses_tensor_parallel(self):
+    # Under TP each rank holds n_heads / tp MLA heads, so the KL target would
+    # sum a different subset of heads on each rank.
+    with self.assertRaisesRegex(
+        NotImplementedError, "indexer_loss.*tensor_parallel_degree"
+    ):
+      parallelize_deepseekv3(
+          self._with_loss(sparse=True),
+          parallelism_context=SimpleNamespace(tp_enabled=True),
+          training=None, parallelism=None, compile_config=None,
+          ac_config=None, dump_folder="",
+      )
+
+  def test_indexer_loss_metric_name_survives_a_renamed_subclass(self):
+    loss = IndexerLoss(IndexerLoss.Config(coeff=1.0))
+    # What SimpleFSDP does to every wrapped module (simple_fsdp.py:238).
+    loss.__class__ = type("SimpleFSDPIndexerLoss_0", (IndexerLoss,), {})
+    self.assertEqual(loss.metric_name, "indexer_loss")
 
   def test_requires_query_latent(self):
     v3_config = deepseek_v3_tpu.deepseekv3_configs["testmodel_moe"].layers[0].attention

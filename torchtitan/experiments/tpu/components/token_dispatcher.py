@@ -29,7 +29,7 @@ bounds on each).
 from dataclasses import dataclass, replace
 import logging
 import math
-from typing import Any, Literal, get_args
+from typing import Any, Literal, NamedTuple, get_args
 import weakref
 
 import spmd_types as spmd
@@ -184,17 +184,249 @@ def _ep_reduce_scatter_sum_impl(
   )
 
 
+def ep_all_gather_fp8_rows(
+    x: torch.Tensor,
+    ep_mesh,
+    pg,
+    *,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    rows_3d: bool = False,
+    pad_rows_to: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantizes each row of ``x [T, D]`` to FP8 and all-gathers it over EP.
+
+  Returns ``(q_all, scale_all)``: ``q_all`` is ``[ep * T, D]`` in
+  ``fp8_dtype``, or ``[ep * T, D // 128, 128]`` with ``rows_3d`` (the
+  Ring-of-Experts gather kernels' 3D token layout), and ``scale_all`` is FP32
+  ``[ep * T]``, with ``x[i] ~= q[i] * scale[i]`` (``quantize_tokens_rowwise``).
+  Half the bytes of a BF16 all-gather.
+
+  When ``rows_3d`` is True and ``pad_rows_to`` is set, dim 1 (``D // 128``) is
+  zero-padded up to a multiple of ``pad_rows_to`` before the all-gather (e.g.
+  ``56 -> 64`` for ``D = 7168``). Padding happens on ``x`` before quantization
+  so it stays free of FP8 zero-constant ops on TPU while leaving the per-row
+  absmax scale and unpadded elements bit-identical.
+
+  ``fp8_dtype`` is ``torch.float8_e4m3fn`` for tokens (the FP8 token
+  all-gather of ``ep_quantize_token_all_gather``) or ``torch.float8_e5m2``
+  for gradients, e.g. an EP all-gather of the combine's ``dY``. The rows stay
+  in their FP8 dtype end to end, so a kernel reading them needs no
+  ``s8 -> f8`` bitcast, which on TPU is a real copy. The scales travel as a
+  1D vector so their gather has no ``1 -> 128`` lane padding.
+
+  Not differentiable: runs under ``torch.no_grad`` and returns tensors that
+  do not require grad. A caller that needs a gradient for ``x`` routes it
+  separately (``_EpGradReduceScatterCarrier``).
+  """
+  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
+      quantize_tokens_rowwise,
+  )
+  # pylint: enable=g-import-not-at-top
+
+  if pad_rows_to is not None:
+    if isinstance(pad_rows_to, bool) or pad_rows_to <= 0:
+      raise ValueError(
+          f"pad_rows_to must be a positive int or None, got {pad_rows_to!r}"
+      )
+    if not rows_3d:
+      raise ValueError("pad_rows_to requires rows_3d=True")
+
+  num_tokens, hidden_dim = x.shape
+  with torch.no_grad():
+    x_q_in = x
+    padded_blocks = hidden_dim // 128
+    if rows_3d and pad_rows_to is not None:
+      rem = padded_blocks % pad_rows_to
+      if rem:
+        pad_blocks = pad_rows_to - rem
+        x_q_in = F.pad(x, (0, pad_blocks * 128))
+        padded_blocks += pad_blocks
+    q, scale = quantize_tokens_rowwise(x_q_in, fp8_dtype)
+    if rows_3d:
+      q = q.reshape(num_tokens, padded_blocks, 128)
+    q_all = _ep_all_gather_impl(q, ep_mesh, pg)
+    scale_all = _ep_all_gather_impl(scale, ep_mesh, pg)
+  return q_all, scale_all
+
+
+class RoEGatherBwdArgs(NamedTuple):
+  """Everything the FP8 token gather's backward has besides the gradient.
+
+  The window's routing tables (``roe_compute_routing``) and sizes that
+  ``ragged_gather_tc._roe_gather_bwd`` takes, in its argument order:
+  ``start_count_2`` (window start, routed count), the gather-reduce tables
+  ``src_rows`` / ``tokens`` / ``blocks``, ``num_indices`` (``cap``),
+  ``num_out_tokens`` (``G = ep * T``), ``top_k``, ``reduce_block_size``,
+  and ``out_3d`` (return ``[G, D // 128, 128]`` rather than ``[G, D]``).
+  """
+
+  start_count_2: torch.Tensor
+  src_rows: torch.Tensor
+  tokens: torch.Tensor
+  blocks: torch.Tensor
+  num_indices: int
+  num_out_tokens: int
+  top_k: int
+  reduce_block_size: int
+  out_3d: bool
+
+
+class RoEFp8TokenGather:
+  """How ``ep_quantize_token_all_gather`` moves FP8 tokens to the experts.
+
+  The FP8 Ring-of-Experts dispatch has two token steps, one per pipeline
+  stage, plus the backward of the second; each is a method here, so a
+  different wire format, gather kernel or custom backward can replace it
+  without editing the dispatcher: subclass, override, and pass an instance
+  via ``TpuAllToAllTokenDispatcher.Config.fp8_token_gather`` (or assign to
+  ``TpuAllToAllTokenDispatcher.fp8_token_gather``).
+
+  * ``all_gather`` (``dispatch_roe_ag``, collectives only) quantizes this
+    rank's tokens to e4m3 and all-gathers the wire rows and their scales.
+  * ``gather_rows`` (``dispatch_roe_gather``, TensorCore) gathers this rank's
+    routed rows out of the wire rows into the e4m3 rows the W1/W3 FP8 GEMM
+    reads, undoing any packing of the wire format on the way.
+  * ``gather_bwd`` (backward of that gather) turns the BF16 gradient of the
+    routed rows into the gathered token layout, which the EP reduce-scatter
+    then returns to each rank's tokens.
+
+  The default sends ``float8_e4m3fn`` rows (``ep_all_gather_fp8_rows``),
+  gathers them with ``ragged_gather_tc._roe_gather_fwd`` (still
+  ``float8_e4m3fn``) and reduces the gradient with ``_roe_gather_bwd``. A
+  wire that carries the e4m3 bytes packed into BF16 overrides ``all_gather``
+  to pack and ``gather_rows`` to gather and unpack (for example in one
+  kernel). The forward steps are not differentiable: the BF16 gradient
+  travels separately, through the carriers (``_EpGradReduceScatterCarrier``,
+  ``_RoEQuantizedSortGather``), and ``gather_bwd`` runs inside the latter's
+  backward.
+
+  Hand the GEMM ``float8_e4m3fn`` rows. int8-bitcast e4m3 still works (the
+  GEMM's ``_from_i8`` converts it), but on TPU that ``s8 -> f8``
+  bitcast-convert is a real copy of the rows. A custom autograd Function
+  that returns FP8 rows as non-differentiable outputs (as
+  ``_RoEQuantizedSortGather`` does) needs ``ctx.set_materialize_grads(False)``:
+  otherwise autograd builds FP8 zero gradients for them in backward, which
+  torch_tpu cannot.
+  """
+
+  def all_gather(
+      self,
+      x_TD: torch.Tensor,
+      ep_mesh,
+      pg,
+      *,
+      rows_3d: bool,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns ``(wire_all, scale_all_G)``: the gathered wire rows, any dtype
+    and shape with ``ep * T`` rows (by default ``float8_e4m3fn``), and FP32
+    ``[ep * T]`` per-token scales.
+
+    ``rows_3d`` is the dispatcher's token layout for 1-byte rows: send
+    ``[T, D // 128, 128]`` bytes rather than ``[T, D]``. Any wire format with
+    one byte per element can follow it (a BF16-packed wire as
+    ``[T, D // 256, 128]``): the 3D view tiles without padding for the same
+    ``D`` either way.
+    """
+    return ep_all_gather_fp8_rows(x_TD, ep_mesh, pg, rows_3d=rows_3d)
+
+  def gather_rows(
+      self,
+      wire_all: torch.Tensor,
+      token_ids_sorted_cap: torch.Tensor,
+      start_count_2: torch.Tensor,
+      *,
+      cap: int,
+      hidden_dim: int,
+      gather_block_size: int,
+      zero_pad_tail: bool,
+  ) -> torch.Tensor:
+    """Gathers ``all_gather``'s wire rows into ``[cap, hidden_dim]`` e4m3 rows.
+
+    Row ``i < start_count_2[1]`` is token ``token_ids_sorted_cap[i]``; later
+    rows are undefined unless ``zero_pad_tail`` (then zero). Returns
+    ``float8_e4m3fn`` rows, which the pre-quantized-LHS GEMM reads as they
+    are and the experts row-pad with ``pad_fp8_rows``. ``gather_block_size``
+    is the dispatcher's requested row block (``roe_gather_block_size``);
+    clamp it to what the kernel's VMEM allows for this wire format.
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        _roe_gather_fwd,
+        roe_gather_out_2d,
+        safe_gather_block_size,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    block = min(
+        safe_gather_block_size(
+            hidden_dim=hidden_dim,
+            itemsize=1,
+            requested_block_size=gather_block_size,
+            out_2d=roe_gather_out_2d(cap, 1, zero_pad_tail),
+        ),
+        cap,
+    )
+    return _roe_gather_fwd(
+        wire_all.contiguous(),
+        token_ids_sorted_cap,
+        start_count_2,
+        cap,
+        block,
+        zero_pad_tail,
+    )
+
+  def gather_bwd(
+      self,
+      grad_routed_RD: torch.Tensor,
+      args: RoEGatherBwdArgs,
+  ) -> torch.Tensor:
+    """Reduces the routed rows' gradient into the gathered token layout.
+
+    ``grad_routed_RD`` is the contiguous BF16 ``[cap, D]`` gradient of the
+    routed rows. It is not called when nothing downstream produced one (the
+    gather does not materialize zero gradients). Returns the
+    ``[G, D]`` (or ``[G, D // 128, 128]``) gradient of the all-gathered
+    tokens, reshaped to the carrier's shape and EP reduce-scattered.
+
+    Replace it to swap in a different gather-reduce kernel. A fused
+    token-order dX path that skips this reduce altogether would also need to
+    pass the token carrier to the experts and allow ``None`` here once that
+    wiring lands.
+    """
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        _roe_gather_bwd,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    return _roe_gather_bwd(
+        grad_routed_RD,
+        args.start_count_2,
+        args.src_rows,
+        args.tokens,
+        args.blocks,
+        args.num_indices,
+        args.num_out_tokens,
+        args.top_k,
+        args.reduce_block_size,
+        args.out_3d,
+    )
+
+
 class _RoEQuantizedSortGather(torch.autograd.Function):
   """FP8 RoE token gather in forward; BF16 gather-reduce in backward.
 
-  ``x_all_q`` (``float8_e4m3fn``) and ``x_all_scale_G`` (FP32) are
-  non-differentiable; the gathered rows stay ``float8_e4m3fn`` too. The routed
-  ``lhs_carrier`` (BF16 ``[cap, D]``) is a zero-stride expanded scalar, like
-  ``x_grad_carrier``: the pre-quantized-LHS FP8 grouped matmul never reads
-  it, so it needs no storage, and it carries BF16 ``dInput`` back into
-  ``_roe_gather_bwd``. The resulting gathered-layout gradient goes to
-  ``x_grad_carrier`` (from ``_EpGradReduceScatterCarrier``), whose backward
-  runs the EP reduce-scatter.
+  ``x_all_q`` (the wire rows of ``token_gather.all_gather``, by default
+  ``float8_e4m3fn``) and ``x_all_scale_G`` (FP32) are non-differentiable;
+  ``token_gather.gather_rows`` turns them into the routed rows, which stay
+  ``float8_e4m3fn``. The routed ``lhs_carrier`` (BF16 ``[cap, D]``) is a
+  zero-stride expanded scalar, like ``x_grad_carrier``: the
+  pre-quantized-LHS FP8 grouped matmul never reads it, so it needs no
+  storage, and it carries BF16 ``dInput`` back into
+  ``token_gather.gather_bwd`` (by default ``_roe_gather_bwd``). The
+  resulting gathered-layout gradient goes to ``x_grad_carrier`` (from
+  ``_EpGradReduceScatterCarrier``), whose backward runs the EP reduce-scatter.
   """
 
   @staticmethod
@@ -208,6 +440,7 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
       src_rows: torch.Tensor,
       tokens: torch.Tensor,
       blocks: torch.Tensor,
+      token_gather: RoEFp8TokenGather,
       cap: int,
       top_k: int,
       gather_block_size: int,
@@ -215,24 +448,19 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
       zero_pad_tail: bool,
       bwd_out_3d: bool,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # pylint: disable=g-import-not-at-top
-    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
-        _roe_gather_fwd,
-    )
-    # pylint: enable=g-import-not-at-top
-
-    routed_q = _roe_gather_fwd(
-        x_all_q.contiguous(),
+    hidden_dim = math.prod(x_grad_carrier.shape[1:])
+    routed_q = token_gather.gather_rows(
+        x_all_q,
         token_ids_sorted_cap,
         start_count_2,
-        cap,
-        gather_block_size,
-        zero_pad_tail,
+        cap=cap,
+        hidden_dim=hidden_dim,
+        gather_block_size=gather_block_size,
+        zero_pad_tail=zero_pad_tail,
     )
     routed_scale = _gather_roe_token_scales(
         x_all_scale_G, token_ids_sorted_cap, start_count_2
     )
-    hidden_dim = math.prod(x_grad_carrier.shape[1:])
     lhs_carrier = x_grad_carrier.new_zeros(()).expand(cap, hidden_dim)
     ctx.mark_non_differentiable(routed_q, routed_scale)
     # Autograd would otherwise hand backward zero gradients for the
@@ -245,33 +473,30 @@ class _RoEQuantizedSortGather(torch.autograd.Function):
     ctx.reduce_block_size = reduce_block_size
     ctx.bwd_out_3d = bwd_out_3d
     ctx.carrier_shape = x_grad_carrier.shape
+    ctx.token_gather = token_gather
     return lhs_carrier, routed_q, routed_scale
 
   @staticmethod
   @once_differentiable
   def backward(ctx, grad_routed_RD, _unused_q, _unused_scale):
     if grad_routed_RD is None or not ctx.needs_input_grad[0]:
-      return (None,) * 14
-    # pylint: disable=g-import-not-at-top
-    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
-        _roe_gather_bwd,
-    )
-    # pylint: enable=g-import-not-at-top
-
+      return (None,) * 15
     start_count_2, src_rows, tokens, blocks = ctx.saved_tensors
-    grad_x_all = _roe_gather_bwd(
+    grad_x_all = ctx.token_gather.gather_bwd(
         grad_routed_RD.contiguous(),
-        start_count_2,
-        src_rows,
-        tokens,
-        blocks,
-        ctx.num_indices,
-        ctx.num_out_tokens,
-        ctx.top_k,
-        ctx.reduce_block_size,
-        ctx.bwd_out_3d,
+        RoEGatherBwdArgs(
+            start_count_2=start_count_2,
+            src_rows=src_rows,
+            tokens=tokens,
+            blocks=blocks,
+            num_indices=ctx.num_indices,
+            num_out_tokens=ctx.num_out_tokens,
+            top_k=ctx.top_k,
+            reduce_block_size=ctx.reduce_block_size,
+            out_3d=ctx.bwd_out_3d,
+        ),
     )
-    return (grad_x_all.reshape(ctx.carrier_shape),) + (None,) * 13
+    return (grad_x_all.reshape(ctx.carrier_shape),) + (None,) * 14
 
 
 class _EpGradReduceScatterCarrier(torch.autograd.Function):
@@ -1159,7 +1384,14 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # once when it resolves to one of them. With `fp8_w13_fused_lhs_quant` on
     # the experts, W1/W3 take these per-row scales instead of the in-kernel
     # per-512-K-block ones (see `use_expert_parallel`).
+    # The wire format, row gather and its backward are configured via
+    # `fp8_token_gather` (`RoEFp8TokenGather`), replaceable without editing
+    # the dispatch.
     ep_quantize_token_all_gather: bool = False
+    # Optional override for the FP8 Ring-of-Experts token all-gather, row
+    # gather and gather backward (see `RoEFp8TokenGather`). None uses the
+    # default `RoEFp8TokenGather()`.
+    fp8_token_gather: RoEFp8TokenGather | None = None
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -1214,6 +1446,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           " run; use ep_transport='ring_of_experts' or 'auto'"
       )
     self._warned_unquantized_transport = False
+    # The FP8 token wire format, row gather and gather backward of
+    # `ep_quantize_token_all_gather`; replaceable (see `RoEFp8TokenGather`).
+    self.fp8_token_gather: RoEFp8TokenGather = (
+        config.fp8_token_gather
+        if config.fp8_token_gather is not None
+        else RoEFp8TokenGather()
+    )
     self._scale_before_down_proj = False
     self._ep_rank_holder_ref: weakref.ReferenceType | None = None
     self._ep_local_rank_buf: torch.Tensor | None = None
@@ -1277,7 +1516,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
   ) -> None:
     # Eager runs always keep the latest count. A traced count is kept only when
     # the owning TpuRoutedExperts returns drop stats as a step output
-    # (``configure_ep_drop_stats``); otherwise it would outlive its trace.
+    # (``configure_ep_drop_stats``) and is not inside a scan sink body;
+    # otherwise a traced tensor would outlive its trace.
     # ``overflow_count`` is the routes the chunked overflow tail ran (None
     # outside ``ep_overflow_mode="chunked"``).
     holder = (
@@ -1285,6 +1525,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         if self._ep_rank_holder_ref is not None
         else None
     )
+    if getattr(holder, "_ep_drop_stats_out_4", None) is not None:
+      return
     if getattr(holder, "collect_ep_drop_stats", False) or not _is_tracing(x):
       self.last_dropped_count = dropped_count
       self.last_overflow_count = overflow_count
@@ -1705,22 +1947,12 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             else x_TD
         )
         if self.ep_quantize_token_all_gather:
-          # pylint: disable=g-import-not-at-top
-          from torchtitan.experiments.tpu.kernels.fp8_expert_segment_matmul import (
-              quantize_tokens_rowwise,
+          x_all_q, x_all_scale_G = self.fp8_token_gather.all_gather(
+              x_TD,
+              self.ep_mesh,
+              pg,
+              rows_3d=self._resolve_roe_3d_tokens(hidden_dim, 1),
           )
-          # pylint: enable=g-import-not-at-top
-
-          q_tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, 1)
-          with torch.no_grad():
-            x_q_TD, x_scale_T = quantize_tokens_rowwise(x_TD)
-            x_q_ep = (
-                x_q_TD.reshape(num_tokens, hidden_dim // 128, 128)
-                if q_tokens_3d
-                else x_q_TD
-            )
-            x_all_q = _ep_all_gather_impl(x_q_ep, self.ep_mesh, pg)
-            x_all_scale_G = _ep_all_gather_impl(x_scale_T, self.ep_mesh, pg)
           x_grad_carrier = _EpGradReduceScatterCarrier.apply(
               x_ep, self.ep_mesh, pg
           )
@@ -1740,24 +1972,29 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             ids_all_GK = _ep_all_gather_impl(ids_i32_TK, self.ep_mesh, pg)
     return x_all_GD, scores_all_GK, ids_all_GK
 
-  def dispatch_roe_gather(
+  def dispatch_roe_routing(
       self,
       x_all_GD: torch.Tensor,
       scores_all_GK: torch.Tensor,
       ids_all_GK: torch.Tensor,
       x_TD: torch.Tensor,
-  ) -> tuple[torch.Tensor, torch.Tensor, TpuRoEDispatchMetadata]:
-    """Pure-TC RoE dispatch stage: routing table + Pallas ragged gather."""
+      *,
+      allow_overflow_sorted_scores: bool = False,
+  ) -> tuple[
+      torch.Tensor,
+      TpuRoEDispatchMetadata,
+      tuple[torch.Tensor | None, ...],
+      torch.Tensor | None,
+  ]:
+    """Pure-TC RoE routing metadata (without running the chunk-0 token gather)."""
     assert self.ep_mesh is not None
     # Lazy import so CPU-only environments never import JAX/Pallas.
     # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
         roe_compute_routing,
         roe_compute_routing_with_overflow,
+        roe_compute_routing_with_overflow_scores,
         roe_gather_out_2d,
-        roe_gather_row_scales,
-        roe_row_scales_from_window,
-        roe_sort_gather,
         safe_gather_block_size,
         safe_reduce_block_size,
         SCALE_DSCORE_BLOCK_ROWS,
@@ -1785,9 +2022,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     tokens_3d = self._resolve_roe_3d_tokens(hidden_dim, x_TD.element_size())
 
     if num_tokens == 0:
-      return self._empty_ring_of_experts_dispatch(
+      _, counts_e, metadata = self._empty_ring_of_experts_dispatch(
           x_TD, scores_all_GK, cap, e, tokens_3d=tokens_3d
       )
+      return counts_e, metadata, (), None
 
     with maybe_set_sparse_mesh():
       reduce_block = safe_reduce_block_size(
@@ -1818,7 +2056,8 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         use_overflow = is_capped and self.ep_overflow_mode == "chunked"
         overflow_tables = None
         overflow_start = None
-        window_scores = ()
+        overflow_start_count_2 = None
+        window_scores: tuple[torch.Tensor | None, ...] = ()
         routing_kwargs = dict(
             num_experts=self.num_experts,
             ep_size=ep_size,
@@ -1831,20 +2070,48 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         # `compile.save_regions` lists it.
         with annotate_region(MOE_ROE_ROUTING):
           if use_overflow:
-            (
-                num_global_tokens_per_local_expert_e,
-                token_ids_sorted_cap,
-                window_slot_order_cap,
-                start_count_2,
-                src_rows,
-                tokens,
-                blocks,
-                slot_order_M,
-                unclamped_group_sizes_e,
-                overflow_start_count_2,
-            ) = roe_compute_routing_with_overflow(
-                ids_all_GK.reshape(-1), rank_idx_i32, **routing_kwargs
-            )
+            if (
+                allow_overflow_sorted_scores
+                and self._scale_before_down_proj
+            ):
+              (
+                  num_global_tokens_per_local_expert_e,
+                  token_ids_sorted_cap,
+                  window_slot_order_cap,
+                  start_count_2,
+                  src_rows,
+                  tokens,
+                  blocks,
+                  slot_order_M,
+                  unclamped_group_sizes_e,
+                  overflow_start_count_2,
+                  window_scores_cap,
+                  scores_sorted_M,
+              ) = roe_compute_routing_with_overflow_scores(
+                  ids_all_GK.reshape(-1),
+                  rank_idx_i32,
+                  scores_all_GK.reshape(-1),
+                  **routing_kwargs,
+              )
+              window_scores = (
+                  window_scores_cap if self.roe_sorted_row_scales else None,
+                  scores_sorted_M,
+              )
+            else:
+              (
+                  num_global_tokens_per_local_expert_e,
+                  token_ids_sorted_cap,
+                  window_slot_order_cap,
+                  start_count_2,
+                  src_rows,
+                  tokens,
+                  blocks,
+                  slot_order_M,
+                  unclamped_group_sizes_e,
+                  overflow_start_count_2,
+              ) = roe_compute_routing_with_overflow(
+                  ids_all_GK.reshape(-1), rank_idx_i32, **routing_kwargs
+              )
             # Chunk 0 is window-relative (`start_count_2[0] == 0`); the tail
             # indexes `slot_order_M` from the absolute window start.
             overflow_tables = (
@@ -1864,10 +2131,11 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 src_rows,
                 tokens,
                 blocks,
-                *window_scores,
+                *ws_list,
             ) = roe_compute_routing(
                 ids_all_GK.reshape(-1), rank_idx_i32, **routing_kwargs
             )
+            window_scores = tuple(ws_list)
         valid_count = start_count_2[1]
         overflow_count = None
         if use_overflow:
@@ -1886,76 +2154,16 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           overflow_count = valid_count.new_zeros(())  # Uncapped: no tail.
         self._record_dropped_count(x_TD, dropped_count, overflow_count)
 
-      lhs_q_RD = None
-      lhs_scale_R = None
-      if self.ep_quantize_token_all_gather:
-        if use_overflow:
-          raise NotImplementedError(
-              "ep_quantize_token_all_gather does not yet support"
-              " ep_overflow_mode='chunked'"
-          )
-        x_all_q, x_all_scale_G, x_grad_carrier = x_all_GD
-        gather_block_fp8 = min(
-            safe_gather_block_size(
-                hidden_dim=hidden_dim,
-                itemsize=1,
-                requested_block_size=self.roe_gather_block_size,
-                out_2d=roe_gather_out_2d(cap, 1, self.roe_zero_pad_tail),
-            ),
-            cap,
-        )
-        routed_input_RD, lhs_q_RD, lhs_scale_R = _RoEQuantizedSortGather.apply(
-            x_grad_carrier,
-            x_all_q,
-            x_all_scale_G,
-            token_ids_sorted_cap,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-            cap,
-            self.top_k,
-            gather_block_fp8,
-            reduce_block,
-            self.roe_zero_pad_tail,
-            tokens_3d,
-        )
-        x_all_GD = None
-      else:
-        routed_input_RD = roe_sort_gather(
-            x_all_GD,
-            token_ids_sorted_cap,
-            start_count_2,
-            src_rows,
-            tokens,
-            blocks,
-            cap=cap,
-            top_k=self.top_k,
-            gather_block_size=gather_block,
-            reduce_block_size=reduce_block,
-            zero_pad_tail=self.roe_zero_pad_tail,
-        )
-      row_scale_R = None
-      if self._scale_before_down_proj and window_scores:
-        row_scale_R = roe_row_scales_from_window(
-            scores_all_GK.reshape(-1),
-            window_scores[0],
-            window_slot_order_cap,
-            start_count_2,
-        )
-      elif self._scale_before_down_proj:
-        row_scale_R = roe_gather_row_scales(
-            scores_all_GK.reshape(-1),
-            window_slot_order_cap,
-            start_count_2,
-        )
+      overflow_x_all = (
+          None if self.ep_quantize_token_all_gather else x_all_GD
+      )
       metadata = TpuRoEDispatchMetadata(
           token_indices_experts_sorted_N=token_ids_sorted_cap,
           valid_count=valid_count,
           dropped_count=dropped_count,
-          row_scale_R=row_scale_R,
-          lhs_q_RD=lhs_q_RD,
-          lhs_scale_R=lhs_scale_R,
+          row_scale_R=None,
+          lhs_q_RD=None,
+          lhs_scale_R=None,
           num_global_tokens=g_tokens,
           scores_flat_M=scores_all_GK.reshape(-1),
           window_slot_order_cap=window_slot_order_cap,
@@ -1967,15 +2175,139 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           reduce_block_size=reduce_block,
           zero_pad_tail=self.roe_zero_pad_tail,
           tokens_3d=tokens_3d,
-          overflow=self._overflow_routing(
-              overflow_tables,
-              x_all_GD,
-              scores_all_GK,
-              cap,
-              start_offset=overflow_start,
+          overflow=(
+              self._overflow_routing(
+                  overflow_tables,
+                  overflow_x_all,
+                  scores_all_GK,
+                  cap,
+                  start_offset=overflow_start,
+              )
+              if overflow_x_all is not None
+              else None
           ),
       )
-      return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
+      return (
+          num_global_tokens_per_local_expert_e,
+          metadata,
+          window_scores,
+          overflow_start_count_2,
+      )
+
+  def _gather_roe_chunk0(
+      self,
+      x_all_GD: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+      metadata: TpuRoEDispatchMetadata,
+      window_scores: tuple[torch.Tensor, ...],
+  ) -> tuple[torch.Tensor, TpuRoEDispatchMetadata]:
+    """Runs the chunk-0 Pallas TC token gather and row-scale gather."""
+    # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_gather_row_scales,
+        roe_row_scales_from_window,
+        roe_sort_gather,
+    )
+    # pylint: enable=g-import-not-at-top
+
+    cap = metadata.token_indices_experts_sorted_N.shape[0]
+    use_overflow = metadata.overflow is not None
+    with maybe_set_sparse_mesh():
+      lhs_q_RD = None
+      lhs_scale_R = None
+      if self.ep_quantize_token_all_gather:
+        if use_overflow or (
+            self.ep_overflow_mode == "chunked"
+            and cap < self.ep_mesh.size() * max(x_TD.shape[0] * self.top_k, 1)
+        ):
+          raise NotImplementedError(
+              "ep_quantize_token_all_gather does not yet support"
+              " ep_overflow_mode='chunked'"
+          )
+        x_all_q, x_all_scale_G, x_grad_carrier = x_all_GD
+        routed_input_RD, lhs_q_RD, lhs_scale_R = _RoEQuantizedSortGather.apply(
+            x_grad_carrier,
+            x_all_q,
+            x_all_scale_G,
+            metadata.token_indices_experts_sorted_N,
+            metadata.start_count_2,
+            metadata.src_rows,
+            metadata.tokens,
+            metadata.blocks,
+            self.fp8_token_gather,
+            cap,
+            self.top_k,
+            self.roe_gather_block_size,
+            metadata.reduce_block_size,
+            self.roe_zero_pad_tail,
+            metadata.tokens_3d,
+        )
+      else:
+        routed_input_RD = roe_sort_gather(
+            x_all_GD,
+            metadata.token_indices_experts_sorted_N,
+            metadata.start_count_2,
+            metadata.src_rows,
+            metadata.tokens,
+            metadata.blocks,
+            cap=cap,
+            top_k=self.top_k,
+            gather_block_size=metadata.gather_block_size,
+            reduce_block_size=metadata.reduce_block_size,
+            zero_pad_tail=self.roe_zero_pad_tail,
+        )
+      row_scale_R = None
+      if self._scale_before_down_proj and window_scores and window_scores[0] is not None:
+        row_scale_R = roe_row_scales_from_window(
+            scores_all_GK.reshape(-1),
+            window_scores[0],
+            metadata.window_slot_order_cap,
+            metadata.start_count_2,
+        )
+      elif self._scale_before_down_proj:
+        row_scale_R = roe_gather_row_scales(
+            scores_all_GK.reshape(-1),
+            metadata.window_slot_order_cap,
+            metadata.start_count_2,
+        )
+      metadata = replace(
+          metadata,
+          row_scale_R=row_scale_R,
+          lhs_q_RD=lhs_q_RD,
+          lhs_scale_R=lhs_scale_R,
+      )
+      return routed_input_RD, metadata
+
+  def dispatch_roe_gather(
+      self,
+      x_all_GD: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      ids_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, TpuRoEDispatchMetadata]:
+    """Pure-TC RoE dispatch stage: routing table + Pallas ragged gather."""
+    num_tokens = x_TD.shape[0]
+    num_global_tokens_per_local_expert_e, metadata, window_scores, _ = (
+        self.dispatch_roe_routing(
+            x_all_GD,
+            scores_all_GK,
+            ids_all_GK,
+            x_TD,
+            allow_overflow_sorted_scores=True,
+        )
+    )
+    if num_tokens == 0:
+      cap = metadata.window_slot_order_cap.shape[0]
+      return (
+          x_TD.new_zeros((cap, x_TD.shape[1])),
+          num_global_tokens_per_local_expert_e,
+          metadata,
+      )
+    routed_input_RD, metadata = self._gather_roe_chunk0(
+        x_all_GD, scores_all_GK, x_TD, metadata, window_scores
+    )
+    return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
 
   def _dispatch_ring_of_experts(
       self,
@@ -2589,6 +2921,7 @@ class TpuRoutedExperts(RoutedExperts):
     max_inflight_chunks: int = 2
     accumulate_chunk_weight_grads_fp32: bool = True
     pack_routing_all_gather: bool = False
+    roe_bf16_fused_bwd_gather: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2601,6 +2934,9 @@ class TpuRoutedExperts(RoutedExperts):
     # With ``ep_overflow_mode="chunked"`` (dropped is always 0): the int32
     # count of this rank's routes the overflow tail ran, i.e. its depth.
     self._last_ep_overflow_count: torch.Tensor | None = None
+    # Total routes targeting this rank's experts (valid + dropped + overflow),
+    # for computing bounded per-rank drop rates (dropped / received).
+    self._last_ep_received_count: torch.Tensor | None = None
     # EP load stats, enabled by ``configure_ep_load_stats`` (dropless too):
     # each forward's most-loaded token chunk on this rank, as int32
     # ``[routed_rows, balanced_rows]``. ``routed_rows`` counts the routes to
@@ -2609,11 +2945,12 @@ class TpuRoutedExperts(RoutedExperts):
     # the same reason as the drop stats.
     self.collect_ep_load_stats = False
     self._last_ep_load_stats_2: torch.Tensor | None = None
-    # Optional sink buffer injected via ``functional_call`` inside a
+    # Optional sink buffers injected via ``functional_call`` inside a
     # ``LayerStack`` scan/loop body so the body writes into a fresh local
     # tensor and returns it as a scan output without mutating ``self``.
     # ``None`` by default (omitted by ``named_buffers()`` and ``state_dict()``).
     self.register_buffer("_ep_load_stats_out_2", None, persistent=False)
+    self.register_buffer("_ep_drop_stats_out_4", None, persistent=False)
     if config.num_token_chunks < 1:
       raise ValueError(
           f"num_token_chunks must be >= 1, got {config.num_token_chunks}"
@@ -2628,8 +2965,13 @@ class TpuRoutedExperts(RoutedExperts):
         config.accumulate_chunk_weight_grads_fp32
     )
     self.pack_routing_all_gather = config.pack_routing_all_gather
+    self.roe_bf16_fused_bwd_gather = config.roe_bf16_fused_bwd_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
+    if self.roe_bf16_fused_bwd_gather and not self.scale_before_down_proj:
+      raise ValueError(
+          "roe_bf16_fused_bwd_gather requires scale_before_down_proj=True"
+      )
     if not self.scale_before_down_proj:
       return
     if not isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher):
@@ -2758,11 +3100,73 @@ class TpuRoutedExperts(RoutedExperts):
       total = torch.full_like(dropped, num_tokens * self.token_dispatcher.top_k)
       self._last_ep_drop_stats_2 = torch.stack([dropped, total])
 
+  def ep_drop_stats_from_metadata(
+      self,
+      chunk_metadata: list[TpuEpDispatchMetadata],
+      chunk_tokens: int,
+  ) -> torch.Tensor:
+    """Returns int32 ``[dropped, total, overflow, received]`` summed over chunks.
+
+    ``dropped``, ``overflow`` and ``received`` (``valid + dropped + overflow``)
+    count routes targeting this rank's experts; ``total`` counts the
+    ``len(chunk_metadata) * chunk_tokens * top_k`` routes this rank sent.
+    Note: when returned through ``scan`` as ``float32`` ``ys``, all four
+    counts are bit-exact up to ``2**24`` (16,777,216); for larger
+    ``EP * T * top_k`` per-rank ``received`` loses <1e-7 relative precision.
+    Public because ``LayerStack._run_moe_pipelined_layers`` calls it directly.
+    """
+    with torch.no_grad():
+      dropped_chunks = []
+      overflow_chunks = []
+      received_chunks = []
+      for metadata in chunk_metadata:
+        dropped = metadata.dropped_count.to(torch.int32).reshape(())
+        valid = metadata.valid_count.to(torch.int32).reshape(())
+        overflow = (
+            overflow_route_count(metadata.overflow).to(torch.int32).reshape(())
+            if metadata.overflow is not None
+            else dropped.new_zeros(())
+        )
+        dropped_chunks.append(dropped)
+        overflow_chunks.append(overflow)
+        received_chunks.append(valid + dropped + overflow)
+      dropped_sum = torch.stack(dropped_chunks).sum(dtype=torch.int32)
+      overflow_sum = torch.stack(overflow_chunks).sum(dtype=torch.int32)
+      received_sum = torch.stack(received_chunks).sum(dtype=torch.int32)
+      total = torch.full_like(
+          dropped_sum,
+          len(chunk_metadata) * chunk_tokens * self.token_dispatcher.top_k,
+      )
+      return torch.stack([dropped_sum, total, overflow_sum, received_sum])
+
+  def _update_ep_drop_stats_from_metadata(
+      self,
+      chunk_metadata: list[TpuEpDispatchMetadata],
+      chunk_tokens: int,
+  ) -> None:
+    """Records ``[dropped, total, overflow, received]`` from chunk metadata."""
+    stats_4 = self.ep_drop_stats_from_metadata(chunk_metadata, chunk_tokens)
+    if self._ep_drop_stats_out_4 is not None:
+      with torch.no_grad():
+        self._ep_drop_stats_out_4.copy_(
+            stats_4.to(self._ep_drop_stats_out_4.dtype)
+        )
+    else:
+      self._last_ep_drop_stats_2 = stats_4[:2]
+      self._last_ep_overflow_count = (
+          stats_4[2]
+          if getattr(self.token_dispatcher, "ep_overflow_mode", "drop")
+          == "chunked"
+          else None
+      )
+      self._last_ep_received_count = stats_4[3]
+
   def _attach_overflow_weights(
       self,
       metadata,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
+      experts_params: dict[str, torch.Tensor] | None = None,
   ):
     """Gives ``ep_overflow_mode="chunked"`` metadata the expert weights.
 
@@ -2779,9 +3183,30 @@ class TpuRoutedExperts(RoutedExperts):
         or metadata.overflow is None
     ):
       return metadata
-    weights, activation = overflow_tail_weights(
-        self.inner_experts, pre_unsharded_weights
-    )
+    if experts_params is not None:
+      activation = getattr(self.inner_experts, "activation", "silu")
+      from_params = getattr(
+          self.inner_experts, "overflow_tail_weights_from_params", None
+      )
+      if callable(from_params):
+        weights = from_params(experts_params)
+      elif all(k in experts_params for k in ("w1_EFD", "w2_EDF", "w3_EFD")):
+        weights = (
+            experts_params["w1_EFD"].transpose(-2, -1),
+            experts_params["w3_EFD"].transpose(-2, -1),
+            experts_params["w2_EDF"].transpose(-2, -1),
+        )
+      else:
+        raise TypeError(
+            "ep_overflow_mode='chunked' in staged pure-TC pipeline needs"
+            " inner_experts with `overflow_tail_weights_from_params()` or"
+            " canonical w1_EFD/w2_EDF/w3_EFD params, got"
+            f" {type(self.inner_experts).__name__}"
+        )
+    else:
+      weights, activation = overflow_tail_weights(
+          self.inner_experts, pre_unsharded_weights
+      )
     sinks = None
     if weight_grad_accumulators is not None and all(
         acc is not None for acc in weight_grad_accumulators
@@ -2896,11 +3321,14 @@ class TpuRoutedExperts(RoutedExperts):
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       experts_params: dict[str, torch.Tensor] | None = None,
+      bf16_combine: Any | None = None,
   ) -> torch.Tensor:
     """Runs only the EP grouped-experts stage on already-dispatched tokens."""
     expert_kwargs = {}
     if pre_unsharded_weights is not None:
       expert_kwargs["pre_unsharded_weights"] = pre_unsharded_weights
+    if bf16_combine is not None:
+      expert_kwargs["bf16_combine"] = bf16_combine
     if self.scale_before_down_proj:
       if not isinstance(metadata, TpuEpDispatchMetadata):
         raise ValueError(
@@ -2958,6 +3386,173 @@ class TpuRoutedExperts(RoutedExperts):
         x_TD, topk_scores_TK, topk_expert_ids_TK
     )
 
+  def _supports_unified_chunked_gmm_v2(
+      self, x_TD: torch.Tensor | None = None
+  ) -> bool:
+    """Whether this routed-experts block runs unified chunked ``gmm_v2`` RoE."""
+    dispatcher = self.token_dispatcher
+    if not isinstance(dispatcher, TpuAllToAllTokenDispatcher):
+      return False
+    if (
+        dispatcher.ep_overflow_mode != "chunked"
+        or dispatcher.ep_capacity_factor is None
+        or dispatcher.ep_quantize_token_all_gather
+    ):
+      return False
+    if not self.scale_before_down_proj:
+      return False
+    if (
+        not getattr(self.inner_experts, "use_gmm_v2", False)
+        or getattr(self.inner_experts, "use_fp8_grouped_mm", False)
+        or getattr(self.inner_experts, "_use_transposed_w2_rhs", False)
+        or getattr(self.inner_experts, "activation", "silu") != "silu"
+        or not callable(
+            getattr(self.inner_experts, "resolve_gmm_v2_weights", None)
+        )
+    ):
+      return False
+    if x_TD is not None:
+      try:
+        if dispatcher.resolve_ep_transport(x_TD) != "ring_of_experts":
+          return False
+      except ValueError:
+        return False
+    return True
+
+  def supports_chunked_pure_tc_stage(
+      self, x_TD: torch.Tensor | None = None
+  ) -> bool:
+    """Whether ``ep_gather_experts_reduce_stage`` supports capped chunked RoE.
+
+    Supports both ``use_gmm_v2=True`` (unified chunked ``gmm_v2`` / ``tgmm_v2``
+    path with zero extra static HBM) and ``use_gmm_v2=False`` (non-FP8 split
+    weights with ``experts_params`` attached to the overflow tail).
+    """
+    if self._supports_unified_chunked_gmm_v2(x_TD):
+      return True
+    dispatcher = self.token_dispatcher
+    if not isinstance(dispatcher, TpuAllToAllTokenDispatcher):
+      return False
+    if (
+        dispatcher.ep_overflow_mode != "chunked"
+        or dispatcher.ep_capacity_factor is None
+        or dispatcher.ep_quantize_token_all_gather
+    ):
+      return False
+    if getattr(self.inner_experts, "use_fp8_grouped_mm", False):
+      return False
+    has_tail_weights = callable(
+        getattr(self.inner_experts, "overflow_tail_weights_from_params", None)
+    ) or hasattr(self.inner_experts, "w1_EFD")
+    if not has_tail_weights:
+      return False
+    if x_TD is not None:
+      try:
+        if dispatcher.resolve_ep_transport(x_TD) != "ring_of_experts":
+          return False
+      except ValueError:
+        return False
+    return True
+
+  def _run_unified_chunked_gmm_v2_stage(
+      self,
+      x_all_GD: torch.Tensor,
+      scores_all_GK: torch.Tensor,
+      ids_all_GK: torch.Tensor,
+      x_TD: torch.Tensor,
+      *,
+      pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
+      experts_params: dict[str, torch.Tensor] | None = None,
+      metadata_out: list[Any] | None = None,
+  ) -> tuple[torch.Tensor | None, TpuRoEDispatchMetadata]:
+    """Runs unified dropless chunked ``gmm_v2`` RoE (routing + chunk 0 + overflow)."""
+    assert isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
+    (
+        num_tokens_per_expert_e,
+        metadata,
+        window_scores,
+        overflow_start_count_2,
+    ) = self.token_dispatcher.dispatch_roe_routing(
+        x_all_GD,
+        scores_all_GK,
+        ids_all_GK,
+        x_TD,
+        allow_overflow_sorted_scores=True,
+    )
+    if metadata_out is not None:
+      metadata_out.append(metadata)
+    if metadata.num_global_tokens == 0:
+      return None, metadata
+    if metadata.overflow is None:
+      # Uncapped (cap >= worst_case_cap): chunk 0 covers all routes.
+      routed_input_RD, metadata = self.token_dispatcher._gather_roe_chunk0(
+          x_all_GD, scores_all_GK, x_TD, metadata, window_scores
+      )
+      routed_output_RD = self.ep_experts_stage(
+          routed_input_RD,
+          num_tokens_per_expert_e,
+          metadata,
+          pre_unsharded_weights=pre_unsharded_weights,
+          experts_params=experts_params,
+      )
+      combine_metadata = replace(metadata, row_scale_applied=True)
+      partial_GD = self.token_dispatcher._roe_unsort_only(
+          routed_output_RD, combine_metadata, x_TD
+      )
+      return partial_GD, metadata
+
+    from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (  # pylint: disable=g-import-not-at-top
+        gmm_v2_swiglu_chunked_combine_mlp,
+    )
+
+    if (
+        pre_unsharded_weights is None
+        and experts_params is None
+        and isinstance(self.inner_experts, FSDPModule)
+    ):
+      raise NotImplementedError(
+          "ep_overflow_mode='chunked' needs SimpleFSDP"
+          " (--parallelism.use_simple_fsdp) so chunk 0 and the overflow"
+          " tail share one expert weight all-gather."
+      )
+    assert overflow_start_count_2 is not None
+    with maybe_set_sparse_mesh():
+      w13_ED2F, w2_EFD = self.inner_experts.resolve_gmm_v2_weights(
+          pre_unsharded_weights=pre_unsharded_weights,
+          experts_params=experts_params,
+      )
+      partial_GD = gmm_v2_swiglu_chunked_combine_mlp(
+          x_all_GD,
+          metadata.scores_flat_M,
+          w13_ED2F,
+          w2_EFD,
+          local_group_sizes_e=num_tokens_per_expert_e,
+          token_ids_sorted_cap=metadata.token_indices_experts_sorted_N,
+          window_slot_order_cap=metadata.window_slot_order_cap,
+          start_count_2=metadata.start_count_2,
+          src_rows=metadata.src_rows,
+          tokens=metadata.tokens,
+          blocks=metadata.blocks,
+          slot_order_M=metadata.overflow.slot_order_M,
+          unclamped_group_sizes_e=metadata.overflow.group_sizes_e,
+          overflow_start_count_2=overflow_start_count_2,
+          cap=metadata.overflow.cap,
+          num_out_tokens=metadata.num_global_tokens,
+          top_k=self.token_dispatcher.top_k,
+          gather_block_size=metadata.gather_block_size,
+          reduce_block_size=metadata.reduce_block_size,
+          zero_pad_tail=metadata.zero_pad_tail,
+          out_3d=metadata.tokens_3d,
+          window_scores_cap=(
+              window_scores[0] if len(window_scores) >= 1 else None
+          ),
+          scores_sorted_M=(
+              window_scores[1] if len(window_scores) >= 2 else None
+          ),
+          fp32_dw_acc=self.accumulate_chunk_weight_grads_fp32,
+      )
+    return partial_GD, metadata
+
   def ep_gather_experts_reduce_stage(
       self,
       x_all_GD: torch.Tensor,
@@ -2969,6 +3564,16 @@ class TpuRoutedExperts(RoutedExperts):
       metadata_out: list[Any] | None = None,
   ) -> torch.Tensor | None:
     """Pure-TC RoE stage: routing + gather + grouped-experts GMM + unsort-reduce."""
+    if self._supports_unified_chunked_gmm_v2(x_TD):
+      partial_GD, _ = self._run_unified_chunked_gmm_v2_stage(
+          x_all_GD,
+          scores_all_GK,
+          ids_all_GK,
+          x_TD,
+          experts_params=experts_params,
+          metadata_out=metadata_out,
+      )
+      return partial_GD
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch_roe_gather(
             x_all_GD, scores_all_GK, ids_all_GK, x_TD
@@ -2976,17 +3581,56 @@ class TpuRoutedExperts(RoutedExperts):
     )
     if metadata_out is not None:
       metadata_out.append(metadata)
+    bf16_combine = None
+    if (
+        self.roe_bf16_fused_bwd_gather
+        and getattr(self.inner_experts, "use_gmm_v2", False)
+        and self.scale_before_down_proj
+        and metadata.tokens_3d
+        and metadata.overflow is None
+        and metadata.num_global_tokens > 0
+        and routed_input_RD.shape[0] % 32 == 0
+        and (
+            routed_input_RD.shape[1] % 1024 == 0
+            or routed_input_RD.shape[1] in (256, 512)
+        )
+    ):
+      from torchtitan.experiments.tpu.components.grouped_experts import (
+          RoeFusedCombine,
+      )
+
+      bf16_combine = RoeFusedCombine(
+          token_indices=metadata.token_indices_experts_sorted_N,
+          start_count=metadata.start_count_2,
+          sorted_tokens=metadata.tokens,
+          num_out_tokens=metadata.num_global_tokens,
+          src_rows=metadata.src_rows,
+          blocks=metadata.blocks,
+          reduce_block_size=metadata.reduce_block_size,
+          top_k=self.token_dispatcher.top_k,
+      )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,
         num_tokens_per_expert_e,
         metadata,
         experts_params=experts_params,
+        bf16_combine=bf16_combine,
     )
+    if bf16_combine is not None:
+      return routed_output_RD
     combine_metadata = (
         replace(metadata, row_scale_applied=True)
         if self.scale_before_down_proj
         else metadata
     )
+    if (
+        isinstance(combine_metadata, TpuEpDispatchMetadata)
+        and combine_metadata.overflow is not None
+    ):
+      with maybe_set_sparse_mesh():
+        combine_metadata = self._attach_overflow_weights(
+            combine_metadata, experts_params=experts_params
+        )
     return self.token_dispatcher._roe_unsort_only(
         routed_output_RD, combine_metadata, x_TD
     )
@@ -3017,6 +3661,33 @@ class TpuRoutedExperts(RoutedExperts):
     routing weights before W2 and the combine skips the weight multiply.
     Returns the combined output and the dispatch metadata.
     """
+    if (
+        x_TD.device.type == "tpu"
+        and self._supports_unified_chunked_gmm_v2(x_TD)
+    ):
+      assert isinstance(self.token_dispatcher, TpuAllToAllTokenDispatcher)
+      roe_kwargs = {}
+      if pre_gathered_ids_GK is not None:
+        roe_kwargs["pre_gathered_ids_GK"] = pre_gathered_ids_GK
+      if pre_gathered_scores_GK is not None:
+        roe_kwargs["pre_gathered_scores_GK"] = pre_gathered_scores_GK
+      x_all_GD, scores_all_GK, ids_all_GK = (
+          self.token_dispatcher.dispatch_roe_ag(
+              x_TD,
+              topk_scores_TK,
+              topk_expert_ids_TK,
+              **roe_kwargs,
+          )
+      )
+      partial_GD, metadata = self._run_unified_chunked_gmm_v2_stage(
+          x_all_GD,
+          scores_all_GK,
+          ids_all_GK,
+          x_TD,
+          pre_unsharded_weights=pre_unsharded_weights,
+      )
+      out_TD = self.token_dispatcher.combine_roe_rs(partial_GD, x_TD)
+      return out_TD, metadata
     dispatch_kwargs = {}
     if pre_gathered_ids_GK is not None:
       dispatch_kwargs["pre_gathered_ids_GK"] = pre_gathered_ids_GK
@@ -3111,6 +3782,10 @@ class TpuRoutedExperts(RoutedExperts):
           topk_expert_ids_TK,
           num_local_tokens_per_expert_E,
       )
+      if self.collect_ep_drop_stats and isinstance(
+          metadata, TpuEpDispatchMetadata
+      ):
+        self._update_ep_drop_stats_from_metadata([metadata], x_TD.shape[0])
       if self.collect_ep_load_stats and isinstance(
           metadata, TpuEpDispatchMetadata
       ):
@@ -3187,6 +3862,7 @@ class TpuRoutedExperts(RoutedExperts):
     out_chunks: list[torch.Tensor] = []
     dropped_chunks: list[torch.Tensor] = []
     overflow_chunks: list[torch.Tensor] = []
+    drop_meta_chunks: list[TpuEpDispatchMetadata] = []
     load_chunks: list[TpuEpDispatchMetadata] = []
     # Sum the chunks' dropped routes eagerly, and when tracing only if this
     # layer returns drop stats from the step (dropless graphs are unchanged).
@@ -3239,11 +3915,19 @@ class TpuRoutedExperts(RoutedExperts):
           dropped_chunks.append(metadata_c.dropped_count)
           if metadata_c.overflow is not None:
             overflow_chunks.append(overflow_route_count(metadata_c.overflow))
+        if self.collect_ep_drop_stats and isinstance(
+            metadata_c, TpuEpDispatchMetadata
+        ):
+          drop_meta_chunks.append(metadata_c)
         if self.collect_ep_load_stats and isinstance(
             metadata_c, TpuEpDispatchMetadata
         ):
           load_chunks.append(metadata_c)
         out_chunks.append(out_c)
+    if drop_meta_chunks:
+      self._update_ep_drop_stats_from_metadata(
+          drop_meta_chunks, x_chunks[0].shape[0]
+      )
     if dropped_chunks and isinstance(
         self.token_dispatcher, TpuAllToAllTokenDispatcher
     ):
@@ -3296,24 +3980,37 @@ class TpuRoutedExperts(RoutedExperts):
           x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
       )
     # Every TPU EP dispatch path records its count in the dispatcher's
-    # last_dropped_count. Clear both first so a path that doesn't record makes
-    # collect_ep_drop_stat_tensors raise instead of reporting stale counts.
-    self._last_ep_drop_stats_2 = None
-    self._last_ep_overflow_count = None
+    # last_dropped_count (or via metadata in `_forward_ep`). Clear first so a
+    # path that doesn't record makes collect_ep_drop_stat_tensors raise instead
+    # of reporting stale counts. Skipped on ``self`` inside a LayerStack
+    # scan/loop body, where ``_ep_drop_stats_out_4`` receives the counts
+    # without mutating ``self``.
+    if self._ep_drop_stats_out_4 is None:
+      self._last_ep_drop_stats_2 = None
+      self._last_ep_overflow_count = None
+      self._last_ep_received_count = None
     self.token_dispatcher.last_dropped_count = None
     self.token_dispatcher.last_overflow_count = None
     out = self._forward_impl(
         x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
     )
-    dropped_count = self.token_dispatcher.last_dropped_count
-    if dropped_count is not None:
-      self._update_ep_drop_stats(dropped_count, x_TD.shape[0])
-    overflow_count = getattr(self.token_dispatcher, "last_overflow_count", None)
-    if overflow_count is not None:
-      with torch.no_grad():
-        self._last_ep_overflow_count = overflow_count.to(torch.int32).reshape(
-            ()
-        )
+    if self._ep_drop_stats_out_4 is not None:
+      # Clear dispatcher refs so traced tensors never outlive the scan body.
+      self.token_dispatcher.last_dropped_count = None
+      self.token_dispatcher.last_overflow_count = None
+      return out
+    if self._last_ep_drop_stats_2 is None:
+      dropped_count = self.token_dispatcher.last_dropped_count
+      if dropped_count is not None:
+        self._update_ep_drop_stats(dropped_count, x_TD.shape[0])
+      overflow_count = getattr(
+          self.token_dispatcher, "last_overflow_count", None
+      )
+      if overflow_count is not None:
+        with torch.no_grad():
+          self._last_ep_overflow_count = overflow_count.to(torch.int32).reshape(
+              ()
+          )
     return out
 
   def _forward_impl(
@@ -3394,15 +4091,28 @@ def configure_ep_drop_stats(
 ) -> bool:
   """Turns per-layer dropped-route counts on or off for capacity-bounded EP.
 
-  Off by default. A trainer that reads them turns them on before its first
-  step, and a traced step must then return ``collect_ep_drop_stat_tensors``
-  as an output. Returns whether any layer now records them.
+  Off by default. Works for both unstacked and stacked/scanned layers. A
+  trainer that reads them turns them on before its first step, and a traced
+  step must then return ``collect_ep_drop_stat_tensors`` as an output.
+  Returns whether any layer now records them.
   """
+  from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+      StackedLayers,
+  )
+
   modules = _ep_capacity_bounded_modules(model_parts)
   for module in modules:
     module.collect_ep_drop_stats = enabled
     module._last_ep_drop_stats_2 = None  # pylint: disable=protected-access
     module._last_ep_overflow_count = None  # pylint: disable=protected-access
+    module._last_ep_received_count = None  # pylint: disable=protected-access
+  for part in model_parts:
+    for module in part.modules():
+      if isinstance(module, StackedLayers):
+        for stack in module.stacks:
+          stack._last_ep_drop_stats_L2 = None  # pylint: disable=protected-access
+          stack._last_ep_overflow_L = None  # pylint: disable=protected-access
+          stack._last_ep_received_L = None  # pylint: disable=protected-access
   return enabled and bool(modules)
 
 
@@ -3412,25 +4122,42 @@ def collect_ep_drop_stat_tensors(
   """Returns ``[stats_L2]``, each recording layer's ``[dropped, total]`` routes.
 
   Int32 counts of this rank's routes from the latest forward, one row per
-  layer in module order, or ``[]`` when no layer records them. The dropped
-  count is taken on the rank that receives the routes and the total on the
-  rank that sends them, so only sums over the EP group are meaningful. Inside
-  a traced step, call it after the forward and return the result as a graph
-  output: attributes set inside the trace are not written back, the same
-  reason the MoE routing metrics are returned as outputs.
+  layer in module order (including stacked/scanned segments and periodic
+  blocks), or ``[]`` when no layer records them. The dropped count is taken on
+  the rank that receives the routes and the total on the rank that sends them,
+  so only sums over the EP group are meaningful. Inside a traced step, call it
+  after the forward and return the result as a graph output: attributes set
+  inside the trace are not written back, the same reason the MoE routing
+  metrics are returned as outputs.
   """
-  stats = []
-  for module in _ep_capacity_bounded_modules(model_parts):
-    if not module.collect_ep_drop_stats:
-      continue
-    layer_stats = module._last_ep_drop_stats_2  # pylint: disable=protected-access
-    if layer_stats is None:
-      raise RuntimeError(
-          "EP drop stats are enabled, but a capacity-bounded MoE layer's"
-          " latest forward did not record them"
-      )
-    stats.append(layer_stats)
-  return [torch.stack(stats)] if stats else []
+  from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+      StackedLayers,
+  )
+
+  chunks: list[torch.Tensor] = []
+  seen: set[int] = set()
+  for part in model_parts:
+    for source in _walk_ep_stat_sources(part, StackedLayers, seen):
+      if isinstance(source, StackedLayers):
+        for stack in source.stacks:
+          if not stack.has_recording_ep_drop_stats():
+            continue
+          seg_stats = stack._last_ep_drop_stats_L2  # pylint: disable=protected-access
+          if seg_stats is None:
+            raise RuntimeError(
+                "EP drop stats are enabled, but a stacked EP MoE segment's"
+                " latest forward did not record them"
+            )
+          chunks.append(seg_stats)
+      elif source.ep_capacity_bounded and source.collect_ep_drop_stats:
+        layer_stats = source._last_ep_drop_stats_2  # pylint: disable=protected-access
+        if layer_stats is None:
+          raise RuntimeError(
+              "EP drop stats are enabled, but a capacity-bounded MoE layer's"
+              " latest forward did not record them"
+          )
+        chunks.append(layer_stats.unsqueeze(0))
+  return [torch.cat(chunks, dim=0)] if chunks else []
 
 
 def collect_ep_overflow_stat_tensors(
@@ -3440,27 +4167,78 @@ def collect_ep_overflow_stat_tensors(
 
   Int32 counts of this rank's local routes past the capacity from the latest
   forward, one entry per layer with ``ep_overflow_mode="chunked"`` in module
-  order, or ``[]`` when no such layer records drop stats. Chunked layers
-  report 0 dropped routes, so this is their tail depth (overflow windows
-  ``= ceil(overflow / cap)``). Taken on the receiving rank like the dropped
-  count; return it as a traced step output the same way
-  (``collect_ep_drop_stat_tensors``).
+  order (including stacked/scanned segments), or ``[]`` when no such layer
+  records drop stats. Chunked layers report 0 dropped routes, so this is their
+  tail depth (overflow windows ``= ceil(overflow / cap)``). Taken on the
+  receiving rank like the dropped count; return it as a traced step output the
+  same way (``collect_ep_drop_stat_tensors``).
   """
-  counts = []
-  for module in _ep_capacity_bounded_modules(model_parts):
-    if not module.collect_ep_drop_stats or (
-        getattr(module.token_dispatcher, "ep_overflow_mode", "drop")
-        != "chunked"
-    ):
-      continue
-    count = module._last_ep_overflow_count  # pylint: disable=protected-access
-    if count is None:
-      raise RuntimeError(
-          "EP drop stats are enabled, but a chunked-overflow MoE layer's"
-          " latest forward did not record its overflow route count"
-      )
-    counts.append(count)
-  return [torch.stack(counts)] if counts else []
+  from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+      StackedLayers,
+  )
+
+  chunks: list[torch.Tensor] = []
+  seen: set[int] = set()
+  for part in model_parts:
+    for source in _walk_ep_stat_sources(part, StackedLayers, seen):
+      if isinstance(source, StackedLayers):
+        for stack in source.stacks:
+          if not stack.has_recording_ep_overflow_stats():
+            continue
+          seg_ov = stack._last_ep_overflow_L  # pylint: disable=protected-access
+          if seg_ov is None:
+            raise RuntimeError(
+                "EP drop stats are enabled, but a stacked chunked-overflow MoE"
+                " segment's latest forward did not record its overflow counts"
+            )
+          chunks.append(seg_ov)
+      elif (
+          source.ep_capacity_bounded
+          and source.collect_ep_drop_stats
+          and getattr(source.token_dispatcher, "ep_overflow_mode", "drop")
+          == "chunked"
+      ):
+        count = source._last_ep_overflow_count  # pylint: disable=protected-access
+        if count is None:
+          raise RuntimeError(
+              "EP drop stats are enabled, but a chunked-overflow MoE layer's"
+              " latest forward did not record its overflow route count"
+          )
+        chunks.append(count.unsqueeze(0))
+  return [torch.cat(chunks, dim=0)] if chunks else []
+
+
+def collect_ep_received_stat_tensors(
+    model_parts: list[torch.nn.Module],
+) -> list[torch.Tensor]:
+  """Returns ``[received_L]``: routes targeting this rank's experts per layer.
+
+  Int32 ``valid + dropped + overflow`` counts matching the exact layer order of
+  ``collect_ep_drop_stat_tensors``, or ``[]`` if no layer records them (or if a
+  custom test dispatcher did not populate received counts).
+  """
+  from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
+      StackedLayers,
+  )
+
+  chunks: list[torch.Tensor] = []
+  seen: set[int] = set()
+  for part in model_parts:
+    for source in _walk_ep_stat_sources(part, StackedLayers, seen):
+      if isinstance(source, StackedLayers):
+        for stack in source.stacks:
+          if not stack.has_recording_ep_drop_stats():
+            continue
+          seg_recv = stack._last_ep_received_L  # pylint: disable=protected-access
+          if seg_recv is None:
+            return []
+          chunks.append(seg_recv)
+      elif source.ep_capacity_bounded and source.collect_ep_drop_stats:
+        count = source._last_ep_received_count  # pylint: disable=protected-access
+        if count is None:
+          return []
+        chunks.append(count.unsqueeze(0))
+  return [torch.cat(chunks, dim=0)] if chunks else []
 
 
 def _ep_load_stat_modules(
@@ -3474,7 +4252,7 @@ def _ep_load_stat_modules(
   ]
 
 
-def _walk_ep_load_stat_sources(
+def _walk_ep_stat_sources(
     module: torch.nn.Module,
     stacked_layers_cls: type,
     seen: set[int],
@@ -3495,7 +4273,7 @@ def _walk_ep_load_stat_sources(
     yield module
     return
   for child in module.children():
-    yield from _walk_ep_load_stat_sources(child, stacked_layers_cls, seen)
+    yield from _walk_ep_stat_sources(child, stacked_layers_cls, seen)
 
 
 def configure_ep_load_stats(
@@ -3547,7 +4325,7 @@ def collect_ep_load_stat_tensors(
   chunks: list[torch.Tensor] = []
   seen: set[int] = set()
   for part in model_parts:
-    for source in _walk_ep_load_stat_sources(part, StackedLayers, seen):
+    for source in _walk_ep_stat_sources(part, StackedLayers, seen):
       if isinstance(source, StackedLayers):
         for stack in source.stacks:
           if not stack.has_recording_ep_load_stats():
@@ -3691,6 +4469,8 @@ TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE = (
 
 __all__ = [
     "EpTransport",
+    "RoEFp8TokenGather",
+    "RoEGatherBwdArgs",
     "TPU_MOE_DISPATCH_OPTIONS_OVERRIDE",
     "TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE",
     "TpuAllToAllTokenDispatcher",
@@ -3705,6 +4485,7 @@ __all__ = [
     "collect_ep_overflow_stat_tensors",
     "configure_ep_drop_stats",
     "configure_ep_load_stats",
+    "ep_all_gather_fp8_rows",
     "ep_capacity_bounded",
     "local_reorder",
     "scale_route_weights",

@@ -33,6 +33,7 @@ from torchtitan.experiments.tpu.components.grouped_experts import (
     TpuGroupedExpertsConverter,
 )
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
+from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
 )
@@ -48,6 +49,7 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
 )
 from torchtitan.experiments.tpu.deepseek_v32 import with_indexer
 from torchtitan.experiments.tpu.graph_trainer.config import (
+    DualSparseCoreConfig,
     GraphSplitterConfig,
     TpuGraphTrainerCompileConfig,
 )
@@ -64,7 +66,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     TPUConfig,
 )
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.observability.profiler import Profiler
 
@@ -150,7 +152,10 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=MetricsProcessor.Config(log_freq=1),
-      model=model_registry("debugmodel", attn_backend="sdpa"),
+      # No Splash patch: the SDPA itself must mask the packed documents.
+      model=use_packed_document_sdpa(
+          model_registry("debugmodel", attn_backend="sdpa")
+      ),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4, implementation="foreach"),
@@ -279,9 +284,11 @@ def _set_moe_to_deepseek_v3_routing(
   deepseek3-671b-lineage.yml route. Both also nudge a per-expert bias toward
   balanced load every step (``load_balance_coeff``) and add a load-balancing
   aux loss; these recipes keep both off until each is shown to work on the TPU
-  graph path (the bias update has not been tested there). The stock
-  tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so step times
-  from before groups were on here compare with those, not with these recipes.
+  graph path (the bias update has not been tested there). The ``*_scan_aux``
+  recipes turn the sequence-wise aux loss back on (``_enable_sequence_aux_loss``).
+  The stock tpu-recipes deepseek3-671b TPU7x recipes also turn groups off, so
+  step times from before groups were on here compare with those, not with these
+  recipes.
   """
   for _, moe, _, _ in model_config.traverse(MoE.Config):
     moe.num_experts = num_experts
@@ -293,6 +300,34 @@ def _set_moe_to_deepseek_v3_routing(
     moe.router.aux_loss = None
     moe.routed_experts.inner_experts.num_experts = num_experts
     moe.routed_experts.token_dispatcher.num_experts = num_experts
+
+
+# Sequence-wise balance loss weight: upstream DeepSeek-V3's aux_loss_coeff.
+# (The DeepSeek-V3 paper uses 1e-4; MaxText Lineage uses 0.01.)
+_SEQUENCE_AUX_LOSS_COEFF = 1e-3
+
+
+def _enable_sequence_aux_loss(config: TpuGraphTrainer.Config) -> None:
+  """Adds DeepSeek-V3's sequence-wise balance loss to every MoE router.
+
+  This is DeepSeek-V3's loss (Eqs 17-20), counting each token's actual
+  group-limited expert picks; coeff 1e-3 as in upstream DeepSeek-V3. It is
+  not Lineage's loss: Lineage counts a plain top-k with no group limit.
+
+  ``MoELoadBalanceAuxLoss`` runs under scan: with the routing metrics off it
+  writes no buffer in the forward, while DeepSeek-V3's own aux loss does. The
+  optimizer hooks are the model class's (``DeepSeekV3Model``: the MoE
+  load-balancing hook, and the aux-loss zero hook, which skips this loss since
+  it has no buffer).
+  Limit: the value is not logged (routing metrics are off).
+  """
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
+    moe.router.aux_loss = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise",
+        top_k=moe.router.top_k,
+        coeff=_SEQUENCE_AUX_LOSS_COEFF,
+    )
 
 
 def _deepseek_v3_671b_fsdp(
@@ -564,6 +599,27 @@ def deepseek_v3_671b_fsdp_scan_4x8x8() -> TpuGraphTrainer.Config:
   return config
 
 
+def deepseek_v3_671b_proxy_scan_aux() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_proxy_scan`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_proxy_scan()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x4x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x4x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x4x8()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_aux_4x8x8() -> TpuGraphTrainer.Config:
+  """``deepseek_v3_671b_fsdp_scan_4x8x8`` with the sequence-wise aux loss."""
+  config = deepseek_v3_671b_fsdp_scan_4x8x8()
+  _enable_sequence_aux_loss(config)
+  return config
+
+
 def _use_mla_splash_kernel(
     config: TPUTrainerConfig, save_output_fp8: bool = False
 ) -> None:
@@ -759,6 +815,90 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8() -> TpuGraphTrainer.Config:
       # this recipe uses Ring-of-Experts instead.
       xla_tpu_offload_gather_to_sparsecore=tpu_flags.REMOVE,
   )
+  return config
+
+
+# Gathered BF16 expert weights per layer at EP 16 (16 local experts): W13
+# 896 MiB, W2 448 MiB. The largest dense projection, wo, is 224 MiB. Gathers
+# under a `.moe.` module are anchored at any size; for other gathers, 384 MiB
+# would take both expert gathers and leave wo out.
+_BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES = 384 * 1024**2
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024() -> (
+    TpuGraphTrainer.Config
+):
+  """``deepseek_v3_671b_fsdp_scan_ep16_4x8x8`` for BF16 training at small batch.
+
+  No FP8 anywhere. Precision:
+  - FP32: master weights, Adam states, and every cross-rank weight-gradient
+    reduce-scatter (dense and expert FSDP).
+  - BF16: matmuls, expert GMMs, activations and their gradients, including the
+    EP token all-gather's backward reduce-scatter.
+  - BF16 sums before the FP32 reduce: each layer's expert weight gradients over
+    the 2 token chunks (``ep_chunk_dw_fp32=False``) and over the 2 MoE pipeline
+    microbatches (#480 makes this sum FP32).
+
+  Global batch 1024 x 4096 (2 sequences per rank); ``..._bf16_gbs2048`` runs 4
+  per rank. On top of the EP 16 recipe:
+  - expert-bias balancer at 1e-3 (DeepSeek-V3 paper);
+  - Ring-of-Experts at capacity factor 1.5, sorted row scales, router gather
+    on the VPU;
+  - EP and 32-way expert-FSDP all-gathers pinned to separate SparseCores;
+  - the MLA kernel's output saved, the rest of each layer recomputed;
+  - expert weight all-gathers anchored under attention;
+  - the 2-microbatch SC/TC MoE pipeline (mode 3) with barriers;
+  - the max-async-overlap pass after XLA scheduling;
+  - SparseCore reduce-scatters scheduled as 6x slower, so they start earlier.
+  """
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8()
+  assert config.model is not None
+  for _, moe, _, _ in config.model.traverse(MoE.Config):
+    moe.load_balance_coeff = 1e-3
+  config.precision.reduce_dtype = "float32"
+  config.optim.optimizer.implementation = "fused"
+  config.training.num_tokens_per_microbatch_per_dp_rank = 2 * 4096
+  config.training.num_tokens_per_train_step = 1024 * 4096
+  config.parallelism.enable_tpu_ep_topo_mesh = True
+  tpu = config.tpu_config
+  tpu.ep_capacity_factor = 1.5
+  tpu.ep_roe_sorted_row_scales = True
+  tpu.ep_router_vpu_gather = True
+  config.compile.dual_sc_collectives = DualSparseCoreConfig(
+      enabled=True,
+      pin_ops=("ag",),
+      ep_group_size=16,
+      fsdp_group_sizes=(32,),
+      only_bf16=False,
+      min_bytes=1024**2,
+  )
+  config.compile.memory_policy = "tpu_selective_and_offload"
+  config.compile.save_regions = ("attention.inner_attention",)
+  config.compile.scan_expert_all_gathers_under_attn = True
+  config.compile.scan_expert_all_gathers_under_attn_min_bytes = (
+      _BF16_EXPERT_AG_UNDER_ATTN_MIN_BYTES
+  )
+  config.compile.max_async_overlap = True
+  config.compile.scan_moe_pipeline = 3
+  config.compile.scan_moe_pipeline_barriers = 2
+  config.compile.scan_native_all_gather_dim = True
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      xla_tpu_sparse_core_reduce_scatter_latency_multiplier=6,
+  )
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048() -> (
+    TpuGraphTrainer.Config
+):
+  """The ``..._bf16_gbs1024`` recipe at global batch 2048 x 4096.
+
+  4 sequences per rank instead of 2; nothing else changes.
+  """
+  config = deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024()
+  config.training.num_tokens_per_microbatch_per_dp_rank = 4 * 4096
+  config.training.num_tokens_per_train_step = 2048 * 4096
   return config
 
 

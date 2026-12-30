@@ -84,6 +84,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
 from torchtitan.experiments.tpu.parallelize import install_tpu_parallelize
 from torchtitan.experiments.tpu.utils import split_optimizers_by_mesh
 from torchtitan.models.base.model import BaseModel
+from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.training_engine import LossAndMetrics, TrainingEngine
 
 logger = logging.getLogger(__name__)
@@ -470,12 +471,18 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         self._ep_drop_stats_L2: torch.Tensor | None = None
         # `ep_overflow_mode="chunked"` layers: routes their overflow tail ran.
         self._ep_overflow_L: torch.Tensor | None = None
+        # Receiving-rank routes (`valid + dropped + overflow`) per layer.
+        self._ep_received_L: torch.Tensor | None = None
         self._ep_drop_stats_enabled = False
         # `tpu_config.log_required_ep_capacity_factor`: compiled steps also
         # return each MoE layer's most-loaded token chunk, logged on metrics
         # steps as the required capacity factor.
         self._ep_load_stats_L2: torch.Tensor | None = None
         self._ep_load_stats_enabled = False
+        # Models with aux losses: compiled steps return each ``AuxLoss``
+        # buffer in the loss metrics (``_with_aux_loss_outputs``). Enabled
+        # once the model is built (``_initialize_model``).
+        self._aux_loss_outputs_enabled = False
         # Fork divergence from upstream pytorch/torchtitan: upstream's
         # GraphTrainingEngine runs PP=1 through ``GraphRuntime`` (#4666). The
         # TPU engine keeps tracing the whole step itself, so it owns the lazy
@@ -616,6 +623,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             _dump_weight_stats(self.model_parts)
         self._ep_drop_stats_enabled = self._configure_ep_drop_stats()
         self._ep_load_stats_enabled = self._configure_ep_load_stats()
+        self._aux_loss_outputs_enabled = self._configure_aux_loss_outputs()
 
     def _ep_step_stats_unavailable(
         self, *, allow_stacked: bool = False
@@ -741,7 +749,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
 
         if not ep_capacity_bounded(self.model_parts):
             return False
-        unavailable = self._ep_step_stats_unavailable()
+        unavailable = self._ep_step_stats_unavailable(allow_stacked=True)
         if unavailable is not None:
             logger.warning(
                 "[ep_capacity] EP is capacity-bounded, but dropped-route stats "
@@ -775,45 +783,98 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             return False
         return True
 
-    def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
-        """Unwraps ``_with_ep_drop_stat_outputs``'s ``(outputs, stats, overflow)``.
+    def _configure_aux_loss_outputs(self) -> bool:
+        """Whether compiled steps return the ``AuxLoss`` buffers for logging.
 
-        Keeps the stats for logging and returns the step's own outputs.
+        Warns when the model has aux losses but their metrics can't be logged;
+        their gradients are unaffected.
+        """
+        if not any(_aux_losses_with_buffer(part) for part in self.model_parts):
+            return False
+        unavailable = None
+        if self.config.compile.precompile_artifact_dir:
+            # precompile_main traces the plain loss function.
+            unavailable = "a precompiled step does not return them"
+        elif self._optimizer_in_graph:
+            # It never runs the optimizer pre-hook that zeroes the buffers
+            # (``register_aux_loss_zero_hook``), nor logs them.
+            unavailable = "the in-graph optimizer step does not log them"
+        elif self._optimizer_separate_graph:
+            # ``apply_compiled_optimizer`` replaces ``OptimizersContainer.step``,
+            # which skips its step pre-hooks, so the buffers are never rolled
+            # into the logged metric (it stays 0) nor zeroed.
+            unavailable = "the separate-graph optimizer step does not log them"
+        if unavailable is not None:
+            logger.warning(
+                f"[aux_loss] aux-loss metrics are not logged: {unavailable}"
+            )
+            return False
+        return True
+
+    def _pop_aux_loss_outputs(self, model: nn.Module, loss_metrics: Any) -> Any:
+        """Unwraps ``_with_aux_loss_outputs``'s ``(metrics, aux_loss_buffers)``.
+
+        Copies each ``AuxLoss`` buffer's in-graph value into the eager buffer
+        and returns the loss function's own metrics.
+        """
+        if not self._aux_loss_outputs_enabled:
+            return loss_metrics
+        loss_metrics, aux_loss_buffers = loss_metrics
+        modules = dict(model.named_modules())
+        for fqn, value in aux_loss_buffers.items():
+            modules[fqn].instance_acc.copy_(value)
+        return loss_metrics
+
+    def _pop_ep_drop_stat_outputs(self, outputs: Any) -> Any:
+        """Unwraps ``_with_ep_drop_stat_outputs``'s 4-tuple.
+
+        Keeps ``(stats, overflow, received)`` for logging and returns the
+        step's own outputs.
         """
         if not self._ep_drop_stats_enabled:
             return outputs
-        outputs, self._ep_drop_stats_L2, overflow = outputs
+        outputs, self._ep_drop_stats_L2, overflow, received = outputs
         self._ep_overflow_L = overflow[0] if overflow else None
+        self._ep_received_L = received[0] if received else None
         return outputs
 
     def _maybe_log_ep_drop_stats(self) -> torch.Tensor | None:
-        """Logs global and worst-layer EP dropped-route rates when capacity-bounded.
+        """Logs global, worst-layer, and worst-rank EP dropped-route rates.
 
         Sums the latest step's per-layer ``[dropped, total]`` route counts over
         every rank holding distinct tokens (the loss mesh, plus tp under EP)
-        and logs one line; with gradient accumulation that is
-        the last microbatch. Runs at only a few steps because it waits for the
-        device. Returns the summed int64 ``[n_moe_layers, 2]`` counts on the
-        CPU, or ``None`` when the counts aren't collected.
+        and logs one line; with gradient accumulation that is the last
+        microbatch. Runs on steps ``(1, 5, steps)`` and also on metrics steps
+        when ``log_required_ep_capacity_factor`` is enabled (metrics steps
+        already wait for the device; with ``log_freq=1`` this adds small
+        all-reduces and host copies every step). Returns the summed int64
+        ``[n_moe_layers, 2]`` counts on the CPU, or ``None`` when the counts
+        aren't collected.
         """
         if not self._ep_drop_stats_enabled:
             return None
         local_L2 = self._ep_drop_stats_L2
         overflow_L = getattr(self, "_ep_overflow_L", None)
+        received_L = getattr(self, "_ep_received_L", None)
         if local_L2 is None:
             # Untraced step (compile.mode is not aot_fx_trace): the forward
             # left the counts on the MoE layers.
             from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
                 collect_ep_drop_stat_tensors,
                 collect_ep_overflow_stat_tensors,
+                collect_ep_received_stat_tensors,
             )
 
             (local_L2,) = collect_ep_drop_stat_tensors(self.model_parts)
             overflow = collect_ep_overflow_stat_tensors(self.model_parts)
             overflow_L = overflow[0] if overflow else None
+            received = collect_ep_received_stat_tensors(self.model_parts)
+            received_L = received[0] if received else None
         if overflow_L is not None and overflow_L.shape[0] != local_L2.shape[0]:
             # Only some layers are chunked: no per-layer column to attach.
             overflow_L = None
+        if received_L is not None and received_L.shape[0] != local_L2.shape[0]:
+            received_L = None
         with torch.no_grad():
             # A rank counts dropped routes for the rows it receives and total
             # routes for the tokens it sends, so the sum must span every rank
@@ -831,20 +892,67 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 if self.parallelism_context.ep_enabled
                 else None
             )
+            tp_pg = tp_mesh.get_group() if tp_mesh is not None else None
             local_counts = local_L2.detach().to(torch.int64)
+            # Scan sink buffers start at -1 (see layer_stack). Reduce a
+            # per-layer missing flag in the same all-reduce so every rank
+            # raises together instead of hanging healthy ranks.
+            missing_mask = (local_counts < 0).any(dim=1)
             if overflow_L is not None:
                 # Sum the overflow routes in the same all-reduce, as a third
                 # column, and split them off afterwards.
-                local_counts = torch.cat(
-                    [local_counts, overflow_L.detach().to(torch.int64)[:, None]],
-                    dim=1,
-                )
+                ov_i64 = overflow_L.detach().to(torch.int64)
+                missing_mask = missing_mask | (ov_i64 < 0)
+                local_counts = torch.cat([local_counts, ov_i64[:, None]], dim=1)
+            if received_L is not None:
+                missing_mask = missing_mask | (received_L.detach() < 0)
+            local_counts = torch.cat(
+                [local_counts, missing_mask.to(torch.int64)[:, None]], dim=1
+            )
             global_counts = dist_utils.dist_sum_tensor(
                 local_counts,
                 loss_mesh,
-                extra_pg=tp_mesh.get_group() if tp_mesh is not None else None,
+                extra_pg=tp_pg,
             ).cpu()
+            missing_L = global_counts[:, -1]
+            if (missing_L > 0).any():
+                missing = (missing_L > 0).nonzero().flatten().tolist()
+                raise RuntimeError(
+                    "EP drop stats were not recorded for MoE layer(s) "
+                    f"{missing}; a stacked or scanned layer skipped its stats."
+                )
             global_L2 = global_counts[:, :2]
+            max_rank_str = ""
+            if received_L is not None:
+                # Per-rank drop rate on the receiving rank (dropped / received),
+                # bounded in [0, 100%] and represented as int32 ppm [0, 1_000_000]
+                # for a safe all-reduce max on every backend.
+                recv_i64 = received_L.detach().to(torch.int64)
+                dropped_i64 = local_L2[:, 0].detach().to(torch.int64)
+                rank_drop_ppm_L = (
+                    torch.where(
+                        recv_i64 > 0,
+                        (dropped_i64 * 1_000_000) // recv_i64.clamp_min(1),
+                        torch.zeros_like(dropped_i64),
+                    )
+                    .to(torch.int32)
+                    .contiguous()
+                )
+                max_rank_ppm_L = (
+                    _dist_max_tensor(
+                        rank_drop_ppm_L,
+                        loss_mesh,
+                        extra_pg=tp_pg,
+                    )
+                    .cpu()
+                    .to(torch.int64)
+                )
+                max_rank_pct = float(max_rank_ppm_L.max().item()) / 10_000.0
+                max_rank_layer_idx = int(max_rank_ppm_L.argmax().item())
+                max_rank_str = (
+                    f" max_rank_drop_of_received={max_rank_pct:.4f}%"
+                    f" (moe_layer={max_rank_layer_idx})"
+                )
         dropped_L = global_L2[:, 0].to(torch.float64)
         routes_L = global_L2[:, 1].to(torch.float64)
         total_dropped = int(global_L2[:, 0].sum().item())
@@ -864,7 +972,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             f"({overall_pct:.4f}%) "
             f"max_layer_drop={max_layer_pct:.4f}% (moe_layer={max_layer_idx}) "
             f"layers_with_drops={int((dropped_L > 0).sum().item())}"
-            f"/{global_L2.shape[0]}"
+            f"/{global_L2.shape[0]}{max_rank_str}"
         )
         if overflow_L is not None:
             # Chunked overflow drops nothing; this is the tail's depth.
@@ -1238,9 +1346,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 else:
                     fwd_bwd_fn = _make_tpu_fwd_bwd_step(
                         model,
-                        self.loss_fn,
+                        self._traced_loss_fn(model),
                         collect_moe_routing_metrics=self._collect_moe_routing_metrics,
                     )
+                fwd_bwd_fn = _with_aux_loss_denominator(fwd_bwd_fn)
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
@@ -1325,11 +1434,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
             outputs = FwdBwdOutputs(
                 loss=loss, grads=grads, routing_metrics=(), loss_metrics={}
             )
-        self.last_loss_metrics = outputs.loss_metrics
+        loss_metrics = self._pop_aux_loss_outputs(model, outputs.loss_metrics)
+        self.last_loss_metrics = loss_metrics
         self.loss_metrics = (
-            outputs.loss_metrics
-            if isinstance(outputs.loss_metrics, dict)
-            else {}
+            loss_metrics if isinstance(loss_metrics, dict) else {}
         )
         if self._collect_moe_routing_metrics:
             set_moe_routing_metric_tensors([model], list(outputs.routing_metrics))
@@ -1347,6 +1455,12 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
 
         return outputs.loss
 
+    def _traced_loss_fn(self, model: nn.Module) -> Callable:
+        """The loss function a traced step calls: ``self.loss_fn``, plus the
+        ``AuxLoss`` buffers when the model has aux losses."""
+        if not self._aux_loss_outputs_enabled:
+            return self.loss_fn
+        return _with_aux_loss_outputs(self.loss_fn, model)
 
 def _data_id(t: torch.Tensor) -> int:
     # run_traced wraps each DTensor output on its own, so two DTensor grads
@@ -1393,18 +1507,83 @@ def _check_in_graph_optimizer_grad_accum(
         )
 
 
+def _aux_losses_with_buffer(model: nn.Module) -> dict[str, AuxLoss]:
+    """The model's ``AuxLoss`` modules that keep an ``instance_acc`` buffer, by FQN.
+
+    ``MoELoadBalanceAuxLoss`` deletes it (models/common/moe.py:254): it logs
+    through the MoE routing metrics instead.
+    """
+    return {
+        fqn: module
+        for fqn, module in model.named_modules()
+        if isinstance(module, AuxLoss) and "instance_acc" in module._buffers
+    }
+
+
+def _with_aux_loss_outputs(loss_fn: Callable, model: nn.Module) -> Callable:
+    """Returns ``loss_fn`` with each ``AuxLoss`` buffer added to its metrics.
+
+    An aux loss adds its value to its ``instance_acc`` buffer in the forward,
+    but in a traced step that write does not reach the eager buffer, so the
+    logged ``<aux loss>/mean`` stayed 0. The wrapped loss returns
+    ``(loss, (metrics, {fqn: instance_acc}))``, read after the forward, and
+    ``TpuGraphTrainingEngine._pop_aux_loss_outputs`` copies the values back. A
+    layer whose aux loss does not run in this step returns its buffer
+    unchanged.
+    """
+
+    def loss_with_aux_loss_outputs(pred, labels, **kwargs):
+        result = loss_fn(pred, labels, **kwargs)
+        # Same convention as ``compute_annotated_loss``: a bare loss has no metrics.
+        loss, metrics = result if isinstance(result, tuple) else (result, {})
+        aux_loss_buffers = {
+            fqn: module.instance_acc.clone()
+            for fqn, module in _aux_losses_with_buffer(model).items()
+        }
+        return loss, (metrics, aux_loss_buffers)
+
+    return loss_with_aux_loss_outputs
+
+
+def _with_aux_loss_denominator(step_fn: Callable) -> Callable:
+    """Returns ``step_fn`` with ``AuxLoss``'s step denominator bound to its
+    ``global_valid_tokens`` argument.
+
+    ``AuxLoss.inject`` reads the class variable ``AuxLoss._step_denominator``,
+    which ``TrainingEngine.prepare_step`` sets eagerly. Read while tracing, it
+    is a tensor from outside the graph, so the graph kept step 1's value as a
+    constant and the cached step scaled every later aux loss by step 1's
+    token count. Bound to the traced argument, it is a graph input. Restored
+    afterwards so eager code never sees a traced tensor.
+    """
+
+    def step_with_aux_loss_denominator(
+        inputs, labels, global_valid_tokens, extra_kwargs
+    ):
+        eager_denominator = AuxLoss._step_denominator
+        AuxLoss._step_denominator = global_valid_tokens
+        try:
+            return step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
+        finally:
+            AuxLoss._step_denominator = eager_denominator
+
+    return step_with_aux_loss_denominator
+
+
 def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     """Returns ``step_fn`` with the MoE layers' EP drop stats as an extra output.
 
     The step's own outputs (a ``FwdBwdOutputs``) stay
-    nested as the first element of an ``(outputs, stats, overflow)`` triple
-    (``overflow`` is ``[overflow_L]`` for chunked overflow, else ``[]``), so
-    the traced output spec rebuilds them with their field names, and
-    ``TpuGraphTrainingEngine._pop_ep_drop_stat_outputs`` unwraps the triple.
+    nested as the first element of an ``(outputs, stats, overflow, received)``
+    tuple (``overflow`` is ``[overflow_L]`` for chunked overflow, else ``[]``;
+    ``received`` is ``[received_L]`` when available, else ``[]``), so the
+    traced output spec rebuilds them with their field names, and
+    ``TpuGraphTrainingEngine._pop_ep_drop_stat_outputs`` unwraps the tuple.
     """
     from torchtitan.experiments.tpu.components.token_dispatcher import (  # pylint: disable=g-import-not-at-top
         collect_ep_drop_stat_tensors,
         collect_ep_overflow_stat_tensors,
+        collect_ep_received_stat_tensors,
     )
 
     def step_with_ep_drop_stats(inputs, labels, global_valid_tokens, extra_kwargs):
@@ -1412,7 +1591,9 @@ def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
         (stats_L2,) = collect_ep_drop_stat_tensors([model])
         # `[overflow_L]` with `ep_overflow_mode="chunked"`, else `[]`.
         overflow = collect_ep_overflow_stat_tensors([model])
-        return outputs, stats_L2, overflow
+        # `[received_L]` for receiving-rank drop rates, else `[]`.
+        received = collect_ep_received_stat_tensors([model])
+        return outputs, stats_L2, overflow, received
 
     return step_with_ep_drop_stats
 
@@ -1574,12 +1755,17 @@ class TpuGraphTrainer(GraphTrainer):
             self._mfu_benchmark.record(
                 self.engine.num_completed_steps, self.engine.ntokens_seen
             )
-        if self.engine.num_completed_steps in (1, 5, self.config.training.steps):
-            self.engine._maybe_log_ep_drop_stats()  # pylint: disable=protected-access
+        step = self.engine.num_completed_steps
         # Metrics steps already wait for the device to log the loss.
+        log_metrics_step = self.metrics_processor.should_log(step)
+        if step in (1, 5, self.config.training.steps) or (
+            self.engine._ep_load_stats_enabled  # pylint: disable=protected-access
+            and log_metrics_step
+        ):
+            self.engine._maybe_log_ep_drop_stats()  # pylint: disable=protected-access
         if (
             self.engine._ep_load_stats_enabled  # pylint: disable=protected-access
-            and self.metrics_processor.should_log(self.engine.num_completed_steps)
+            and log_metrics_step
         ):
             self.engine._maybe_log_ep_load_stats()  # pylint: disable=protected-access
 

@@ -53,6 +53,7 @@ from torchtitan.models.common.moe import (
     BatchWiseLoadBalanceLoss,
     MicrobatchWiseLoadBalanceLoss,
     MoE,
+    MoELoadBalanceAuxLoss,
 )
 from torchtitan.models.gpt_oss import build_model_config as gpt_oss_build_model_config
 from torchtitan.models.qwen3 import build_model_config as qwen3_build_model_config
@@ -201,6 +202,20 @@ class TestMicrobatchWiseLoadBalanceLoss(_AuxLossTestCase):
             ref_total / self.denominator,
             places=3,
         )
+        self.assertEqual(loss.instance_acc.item(), 0.0)
+
+    def test_zero_skips_losses_without_a_buffer(self):
+        """MoELoadBalanceAuxLoss has no ``instance_acc``; the roll-up skips it
+        and still clears the losses that have one."""
+        loss = _make_loss(self.coeff, self.denominator)
+        loss.instance_acc.fill_(2.0)
+        no_buffer = MoELoadBalanceAuxLoss(
+            MoELoadBalanceAuxLoss.Config(
+                type="sequence_wise", top_k=self.K, coeff=_COEFF
+            )
+        )
+        _zero_aux_losses([torch.nn.Sequential(no_buffer, loss)])
+        self.assertEqual(AuxLoss.group_acc[_METRIC_KEY].item(), 2.0)
         self.assertEqual(loss.instance_acc.item(), 0.0)
 
     def test_masked_routing_rows_do_not_affect_aux_loss(self):

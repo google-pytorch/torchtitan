@@ -240,14 +240,21 @@ def mla_attention(
     mask_bits: torch.Tensor | None = None,
     save_output_fp8: bool = False,
     fused_output_quant: bool = False,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
   """MLA attention on unsplit projections; see the module docstring.
 
   ``fused_output_quant`` (with ``save_output_fp8``): the Splash forward's
   epilogue writes the e4m3 o and its scales, so no BF16 o reaches HBM.
+
+  With ``return_lse``, returns ``(o, lse)``: lse is each head's log-sum-exp
+  over the keys a query attends to, ``[B, H, 1, S]`` f32, with no gradient
+  (DeepSeek-V3.2's indexer loss reads it).
   """
   if mask_bits is not None and save_output_fp8:
     raise ValueError("mask_bits needs save_output_fp8=False")
+  if return_lse and save_output_fp8:
+    raise ValueError("return_lse needs save_output_fp8=False")
   tiles = mla_splash.forward_tiles(
       q.shape[1], kv.shape[-1] // 256, k_pe.shape[-1])
   q, kv, k_pe, cos, sin, segment_ids = (
@@ -255,9 +262,9 @@ def mla_attention(
   if not save_output_fp8:
     # The region lets a scan body's memory policy keep the output and LSE.
     with annotate_region(ATTENTION_INNER_ATTENTION):
-      o, _ = mla_attn_op(q, kv, k_pe, cos, sin, segment_ids, mask_bits, scale,
-                         *tiles)
-    return o
+      o, lse = mla_attn_op(q, kv, k_pe, cos, sin, segment_ids, mask_bits,
+                           scale, *tiles)
+    return (o, lse.detach()) if return_lse else o
   # Detached outside the region, so the region saves only the op's outputs
   # (e4m3 o, scales, LSE).
   q_const, kv_const, k_pe_const = q.detach(), kv.detach(), k_pe.detach()

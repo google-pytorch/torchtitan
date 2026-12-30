@@ -315,6 +315,247 @@ class TestParallelismContextValidation(unittest.TestCase):
         # Should be tp * (cp * 2) = 4 * 4 = 16
         self.assertEqual(parallelism_context.seq_len_divisor, 16)
 
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_tpu_topo_mesh_shape_validation(self):
+        """Test validation and from_config forwarding for tpu_topo_mesh_shape."""
+        cfg = ParallelismConfig(
+            data_parallel_shard_degree=-1,
+            context_parallel_degree=8,
+            expert_parallel_degree=16,
+            enable_tpu_topo_mesh=True,
+            tpu_topo_mesh_shape=(64, 8),
+        )
+        pctx = ParallelismContext.from_config(cfg, DistributedTopology(world_size=512))
+        self.assertEqual(pctx.tpu_topo_mesh_shape, (64, 8))
+
+        # Explicit tpu_topo_mesh_shape forwards to init_device_mesh even with cp > 1
+        # and takes precedence over enable_tpu_ep_topo_mesh.
+        seen = {}
+
+        def fake_init_device_mesh(
+            dev_type,
+            mesh_shape,
+            mesh_dim_names=None,
+            enable_tpu_topo_mesh=False,
+            topo_mesh_shape=None,
+            allow_topo_fallback=True,
+        ):
+            seen["mesh_shape"] = mesh_shape
+            seen["topo_mesh_shape"] = topo_mesh_shape
+            seen["enable_tpu_topo_mesh"] = enable_tpu_topo_mesh
+            seen["allow_topo_fallback"] = allow_topo_fallback
+            raise StopIteration
+
+        with patch(
+            "torchtitan.distributed.parallelism_context.init_device_mesh",
+            side_effect=fake_init_device_mesh,
+        ):
+            with self.assertRaises(StopIteration):
+                pctx.build_mesh()
+        self.assertEqual(seen["mesh_shape"], (512,))
+        self.assertEqual(seen["topo_mesh_shape"], (64, 8))
+        self.assertTrue(seen["enable_tpu_topo_mesh"])
+        self.assertFalse(seen["allow_topo_fallback"])
+
+        # Precedence over auto enable_tpu_ep_topo_mesh when cp=1, ep=16
+        # (auto EP shape would be (32, 16), explicit (64, 8) must win).
+        seen.clear()
+        pctx_precedence = ParallelismContext(
+            dp_replicate=1,
+            dp_shard=512,
+            cp=1,
+            tp=1,
+            pp=1,
+            ep=16,
+            world_size=512,
+            enable_tpu_topo_mesh=True,
+            enable_tpu_ep_topo_mesh=True,
+            tpu_topo_mesh_shape=(64, 8),
+        )
+        with patch(
+            "torchtitan.distributed.parallelism_context.init_device_mesh",
+            side_effect=fake_init_device_mesh,
+        ):
+            with self.assertRaises(StopIteration):
+                pctx_precedence.build_mesh()
+        self.assertEqual(seen["topo_mesh_shape"], (64, 8))
+        self.assertFalse(seen["allow_topo_fallback"])
+
+        # Requires enable_tpu_topo_mesh=True.
+        with self.assertRaisesRegex(ValueError, "enable_tpu_topo_mesh=True"):
+            ParallelismContext(
+                dp_replicate=1,
+                dp_shard=64,
+                cp=8,
+                tp=1,
+                pp=1,
+                ep=16,
+                world_size=512,
+                enable_tpu_topo_mesh=False,
+                tpu_topo_mesh_shape=(64, 8),
+            )
+
+        # Rejects empty, non-positive, and mismatched-product shapes.
+        for bad_shape in ((), (64, 0), (32, 8)):
+            with self.assertRaises(ValueError):
+                ParallelismContext(
+                    dp_replicate=1,
+                    dp_shard=64,
+                    cp=8,
+                    tp=1,
+                    pp=1,
+                    ep=16,
+                    world_size=512,
+                    enable_tpu_topo_mesh=True,
+                    tpu_topo_mesh_shape=bad_shape,
+                )
+
+    def test_init_device_mesh_tpu_topo_mesh_shape_forwarding(self):
+        """Verify init_device_mesh validates/forwards topo_mesh_shape and reshapes."""
+        from torchtitan.distributed import parallelism_context as pc_mod
+
+        calls = []
+
+        def fake_topo_mesh(shape, *, allow_split_physical_axes=False):
+            calls.append((shape, allow_split_physical_axes))
+            return torch.arange(
+                int(torch.tensor(shape).prod().item()), dtype=torch.int64
+            ).reshape(shape)
+
+        built = []
+
+        class _FakeDeviceMesh:
+            def __init__(
+                self,
+                dev_type,
+                rank_mesh,
+                *,
+                mesh_dim_names=None,
+                preserve_rank_order=False,
+            ):
+                built.append(
+                    (dev_type, tuple(rank_mesh.shape), mesh_dim_names, preserve_rank_order)
+                )
+                self.mesh = rank_mesh
+
+        fake_tpu = type("_FakeTpu", (), {"topology_aware_mesh": staticmethod(fake_topo_mesh)})()
+        with (
+            patch.object(torch, "tpu", fake_tpu, create=True),
+            patch.object(pc_mod, "DeviceMesh", _FakeDeviceMesh),
+        ):
+            pc_mod.init_device_mesh(
+                "tpu",
+                (512,),
+                mesh_dim_names=("world",),
+                enable_tpu_topo_mesh=True,
+                topo_mesh_shape=(64, 8),
+            )
+            pc_mod.init_device_mesh(
+                "tpu",
+                (512,),
+                mesh_dim_names=("world",),
+                enable_tpu_topo_mesh=True,
+                topo_mesh_shape=None,
+            )
+            for bad_shape in ((), (64, 0), (32, 8)):
+                with self.assertRaises(ValueError):
+                    pc_mod.init_device_mesh(
+                        "tpu",
+                        (512,),
+                        mesh_dim_names=("world",),
+                        enable_tpu_topo_mesh=True,
+                        topo_mesh_shape=bad_shape,
+                    )
+
+        # Explicit shape (allow_topo_fallback=False) must propagate topology_aware_mesh errors.
+        def failing_topo_mesh(shape, *, allow_split_physical_axes=False):
+            del shape, allow_split_physical_axes
+            raise ValueError("unsupported topology shape")
+
+        failing_tpu = type(
+            "_FailingTpu", (), {"topology_aware_mesh": staticmethod(failing_topo_mesh)}
+        )()
+        with (
+            patch.object(torch, "tpu", failing_tpu, create=True),
+            patch.object(pc_mod, "DeviceMesh", _FakeDeviceMesh),
+            self.assertRaisesRegex(ValueError, "unsupported topology shape"),
+        ):
+            pc_mod.init_device_mesh(
+                "tpu",
+                (512,),
+                mesh_dim_names=("world",),
+                enable_tpu_topo_mesh=True,
+                topo_mesh_shape=(64, 8),
+                allow_topo_fallback=False,
+            )
+
+        self.assertEqual(calls, [((64, 8), True), ((512,), False)])
+        self.assertEqual(
+            built,
+            [
+                ("tpu", (512,), ("world",), True),
+                ("tpu", (512,), ("world",), True),
+            ],
+        )
+
+    def test_tpu_topo_mesh_shape_4x8x8_coordinates(self):
+        """Verify (64, 8) maps 4x8x8 TPU7x to 2D EP, closed-ring CP, contiguous DP64."""
+        try:
+            from torch_tpu._internal.distributed import device_mesh as tdm
+        except ImportError:
+            self.skipTest("torch_tpu not installed")
+
+        infos = []
+        rank = 0
+        for x in range(4):
+            for y in range(8):
+                for z in range(8):
+                    for c in range(2):
+                        infos.append(
+                            tdm._DeviceStub(
+                                id=rank,
+                                coords=(x, y, z),
+                                core_on_chip=c,
+                                device_kind="TPU7x",
+                                platform="tpu",
+                                process_index=rank // 8,
+                                slice_index=0,
+                            )
+                        )
+                        rank += 1
+
+        rm_true = tdm._rank_mesh_from_infos(
+            infos, (64, 8), allow_split_physical_axes=True
+        )
+        rm_false = tdm._rank_mesh_from_infos(
+            infos, (64, 8), allow_split_physical_axes=False
+        )
+        self.assertTrue(torch.equal(rm_true, rm_false))
+
+        flat = rm_true.reshape(-1).tolist()
+        coords = [
+            (infos[r].coords[0], infos[r].coords[1], infos[r].coords[2], infos[r].core_on_chip)
+            for r in flat
+        ]
+        # Pure (y, z, x, c) 3D torus transpose for 512-way FSDP.
+        yzxc_keys = [(y, z, x, c) for (x, y, z, c) in coords]
+        self.assertEqual(yzxc_keys, sorted(yzxc_keys))
+        # CP=8 is a closed 4-chip x-ring x 2 cores.
+        cp0 = coords[:8]
+        self.assertEqual(sorted({c[0] for c in cp0}), [0, 1, 2, 3])
+        self.assertEqual(len({c[1] for c in cp0}), 1)
+        self.assertEqual(len({c[2] for c in cp0}), 1)
+        # EP=16 is a 2D (x=4, z=2) sub-torus x 2 cores.
+        ep0 = coords[:16]
+        self.assertEqual(sorted({c[0] for c in ep0}), [0, 1, 2, 3])
+        self.assertEqual(len({c[1] for c in ep0}), 1)
+        self.assertEqual(sorted({c[2] for c in ep0}), [0, 1])
+        # DP64 is a contiguous full (y=8, z=8) 2D torus.
+        dp64 = coords[::8]
+        self.assertEqual(sorted({c[1] for c in dp64}), list(range(8)))
+        self.assertEqual(sorted({c[2] for c in dp64}), list(range(8)))
+        self.assertEqual(len({c[0] for c in dp64}), 1)
+
 
 class TestSpmdLayout(DTensorTestBase):
     @property

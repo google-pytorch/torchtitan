@@ -1244,6 +1244,7 @@ def _roe_window_routing_metadata(
     reduce_block_size: int,
     with_overflow: bool = False,
     scores_flat_M: jax.Array | None = None,
+    allow_overflow_scores: bool = False,
 ) -> tuple[jax.Array, ...]:
   """Ring-of-Experts routing keeping only this shard's ``[cap]`` window.
 
@@ -1268,11 +1269,15 @@ def _roe_window_routing_metadata(
 
   The first seven outputs are identical in both modes.
 
-  With ``scores_flat_M``, an output after the first seven holds the FP32
-  scores of the window's slots (``scores_flat_M[window_slot_order_cap]``, 0
-  past ``count``), carried through the expert sort instead of gathered.
+  With ``scores_flat_M``, an output holds the FP32 scores of the window's slots
+  (``scores_flat_M[window_slot_order_cap]``, 0 past ``count``), carried through
+  the expert sort instead of gathered. When ``with_overflow=True`` and
+  ``allow_overflow_scores=True``, ``window_scores_cap`` is appended at index 10
+  and the full expert-sorted ``scores_sorted_M`` (FP32 ``[M]``, matching
+  ``slot_order_M``) at index 11 after the three overflow outputs ``[7:10]`` so
+  the overflow indices stay fixed.
   """
-  if with_overflow and scores_flat_M is not None:
+  if with_overflow and scores_flat_M is not None and not allow_overflow_scores:
     # The scores output would shift the overflow outputs from [7:10] to [8:11].
     raise ValueError(
         "with_overflow=True does not support scores_flat_M; pass"
@@ -1327,21 +1332,29 @@ def _roe_window_routing_metadata(
       meta.tokens,
       meta.blocks,
   )
+  window_scores_out: tuple[jax.Array, ...] = ()
   if sorted_scores:
     valid_cap = jnp.arange(cap, dtype=jnp.int32) < count
     window_scores_cap = jax.lax.dynamic_slice_in_dim(
         jnp.pad(sorted_scores[0], (0, cap)), start, cap, axis=0
     )
-    outputs += (jnp.where(valid_cap, window_scores_cap, 0.0),)
+    window_scores_out = (jnp.where(valid_cap, window_scores_cap, 0.0),)
   if not with_overflow:
-    return outputs
+    return outputs + window_scores_out
   unclamped_group_sizes_e = jnp.diff(local_offsets_ep1).astype(jnp.int32)
   unclamped_count = local_offsets_ep1[local_num_experts] - start
   overflow_start_count_2 = jnp.stack([start, unclamped_count]).astype(jnp.int32)
-  return outputs + (
-      slot_order_i32_M,
-      unclamped_group_sizes_e,
-      overflow_start_count_2,
+  overflow_scores_out = (
+      window_scores_out + (sorted_scores[0],) if sorted_scores else ()
+  )
+  return (
+      outputs
+      + (
+          slot_order_i32_M,
+          unclamped_group_sizes_e,
+          overflow_start_count_2,
+      )
+      + overflow_scores_out
   )
 
 
@@ -1438,19 +1451,59 @@ def _roe_routing_metadata_scores_tpu(
   )
 
 
-@pallas.jax_op("tt_moe::roe_gather_fwd")
-def _roe_gather_fwd(
+@pallas.jax_op("tt_moe::roe_routing_metadata_with_overflow_scores")
+def _roe_routing_metadata_with_overflow_scores_tpu(
+    ids_flat_M: jax.Array,
+    ep_rank_1: jax.Array,
+    scores_flat_M: jax.Array,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _roe_window_routing_metadata(
+      ids_flat_M,
+      ep_rank_1,
+      num_experts=num_experts,
+      ep_size=ep_size,
+      top_k=top_k,
+      num_out_tokens=num_out_tokens,
+      cap=cap,
+      reduce_block_size=reduce_block_size,
+      with_overflow=True,
+      scores_flat_M=scores_flat_M,
+      allow_overflow_scores=True,
+  )
+
+
+def _roe_gather_2d_impl(
     x_all_GD: jax.Array,
     token_ids_sorted_cap: jax.Array,
-    start_count_2: jax.Array,
+    start: jax.Array | int,
+    count: jax.Array | int,
+    *,
     cap: int,
     gather_block_size: int,
     zero_pad_tail: bool,
 ) -> jax.Array:
-  # ``x_all_GD`` is either ``[G, D]`` or already in the kernels' 3D
-  # ``[G, D // 128, 128]`` layout (the EP all-gather moved the 3D view).
+  """Gathers ``[cap, D]`` rows from ``x_all_GD`` (2D or 3D) on TensorCore."""
   if x_all_GD.ndim == 3:
-    g_tokens, dim0, dim1 = x_all_GD.shape
+    _, dim0, dim1 = x_all_GD.shape
     d_dim = dim0 * dim1
     x3d = x_all_GD
   else:
@@ -1470,8 +1523,8 @@ def _roe_gather_fwd(
     return ragged_gather_tc(
         x3d,
         token_ids_sorted_cap,
-        start=start_count_2[0],  # Always 0 for window-sliced tables.
-        num_tokens=start_count_2[1],
+        start=start,
+        num_tokens=count,
         max_out_tokens=cap,
         block_size=eff_block,
         out_2d=True,
@@ -1479,16 +1532,36 @@ def _roe_gather_fwd(
   out3d = ragged_gather_tc(
       x3d,
       token_ids_sorted_cap,
-      start=start_count_2[0],  # Always 0 for window-sliced tables.
-      num_tokens=start_count_2[1],
+      start=start,
+      num_tokens=count,
       max_out_tokens=cap,
       block_size=gather_block_size,
   )
   out2d = out3d.reshape(cap, d_dim)
   if zero_pad_tail:
-    valid = jnp.arange(cap, dtype=jnp.int32) < start_count_2[1]
+    valid = jnp.arange(cap, dtype=jnp.int32) < count
     out2d = jnp.where(valid[:, None], out2d, jnp.zeros((), out2d.dtype))
   return out2d
+
+
+@pallas.jax_op("tt_moe::roe_gather_fwd")
+def _roe_gather_fwd(
+    x_all_GD: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    start_count_2: jax.Array,
+    cap: int,
+    gather_block_size: int,
+    zero_pad_tail: bool,
+) -> jax.Array:
+  return _roe_gather_2d_impl(
+      x_all_GD,
+      token_ids_sorted_cap,
+      start_count_2[0],  # Always 0 for window-sliced tables.
+      start_count_2[1],
+      cap=cap,
+      gather_block_size=gather_block_size,
+      zero_pad_tail=zero_pad_tail,
+  )
 
 
 @pallas.jax_op("tt_moe::roe_gather_bwd")
@@ -1919,6 +1992,49 @@ def roe_compute_routing_with_overflow(
   )
 
 
+def roe_compute_routing_with_overflow_scores(
+    ids_flat_M: torch.Tensor,
+    ep_rank_1: torch.Tensor,
+    scores_flat_M: torch.Tensor,
+    *,
+    num_experts: int,
+    ep_size: int,
+    top_k: int,
+    num_out_tokens: int,
+    cap: int,
+    reduce_block_size: int,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+  """``roe_compute_routing_with_overflow`` plus sorted ``window_scores_cap`` and ``scores_sorted_M``."""
+  if ids_flat_M.dtype != torch.int32:
+    ids_flat_M = ids_flat_M.to(torch.int32)
+  if ep_rank_1.dtype != torch.int32:
+    ep_rank_1 = ep_rank_1.to(torch.int32)
+  return _roe_routing_metadata_with_overflow_scores_tpu(
+      ids_flat_M.contiguous(),
+      ep_rank_1.contiguous(),
+      scores_flat_M.detach().contiguous(),
+      num_experts,
+      ep_size,
+      top_k,
+      num_out_tokens,
+      cap,
+      reduce_block_size,
+  )
+
+
 class _RoESortGather(torch.autograd.Function):
   """Gathers ``x_all_GD`` into ``[cap, D]`` with TC gather-reduce backward.
 
@@ -2170,6 +2286,8 @@ __all__ = [
     "SCALE_DSCORE_BLOCK_ROWS",
     "roe_3d_tokens_unpadded",
     "roe_compute_routing",
+    "roe_compute_routing_with_overflow",
+    "roe_compute_routing_with_overflow_scores",
     "roe_gather_out_2d",
     "roe_gather_row_scales",
     "roe_row_scales_from_window",

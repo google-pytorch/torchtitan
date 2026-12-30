@@ -51,6 +51,7 @@ def use_expert_parallel(
     roe_reduce_block_size: int | None = None,
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
+    router_iterative_topk: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
     roe_fuse_routing_into_token_ag: bool | None = None,
@@ -122,6 +123,11 @@ def use_expert_parallel(
       scores with VPU masks (``TpuTokenChoiceTopKRouter.Config.vpu_gather_fwd``,
       which implies the backward one): ``True`` / ``False`` force it on / off;
       ``None`` preserves the recipe's routers.
+    router_iterative_topk: Optional override for selecting the routers' top-k
+      expert ids via ``top_k`` VPU ``argmax`` + ``where`` iterations
+      (``TpuTokenChoiceTopKRouter.Config.iterative_topk``) instead of
+      ``torch.topk``'s full-width sort: ``True`` / ``False`` force it on / off;
+      ``None`` preserves the recipe's routers.
     quantize_token_all_gather: Optional override for quantizing the tokens
       row-wise to ``float8_e4m3fn`` before the Ring-of-Experts all-gather and
       feeding them to the FP8 W1/W3 GEMM
@@ -141,15 +147,24 @@ def use_expert_parallel(
       (``TpuAllToAllTokenDispatcher.Config.roe_fuse_routing_into_token_ag``);
       ``None`` preserves the dispatcher's setting.
   """
-  if ep_degree > 1 and router_vpu_gather is not None:
+  if ep_degree > 1 and (
+      router_vpu_gather is not None or router_iterative_topk is not None
+  ):
     for _, router, parent, field_name in list(
         model_config.traverse(TokenChoiceTopKRouter.Config)
     ):
-      if not router_vpu_gather and not getattr(router, "vpu_gather_fwd", False):
+      deltas = {}
+      if router_vpu_gather is not None and (
+          router_vpu_gather or getattr(router, "vpu_gather_fwd", False)
+      ):
+        deltas["vpu_gather_fwd"] = router_vpu_gather
+      if router_iterative_topk is not None and (
+          router_iterative_topk or getattr(router, "iterative_topk", False)
+      ):
+        deltas["iterative_topk"] = router_iterative_topk
+      if not deltas:
         continue  # Already off; keep the router's type.
-      replacement = to_tpu_router_config(
-          router, vpu_gather_fwd=router_vpu_gather
-      )
+      replacement = to_tpu_router_config(router, **deltas)
       if isinstance(parent, list):
         parent[field_name] = replacement
       else:
@@ -335,6 +350,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
           tpu_cfg, "ep_roe_sorted_row_scales", None
       ),
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
+      router_iterative_topk=getattr(tpu_cfg, "ep_router_iterative_topk", None),
       quantize_token_all_gather=getattr(
           tpu_cfg, "ep_quantize_token_all_gather", None
       ),

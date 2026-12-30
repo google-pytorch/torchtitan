@@ -188,17 +188,20 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     )
 
   def test_tpu_router_keeps_its_gather_option(self):
-    """The discarding TPU router is still a TPU router with `vpu_gather_bwd`."""
+    """The discarding TPU router is still a TPU router with its TPU options."""
     moe_config = _moe_config(
         load_balance_coeff=None, router_cls=TpuTokenChoiceTopKRouter
     )
     moe_config.router.vpu_gather_bwd = True
+    moe_config.router.iterative_topk = True
     config = tpu_discarded_token_counter(moe_config)
     self.assertIsInstance(config.router, TpuTokenChoiceTopKRouter.Config)
     self.assertTrue(config.router.vpu_gather_bwd)
+    self.assertTrue(config.router.iterative_topk)
     router = config.build().router
     self.assertIsInstance(router, TpuTokenChoiceTopKRouter)
     self.assertTrue(router.vpu_gather_bwd)
+    self.assertTrue(router.iterative_topk)
 
   def test_bias_scheme_keeps_the_router(self):
     """With a coefficient the expert-bias hook reads the counter."""

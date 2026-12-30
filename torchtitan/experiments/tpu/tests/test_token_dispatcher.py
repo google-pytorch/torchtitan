@@ -566,6 +566,200 @@ def test_use_expert_parallel_sets_router_vpu_gather():
     assert not root.router.vpu_gather_fwd
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("num_experts", [16, 512])
+@pytest.mark.parametrize("top_k", [1, 2, 8, 10])
+def test_router_iterative_topk_matches_topk(dtype, num_experts, top_k):
+    """``_iterative_topk_indices`` matches ``torch.topk(sorted=True)``."""
+    from torchtitan.experiments.tpu.components import router as tpu_router
+
+    torch.manual_seed(0)
+    num_tokens = 32
+    scores = torch.randn(num_tokens, num_experts, dtype=dtype)
+    ref_vals, ref_idx = torch.topk(scores, k=top_k, dim=-1, sorted=True)
+    got_idx = tpu_router._iterative_topk_indices(scores, top_k)
+    assert got_idx.dtype == torch.int64
+    assert got_idx.shape == (num_tokens, top_k)
+    got_vals = scores.gather(-1, got_idx)
+    assert torch.equal(got_vals, ref_vals)
+    if dtype == torch.float32:
+        assert torch.equal(got_idx, ref_idx)
+    for row in got_idx:
+        assert len(set(row.tolist())) == top_k
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_router_iterative_topk_ties_and_backward(dtype):
+    """Tie-breaking is deterministic (smallest index first) and router
+    forward + backward gradients match ``TokenChoiceTopKRouter`` bitwise."""
+    from torchtitan.experiments.tpu.components import router as tpu_router
+    from torchtitan.experiments.tpu.components.router import (
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Softmax
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import TokenChoiceTopKRouter
+
+    tied = torch.tensor(
+        [
+            [1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.0, 0.0],
+            [0.0, 2.0, 1.0, 2.0, 1.0, 2.0, 0.0, 0.0],
+            [-5.0, -5.0, -5.0, -5.0, -5.0, -5.0, -5.0, -5.0],
+        ],
+        dtype=dtype,
+    )
+    got = tpu_router._iterative_topk_indices(tied, 4)
+    expected = torch.tensor(
+        [
+            [0, 1, 2, 3],
+            [1, 3, 5, 2],
+            [0, 1, 2, 3],
+        ],
+        dtype=torch.int64,
+    )
+    assert torch.equal(got, expected)
+
+    # Full router forward + backward parity (with expert bias and route_norm).
+    torch.manual_seed(7)
+    num_tokens, dim, num_experts, top_k = 16, 12, 32, 8
+    base_cfg = TokenChoiceTopKRouter.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        score_func=Softmax.Config(),
+        route_norm=True,
+        route_scale=1.5,
+    )
+    ref_router = base_cfg.build()
+    with torch.no_grad():
+        ref_router.gate.weight.normal_()
+    tpu_router_mod = TpuTokenChoiceTopKRouter.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        score_func=Softmax.Config(),
+        route_norm=True,
+        route_scale=1.5,
+        vpu_gather_fwd=True,
+        iterative_topk=True,
+    ).build()
+    tpu_router_mod.load_state_dict(ref_router.state_dict())
+
+    x_ref = torch.randn(num_tokens, dim, dtype=dtype, requires_grad=True)
+    x_tpu = x_ref.detach().clone().requires_grad_(True)
+    expert_bias = torch.randn(num_experts, dtype=torch.float32) * 0.1
+    grad_out = torch.randn(num_tokens, top_k, dtype=torch.float32)
+
+    ref_scores, ref_ids, _ = ref_router(x_ref, expert_bias)
+    ref_scores.backward(grad_out)
+
+    with mock.patch.object(
+        tpu_router_mod, "_should_use_iterative_topk", return_value=True
+    ), mock.patch.object(
+        tpu_router,
+        "_iterative_topk_indices",
+        wraps=tpu_router._iterative_topk_indices,
+    ) as iter_topk:
+        tpu_scores, tpu_ids, _ = tpu_router_mod(x_tpu, expert_bias)
+    assert iter_topk.call_count == 1
+    tpu_scores.backward(grad_out)
+
+    assert torch.equal(tpu_ids, ref_ids)
+    assert torch.equal(tpu_scores, ref_scores)
+    assert torch.equal(x_tpu.grad, x_ref.grad)
+    assert torch.equal(tpu_router_mod.gate.weight.grad, ref_router.gate.weight.grad)
+
+
+def test_use_expert_parallel_sets_router_iterative_topk():
+    from torchtitan.config.configurable import Configurable
+    from torchtitan.experiments.tpu.components.expert_parallel import (
+        use_expert_parallel,
+    )
+    from torchtitan.experiments.tpu.components.router import (
+        TpuDeepSeekV3Router,
+        TpuRoundRobinTokenChoiceTopKRouter,
+        TpuTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Sigmoid
+    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.moe import (
+        RoundRobinTokenChoiceTopKRouter,
+        TokenChoiceTopKRouter,
+    )
+    from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Root(Configurable.Config):
+        router: TokenChoiceTopKRouter.Config
+
+    root = Root(
+        router=TokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
+        )
+    )
+    # Off by default; False on an upstream router keeps its type.
+    use_expert_parallel(root, ep_degree=2, router_iterative_topk=False)
+    assert type(root.router) is TokenChoiceTopKRouter.Config
+
+    use_expert_parallel(
+        root, ep_degree=2, router_vpu_gather=True, router_iterative_topk=True
+    )
+    assert type(root.router) is TpuTokenChoiceTopKRouter.Config
+    router = root.router.build()
+    assert router.vpu_gather_fwd and router.vpu_gather_bwd and router.iterative_topk
+
+    # Turning iterative_topk off preserves vpu_gather_fwd; None preserves both.
+    use_expert_parallel(root, ep_degree=2, router_iterative_topk=None)
+    assert root.router.iterative_topk and root.router.vpu_gather_fwd
+    use_expert_parallel(root, ep_degree=2, router_iterative_topk=False)
+    assert root.router.vpu_gather_fwd and not root.router.iterative_topk
+
+    # Round-robin and group-limited DeepSeek-V3 routers preserve their MRO
+    # `_select_experts` even when iterative_topk is set.
+    rr_root = Root(
+        router=RoundRobinTokenChoiceTopKRouter.Config(
+            num_experts=4,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=4),
+            score_func=Sigmoid.Config(),
+        )
+    )
+    use_expert_parallel(rr_root, ep_degree=2, router_iterative_topk=True)
+    assert type(rr_root.router) is TpuRoundRobinTokenChoiceTopKRouter.Config
+    rr_router = rr_root.router.build()
+    with mock.patch.object(
+        rr_router, "_should_use_iterative_topk", return_value=True
+    ):
+        _, rr_ids, _ = rr_router(torch.randn(6, 8))
+    expected_rr = torch.arange(12, dtype=torch.int64).reshape(6, 2) % 4
+    assert torch.equal(rr_ids, expected_rr)
+
+    ds_root = Root(
+        router=DeepSeekV3Router.Config(
+            num_experts=8,
+            top_k=2,
+            gate=RouterGateLinear.Config(in_features=8, out_features=8),
+            score_func=Sigmoid.Config(),
+            num_expert_groups=4,
+            num_limited_groups=2,
+        )
+    )
+    use_expert_parallel(ds_root, ep_degree=2, router_iterative_topk=True)
+    assert type(ds_root.router) is TpuDeepSeekV3Router.Config
+    ds_router = ds_root.router.build()
+    assert ds_router.num_expert_groups == 4 and ds_router.iterative_topk
+    with mock.patch.object(
+        ds_router, "_should_use_iterative_topk", return_value=True
+    ):
+        _, ds_ids, _ = ds_router(torch.randn(6, 8))
+    # Each token's experts span at most `num_limited_groups=2` groups.
+    groups = ds_ids // 2
+    assert max(len(set(row.tolist())) for row in groups) <= 2
+
+
 @pytest.mark.parametrize("reuse_inverse", [False, True])
 def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     num_experts, top_k = 3, 2

@@ -49,3 +49,19 @@ def test_on_static_uniform(monkeypatch):
   assert not torch.equal(got[0].input, src[0].input)
   again = list(itertools.islice(_trainer().microbatch_generator(_mbs(1)), 1))
   assert torch.equal(again[0].input, got[0].input)        # seeded
+
+
+def test_full_causal_positions(monkeypatch):
+  monkeypatch.delenv("TT_STATIC_RANDOM_TOKENS", raising=False)
+  monkeypatch.setenv("TT_STATIC_FULL_CAUSAL", "4")
+  src = _mbs(2)
+  got = list(itertools.islice(_trainer().microbatch_generator(src), len(src)))
+  for g, s in zip(got, src):
+    assert torch.equal(g.positions, torch.arange(4).repeat(2, 1))   # one segment per row
+    assert torch.equal(g.input, s.input) and torch.equal(g.labels, s.labels)
+
+
+def test_full_causal_rejects_partial_rows(monkeypatch):
+  monkeypatch.setenv("TT_STATIC_FULL_CAUSAL", "3")
+  with pytest.raises(ValueError, match="not whole rows"):
+    list(itertools.islice(_trainer().microbatch_generator(_mbs(1)), 1))

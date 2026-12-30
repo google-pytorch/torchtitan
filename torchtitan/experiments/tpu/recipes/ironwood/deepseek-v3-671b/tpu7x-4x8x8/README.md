@@ -33,23 +33,23 @@ and cluster setup.
   weights applied before W2, and a fused BF16 backward gather.
 - **Expert matmuls:** `gmm_v2` kernels on a fused W1/W3 weight (`w13_ED2F`),
   with tiles swept for D = 7168, F = 2048 (`_DSV3_BF16_GMM_V2_TILINGS`).
-- **MLA Splash attention:** the packed-q MLA Splash kernel. Packed 4K rows are
-  reordered within windows of 256 rows so microbatches get similar attention
-  cost (`dataloader.balance_attention_window = 256`).
+- **MLA Splash attention:** the packed-q MLA Splash kernel. Documents are
+  packed into 4,096-token rows; within each window of 256 rows, rows are
+  assigned to the 2 microbatches by attention cost, so neither microbatch
+  waits on the other (`dataloader.balance_attention_window = 256`).
 - **Memory:** the dense and MoE layers run as two scans (3 and 58 layers).
-  `memory_policy = "tpu_selective_and_offload"`: each layer's input and output
-  are offloaded to host (`scan_offload = ("layer_input", "layer_output")`,
-  `scan_offload_min_bytes = 1`), the MLA kernel's output and the layer output
-  are saved (`save_regions = ("attention.inner_attention", "layer_output")`),
-  and the rest of the layer is recomputed in backward.
-- **MoE pipeline:** each MoE layer runs as 2 microbatches, with SparseCore
-  dispatch stages in parallel with TensorCore compute stages
-  (`scan_moe_pipeline = 3`), kept in order by barriers in forward and backward
-  (`scan_moe_pipeline_barriers = 2`). Microbatch 1's combine reduce-scatter
-  carries into the next layer, where it runs alongside microbatch 0's
-  attention, router and shared expert (`scan_moe_cross_layer`). The backward
-  body drops its recomputed copies of the forward barriers, except on the
-  token all-gather inputs.
+  `memory_policy = "tpu_selective_and_offload"`: each layer's input is
+  offloaded to host; in MoE layers, microbatch 1's hidden state, which the
+  cross-layer step below needs in backward, is offloaded too
+  (`scan_offload = ("layer_input", "layer_output")`). The MLA kernel's output
+  is saved (`save_regions`), and the rest of the layer is recomputed in
+  backward.
+- **MoE pipeline:** each MoE layer splits its tokens into 2 microbatches.
+  Each stage pairs SparseCore-only token movement for one microbatch with
+  TensorCore-only compute for the other (`scan_moe_pipeline = 3`), and
+  barriers between stages keep that pairing in forward and backward
+  (`scan_moe_pipeline_barriers = 2`). Microbatch 1's last token combine runs
+  during the next layer's attention on microbatch 0 (`scan_moe_cross_layer`).
 - **Both SparseCores:** for collectives of 4 MiB and up, EP token all-gathers
   and EP token reduce-scatters are pinned to SparseCore 0, and expert-FSDP and
   dense (up to 512-way) weight all-gathers and the expert weight-gradient
@@ -88,7 +88,10 @@ The 4/core recipe uses 97% of the 96 GiB HBM per core.
 
 Software: torch 2.16.0.dev20261120, torch_tpu 0.3.0.dev20261123010716,
 libtpu 0.0.55, jax/jaxlib 0.12.0.1, tokamax 0.0.19.dev20261209,
-spmd_types 0.3.2.
+spmd_types 0.3.2. Build the image with the PyTorch nightly and TorchTPU from
+source (Option B in the TPU [README](../../../../README.md)): the recipe saves
+activations inside the scan (`save_regions`), which needs PyTorch 2.16 or the
+nightly.
 
 ## Data
 

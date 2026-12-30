@@ -1,4 +1,4 @@
-"""Tests for goodput recording and monitoring in the TPU graph trainer."""
+"""Tests for goodput recording and monitoring in the TPU trainers."""
 
 import contextlib
 import dataclasses
@@ -920,6 +920,173 @@ class MonitorTest(_GoodputTestCase):
     self.monitoring_lib.GoodputMonitor.assert_not_called()
 
 
+class TPUTrainerHooksTest(_GoodputTestCase):
+  """The goodput hooks of the regular TPUTrainer and its engine (train.py)."""
+
+  def setUp(self):
+    super().setUp()
+    from torchtitan.experiments.tpu import train as train_module  # pylint: disable=g-import-not-at-top
+
+    self.train_module = train_module
+    # Skips the heavy Trainer.__init__; the hooks only use `engine` and
+    # `validator`.
+    self.trainer = train_module.TPUTrainer.__new__(train_module.TPUTrainer)
+    self.trainer.engine = mock.Mock(num_completed_steps=0)
+    self.trainer.validator = None
+    # A clock that advances 1 s per read, so every timed call has a duration.
+    self.enter_context(
+        mock.patch.object(
+            goodput_checkpointer,
+            "_utc_now",
+            side_effect=(100.0 + i for i in range(1000)),
+        )
+    )
+    goodput.initialize(
+        goodput.GoodputConfig(enable_goodput_recording=True, job_name="run")
+    )
+
+  def test_engine_records_tpu_init_then_starts_preparation(self):
+    engine_cls = self.train_module.TpuTrainingEngine
+    engine = engine_cls.__new__(engine_cls)
+    order = mock.Mock()
+    order.attach_mock(self.recorder.record_tpu_init_start_time, "init_start")
+    order.attach_mock(self.recorder.record_tpu_init_end_time, "init_end")
+    order.attach_mock(
+        self.recorder.record_training_preparation_start_time, "prep_start"
+    )
+    base_init = mock.Mock()
+    order.attach_mock(base_init, "base_init")
+    with mock.patch.object(
+        self.train_module.TrainingEngine,
+        "_initialize_distributed_runtime",
+        base_init,
+    ):
+      engine._initialize_distributed_runtime()  # pylint: disable=protected-access
+    self.assertEqual(
+        order.mock_calls,
+        [
+            mock.call.init_start(),
+            mock.call.base_init(),
+            mock.call.init_end(),
+            mock.call.prep_start(),
+        ],
+    )
+
+  def test_staging_wait_is_folded_into_the_next_save_step(self):
+    checkpointer = _FakeCheckpointer(async_mode="async_with_pinned_mem")
+    self.trainer.engine.checkpointer = checkpointer
+    goodput.wrap_trainer_badput(self.trainer)
+    engine = self.trainer.engine
+    engine.num_completed_steps = 5
+    self.assertTrue(checkpointer.save(5))  # Leaves a staging copy in flight.
+    self.recorder.reset_mock()
+    # Step 6: optimizer_step() waits for staging before the step counter
+    # increments, then save() runs on the completed step.
+    checkpointer.maybe_wait_for_staging()
+    engine.num_completed_steps = 6
+    self.assertFalse(checkpointer.save(6))
+    self.recorder.record_checkpoint_save_stats.assert_called_once()
+    self.assertEqual(
+        self.recorder.record_checkpoint_save_stats.call_args.kwargs["step"], 6
+    )
+
+  def test_nothing_is_wrapped_when_goodput_is_off(self):
+    goodput.shutdown()
+    fake = _FakeCheckpointer()
+    self.trainer.engine.checkpointer = fake
+    validator = mock.Mock()
+    original_validate = validator.validate
+    self.trainer.validator = validator
+    goodput.wrap_trainer_badput(self.trainer)
+    self.assertNotIn("save", vars(fake))
+    self.assertIs(validator.validate, original_validate)
+
+
+class TrainerInitTest(_GoodputTestCase):
+  """Both TPU trainers wrap the checkpointer that is used, after the MTC swap."""
+
+  def setUp(self):
+    super().setUp()
+    goodput.initialize(
+        goodput.GoodputConfig(enable_goodput_recording=True, job_name="run")
+    )
+
+  def _build(self, trainer_name, stack):
+    """Builds a trainer with MTC on; returns (trainer, old, new checkpointer).
+
+    Args:
+      trainer_name: "TPUTrainer" or "TpuGraphTrainer".
+      stack: An `ExitStack` that holds the patches.
+    """
+    from torchtitan.experiments.tpu import train as train_module  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.checkpointer import mtc_dcp  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.components import loss as loss_module  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.graph_trainer import tpu_graph_trainer  # pylint: disable=g-import-not-at-top
+
+    old, new = _FakeCheckpointer(), _FakeCheckpointer()
+
+    def base_init(trainer, config):
+      del config
+      trainer.engine = mock.Mock(
+          checkpointer=old, num_completed_steps=0, _optimizer_in_graph=False
+      )
+      trainer.validator = None
+
+    @contextlib.contextmanager
+    def defer_checkpointer(config):
+      del config
+      yield True
+
+    def build_mtc_checkpointer(trainer):
+      trainer.engine.checkpointer = new
+      return new
+
+    if trainer_name == "TPUTrainer":
+      trainer_cls = train_module.TPUTrainer
+      base_cls = train_module.torchtitan.trainer.Trainer
+      # Not a TPUTrainerConfig and no model: skips the vocab/FFN setup.
+      config = mock.Mock(model=None)
+    else:
+      trainer_cls = train_module.TpuGraphTrainer
+      base_cls = tpu_graph_trainer.GraphTrainer
+      config = mock.Mock()
+      config.tpu_config.enable_mfu_benchmark = False
+      stack.enter_context(
+          mock.patch.object(
+              tpu_graph_trainer, "apply_tpu_graph_trainer_model_transforms"
+          )
+      )
+      stack.enter_context(
+          mock.patch.object(loss_module, "set_global_vocab_size")
+      )
+    stack.enter_context(
+        mock.patch.object(base_cls, "__init__", autospec=True,
+                          side_effect=base_init)
+    )
+    stack.enter_context(
+        mock.patch.object(
+            mtc_dcp, "defer_checkpointer_if_mtc", side_effect=defer_checkpointer
+        )
+    )
+    stack.enter_context(
+        mock.patch.object(
+            mtc_dcp,
+            "build_trainer_mtc_checkpointer",
+            side_effect=build_mtc_checkpointer,
+        )
+    )
+    return trainer_cls(config), old, new
+
+  def test_wraps_the_mtc_checkpointer(self):
+    for trainer_name in ("TPUTrainer", "TpuGraphTrainer"):
+      with self.subTest(trainer_name):
+        with contextlib.ExitStack() as stack:
+          trainer, old, new = self._build(trainer_name, stack)
+        self.assertIs(trainer.engine.checkpointer, new)
+        self.assertIn("save", vars(new))
+        self.assertNotIn("save", vars(old))
+
+
 class CommandLineTest(absltest.TestCase):
 
   @dataclasses.dataclass
@@ -959,16 +1126,39 @@ class CommandLineTest(absltest.TestCase):
 class TrainTeardownTest(_GoodputTestCase):
   """Verifies train.start_trainer closes the trainer before goodput.shutdown."""
 
-  def _run_start_trainer(self, *, train_exc=None, create_seed=False):
+  def _run_start_trainer(
+      self, *, train_exc=None, create_seed=False, trainer_kind="graph"
+  ):
+    """Runs start_trainer with a fake trainer of `trainer_kind`.
+
+    Args:
+      train_exc: Raised by the fake trainer's `train()`, if set.
+      create_seed: The config's `create_seed_checkpoint`.
+      trainer_kind: "graph" (TpuGraphTrainer), "tpu" (TPUTrainer) or "flux".
+
+    Returns:
+      The recorded events and the fake trainer. The configs passed to the
+      monitor are in `self.monitor_configs`.
+    """
     from torchtitan.experiments.tpu import train as train_module  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu import tpu_job_config  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.distributed import cloud_distributed_utils  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu import workarounds  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.components import unflatten_shim  # pylint: disable=g-import-not-at-top
+    from torchtitan.models.flux import FluxModel  # pylint: disable=g-import-not-at-top
 
     events = []
+    self.monitor_configs = []
     real_config_cls = train_module.TpuGraphTrainer.Config
-    cfg = mock.MagicMock(spec=real_config_cls)
+    if trainer_kind == "graph":
+      cfg = mock.MagicMock(spec=real_config_cls)
+    else:
+      cfg = mock.MagicMock(spec=tpu_job_config.TPUTrainerConfig)
     cfg.model = mock.MagicMock(name="llama3")
+    if trainer_kind == "flux":
+      cfg.model = mock.MagicMock(spec=FluxModel.Config)
+      cfg.compile.compile_grad_norm = False
+      cfg.mtc.enable = False
     cfg.training.max_context_length = 128
     cfg.goodput = goodput.GoodputConfig(
         enable_goodput_recording=True,
@@ -1016,7 +1206,8 @@ class TrainTeardownTest(_GoodputTestCase):
 
     @contextlib.contextmanager
     def fake_monitor(config, default_tensorboard_dir):
-      del config, default_tensorboard_dir
+      del default_tensorboard_dir
+      self.monitor_configs.append(config)
       events.append("monitor.start")
       try:
         yield
@@ -1059,6 +1250,12 @@ class TrainTeardownTest(_GoodputTestCase):
             cloud_distributed_utils, "is_multi_slice", return_value=False
         ),
         mock.patch.object(train_module, "TpuGraphTrainer", _TrainerFactory),
+        mock.patch.object(train_module, "TPUTrainer", _TrainerFactory),
+        mock.patch.object(
+            train_module, "_with_tpu_model_patches",
+            return_value=_TrainerFactory,
+        ),
+        mock.patch.object(train_module, "_apply_flux_img_size"),
         mock.patch.object(
             train_module.torchtitan.train, "_maybe_enable_min_cost_redistribute"
         ),
@@ -1092,6 +1289,33 @@ class TrainTeardownTest(_GoodputTestCase):
       else:
         train_module.start_trainer(cfg)
     return events, created[0]
+
+  def test_tpu_trainer_records_the_job_and_monitors(self):
+    events, trainer = self._run_start_trainer(trainer_kind="tpu")
+    self.assertEqual(trainer.close_count, 1)
+    self.goodput_lib.GoodputRecorder.assert_called_once()
+    self.recorder.record_job_start_time.assert_called_once()
+    self.recorder.record_job_end_time.assert_called_once()
+    (config,) = self.monitor_configs
+    self.assertTrue(config.enable_goodput_recording)
+    self.assertTrue(config.enable_goodput_monitoring)
+    self.assertIn("goodput.shutdown", events)
+
+  def test_flux_disables_goodput_with_a_warning(self):
+    from torchtitan.experiments.tpu import train as train_module  # pylint: disable=g-import-not-at-top
+
+    with self.assertLogs(train_module.logger, level="WARNING") as logs:
+      events, trainer = self._run_start_trainer(trainer_kind="flux")
+    self.assertTrue(
+        any("not supported with FluxTrainer" in line for line in logs.output)
+    )
+    self.assertEqual(trainer.close_count, 1)
+    self.goodput_lib.GoodputRecorder.assert_not_called()
+    (config,) = self.monitor_configs
+    self.assertFalse(config.enable_goodput_recording)
+    self.assertFalse(config.enable_goodput_monitoring)
+    # Nothing is recorded, so there is no recorder to shut down.
+    self.assertNotIn("goodput.shutdown", events)
 
   def test_normal_exit_records_job_end_before_close_and_shutdown(self):
     events, trainer = self._run_start_trainer()

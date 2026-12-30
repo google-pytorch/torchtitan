@@ -23,6 +23,8 @@ Modules:
 * `config`: `GoodputConfig` (`--goodput.*`), with no library dependency.
 * `goodput`: the global recorder, event recording and the monitor.
 * `checkpointer`: checkpoint save/restore badput.
+* `trainer`: `wrap_trainer_badput()`, the checkpoint and eval badput hooks
+  shared by the TPU trainers.
 """
 
 # pylint: disable=g-importing-member
@@ -41,5 +43,6 @@ from torchtitan.experiments.tpu.goodput.goodput import record_step_start
 from torchtitan.experiments.tpu.goodput.goodput import shutdown
 from torchtitan.experiments.tpu.goodput.goodput import start_training_preparation
 from torchtitan.experiments.tpu.goodput.goodput import wrap_with_custom_badput
+from torchtitan.experiments.tpu.goodput.trainer import wrap_trainer_badput
 
 # pylint: enable=g-importing-member

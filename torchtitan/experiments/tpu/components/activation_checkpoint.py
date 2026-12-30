@@ -15,6 +15,17 @@ _SAVED_COLLECTIVES = frozenset({
     torch.ops._c10d_functional.reduce_scatter_tensor.default,
 })
 
+# The Tokamax KDA forward ops (``qwen3_5/tokamax_gated_delta.py``): their
+# outputs are the kernel output and every residual of the KDA backward, which
+# needs nothing else. ``torch_tpu`` ``jax_op`` custom ops, registered when that
+# module is imported (the ``override.imports`` entry), so they are matched by
+# qualified name. A copy of ``tokamax_gated_delta.KDA_FWD_OPS``, so that this
+# module does not import JAX or ``torch_tpu``; a test keeps the two equal.
+_KDA_FWD_OPS = frozenset({
+    "tt_qwen35::gated_delta_segments_fwd_res",
+    "tt_qwen35::gated_delta_fwd_res",
+})
+
 
 def _op_name(op) -> str:
   """Qualified name of an OpOverload, however this torch build spells it."""
@@ -62,6 +73,14 @@ class TPUSelectiveAC(SelectiveAC):
   ``save_pallas_attention=False`` recomputes it instead. A core
   ``SelectiveAC.Config`` passed to this policy directly saves it too.
 
+  One more flag, off by default, adds to that save set:
+
+  - ``save_kda_residuals``: also save the Tokamax KDA forward op
+    (``tt_qwen35::gated_delta[_segments]_fwd_res``: the output and the
+    backward's residuals, matched by name), so the backward runs only the KDA
+    backward kernels instead of replaying the forward kernel. Never the
+    ``_bwd_res`` ops.
+
   Saving or recomputing an op runs the same op on the same inputs. On CPU the
   values are bit-identical; on TPU a recomputed op is compiled into the
   backward program, where XLA may fuse it differently, so results can differ
@@ -77,9 +96,22 @@ class TPUSelectiveAC(SelectiveAC):
     recomputes the splash forward in backward.
     """
 
+    save_kda_residuals: bool = False
+    """Also save the Tokamax KDA forward op (output + residuals) by name."""
+
   def get_save_ops(self) -> set:
     config = self.config
     save_ops = super().get_save_ops() - _SAVED_COLLECTIVES
+    if getattr(config, "save_kda_residuals", False):
+      # One by-name matcher for both rules: it also keeps the splash forward
+      # unless the config turns ``save_pallas_attention`` off (a core
+      # SelectiveAC.Config has no field: it gets the default, as below).
+      return _SaveOpsIncludingKdaForward(
+          save_ops,
+          pallas_attention=bool(
+              getattr(config, "save_pallas_attention", True)
+          ),
+      )
     # A core SelectiveAC.Config has no field: it gets the default.
     if getattr(config, "save_pallas_attention", True):
       save_ops = _SaveOpsIncludingPallasAttention(save_ops)
@@ -138,3 +170,55 @@ class _SaveOpsIncludingPallasAttention(set):
 
   def copy(self):
     return type(self)(self)
+
+
+class _SaveOpsIncludingKdaForward(set):
+  """The save set, plus the Tokamax KDA forward ops (``save_kda_residuals``).
+
+  Matched by qualified name, like the splash forward: the KDA ops are
+  ``torch_tpu`` ``jax_op`` custom ops registered when
+  ``qwen3_5/tokamax_gated_delta.py`` is imported. Saving the forward op hands
+  its output and the backward's residuals from the compiled forward to the
+  compiled backward, so the backward runs only the KDA backward kernels; a
+  recomputed forward would replay the forward kernel inside the backward. The
+  backward ops (``..._bwd_res``) and the forward-only ops that run without a
+  gradient (``tt_qwen35::gated_delta[_segments]_fwd``) are never matched. With
+  ``pallas_attention``, the Pallas splash-attention forward is matched too
+  (``_SaveOpsIncludingPallasAttention``'s rule). Unions, differences and
+  copies keep both matches, as they do for that class.
+  """
+
+  def __init__(self, ops=(), *, pallas_attention: bool = False):
+    super().__init__(ops)
+    self.pallas_attention = pallas_attention
+
+  def __contains__(self, op) -> bool:
+    if super().__contains__(op):
+      return True
+    name = _op_name(op)
+    if self.pallas_attention and _PALLAS_ATTENTION_FWD_MARKER in name:
+      return True
+    return name in _KDA_FWD_OPS
+
+  def _like(self, ops):
+    return type(self)(ops, pallas_attention=self.pallas_attention)
+
+  def _keep_match(self, result):
+    return result if result is NotImplemented else self._like(result)
+
+  def __or__(self, other):
+    return self._keep_match(super().__or__(other))
+
+  __ror__ = __or__
+
+  def __sub__(self, other):
+    return self._keep_match(super().__sub__(other))
+
+  def union(self, *others):
+    return self._like(super().union(*others))
+
+  def difference(self, *others):
+    return self._like(super().difference(*others))
+
+  def copy(self):
+    return self._like(self)

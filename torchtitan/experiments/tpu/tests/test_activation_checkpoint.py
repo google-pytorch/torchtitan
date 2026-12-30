@@ -15,7 +15,7 @@ from torch import nn
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 from torchtitan.experiments.tpu.components import activation_checkpoint as tpu_ac
 
-_DEFAULTS = {"save_pallas_attention": True}
+_DEFAULTS = {"save_pallas_attention": True, "save_kda_residuals": False}
 _FLAGS = tuple(_DEFAULTS)
 _COLLECTIVES = {
     torch.ops._c10d_functional.all_to_all_single.default,

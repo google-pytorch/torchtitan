@@ -13,7 +13,10 @@ and cluster setup.
 
 ## Settings
 
-The full list is `_with_bf16_levers` in `deepseek_v3/config_registry.py`.
+The recipes are `_with_bf16_levers` applied to
+`deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024` / `_gbs2048` in
+`deepseek_v3/config_registry.py`; the libtpu flags are in
+`_DSV3_671B_OFFLOAD_FLAGS` there.
 
 - **Model and routing:** full DeepSeek-V3 671B (3 dense + 58 MoE layers, 256
   experts). Each token picks its top 8 experts from its best 4 of 8 groups.
@@ -36,13 +39,15 @@ The full list is `_with_bf16_levers` in `deepseek_v3/config_registry.py`.
   are gathered one layer early (`scan_forward_weight_prefetch`,
   `scan_backward_weight_prefetch`), and the expert and attention-output
   gradient reduce-scatters run one layer late (`scan_deferred_grad_reduce`).
-  Token traffic and weight traffic use different SparseCores
-  (`dual_sc_collectives`).
+  Backward drops the recomputed pipeline barriers so token gathers can finish
+  at first use (`scan_backward_drop_pipeline_ties`). Token traffic and weight
+  traffic use different SparseCores (`dual_sc_collectives`).
 - **Memory:** each layer's input, and in MoE layers microbatch 1's hidden
-  state, are offloaded to host (`scan_offload`); the attention output is saved
-  (`save_regions`); the rest is recomputed in backward.
-- **Data balancing:** packed 4,096-token rows are assigned to the 2
-  microbatches by attention cost (`balance_attention_window = 256`).
+  state, are offloaded to host (`scan_offload`); the MLA attention kernel's
+  output is saved (`save_regions`); the rest is recomputed in backward.
+- **Data balancing:** each core buffers 256 packed 4,096-token rows and groups
+  them into steps of equal attention cost, so all cores reach each collective
+  at about the same time (`balance_attention_window = 256`).
 
 ## Measured numbers
 

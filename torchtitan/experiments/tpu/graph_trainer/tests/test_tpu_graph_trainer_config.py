@@ -2137,14 +2137,30 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     dual_sc = config.compile.dual_sc_collectives
     self.assertTrue(dual_sc.enabled)
-    self.assertEqual(dual_sc.pin_ops, ("ag", "ep_rs", "efsdp_rs"))
+    self.assertEqual(dual_sc.pin_ops, ("ag", "ep_rs", "efsdp_rs", "fsdp_rs"))
     self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
     self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
+    self.assertEqual(dual_sc.fsdp_rs_min_bytes, 48 * 1024**2)
+    self.assertEqual(dual_sc.fsdp_rs_sc0_max_bytes, 128 * 1024**2)
     self.assertEqual(dual_sc.layout_pin, "outer")
     deferred = (
         "moe.routed_experts.inner_experts.w13_ED2F",
         "moe.routed_experts.inner_experts.w2_EFD",
         "attention.wo.weight",
+        "attention.wq_b.weight",
+        "attention.wkv_b.weight",
+        "moe.shared_experts.w13.weight",
+        "moe.shared_experts.w2.weight",
+    )
+    save_regions = (
+        "attention.inner_attention",
+        "attention.wo",
+        "attention.qkv_a",
+        "feed_forward.w13",
+        "moe.shared_experts.w13",
+        "moe.routing",
+        "moe.roe_routing",
+        "layer_output",
     )
     # Everything else is the parent recipe, including MAO and the batch.
     self.assertEqual(
@@ -2161,6 +2177,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
                 ep_capacity_factor=2.0,
                 ep_overflow_mode="chunked",
                 ep_roe_bf16_fused_bwd_gather=True,
+                ep_roe_bf16_fused_fwd_gather=True,
                 log_required_ep_capacity_factor=False,
             ),
             compile=dataclasses.replace(
@@ -2173,12 +2190,17 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
                 scan_weight_prefetch_min_1d_bytes=1024**2,
                 scan_backward_drop_pipeline_ties=True,
                 scan_backward_drop_pipeline_ties_fence_gather_inputs=True,
+                scan_backward_ep_prefetch=True,
                 scan_fuse_fp32_grad_accum=True,
                 scan_replicate_1d_params=True,
                 scan_moe_cross_layer=True,
-                save_regions=("attention.inner_attention", "layer_output"),
+                save_regions=save_regions,
                 scan_offload=("layer_input", "layer_output"),
                 scan_offload_min_bytes=1,
+            ),
+            env_vars=tpu_flags.merge_flags(
+                parent.env_vars,
+                {"TT_MLA_SPLASH_FWD_BLOCK": "512"},
             ),
             libtpu_init_flags=tpu_flags.merge_flags(
                 parent.libtpu_init_flags,

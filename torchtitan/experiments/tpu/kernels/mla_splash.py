@@ -79,6 +79,7 @@ backward.
 """
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -808,9 +809,16 @@ def _rope_blocks(s, heads, dr, itemsize):
       f"VMEM at S={s}, H={heads}, Dr={dr}, {itemsize}-byte q")
 
 
-def forward_tiles(s, heads, dr):
+def forward_tiles(s, heads, dr, *, max_block=None):
   """``(block_q, block_kv, heads_per_step)`` for ``mla_splash_fwd``."""
-  return _fit_block(s, 1024), _fit_block(s, 1024), _heads_per_step(heads, dr, 4)
+  if max_block is None:
+    env_blk = os.environ.get("TT_MLA_SPLASH_FWD_BLOCK", "")
+    max_block = int(env_blk) if env_blk else 1024
+  return (
+      _fit_block(s, max_block),
+      _fit_block(s, max_block),
+      _heads_per_step(heads, dr, 4),
+  )
 
 
 def backward_tiles(s, heads, dr, itemsize=2):
@@ -1024,9 +1032,15 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   width = 2 * NUM_LANES
   qw = heads * (dn + dr)
   segment_ids = segment_ids.astype(jnp.int32)
-  d = jnp.einsum("bshd,bshd->bhs",
-                 do.reshape(b, s, h, NUM_LANES).astype(jnp.float32),
-                 o.reshape(b, s, h, NUM_LANES).astype(jnp.float32))[:, :, None, :]
+  # Reduce D=128 in native [B, S, H, D] layout first (256 MiB -> 2 MiB), fence
+  # backward [H, S] layout propagation across the reduction so XLA does not
+  # insert 4x 128 MiB {3,1,2,0}->{3,2,1,0} copies on saved o and do, then transpose.
+  d_bsh = jnp.sum(
+      do.reshape(b, s, h, NUM_LANES).astype(jnp.float32)
+      * o.reshape(b, s, h, NUM_LANES).astype(jnp.float32),
+      axis=-1,
+  )
+  d = jnp.swapaxes(jax.lax.optimization_barrier(d_bsh), 1, 2)[:, :, None, :]
   cap = _vmem_capacity_bytes()
   if split is None:
     split = cap is not None and _fused_bwd_vmem_bytes(

@@ -958,10 +958,11 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   tpu.ep_capacity_factor = 2.0
   tpu.ep_overflow_mode = "chunked"
   tpu.ep_roe_bf16_fused_bwd_gather = True
+  tpu.ep_roe_bf16_fused_fwd_gather = True
   tpu.log_required_ep_capacity_factor = False
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,
-      pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      pin_ops=("ag", "ep_rs", "efsdp_rs", "fsdp_rs"),
       ep_group_size=16,
       # The default sizes plus 512: the dense weights shard over all 512
       # ranks, and their gathers left on SC0 delay the EP token gathers.
@@ -971,12 +972,23 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
       # pinned, and the SparseCore compile fails on it (libtpu 0.0.51 and
       # 0.0.55; the cause inside the compiler is not known).
       min_bytes=4 * 1024**2,
+      # Split deferred 512-way dense FP32 reduce-scatters >= 48 MiB across SC0
+      # and SC1: [48 MiB, 128 MiB) (shared.w2 56 MiB, wkv_b 64 MiB, shared.w13
+      # 112 MiB) serialize cleanly on SC0 without SC0 x SC1 shared Y-axis ICI
+      # contention, while [128 MiB, 1.5 GiB] (wq_b 144 MiB, dWo 448 MiB) pin to
+      # SC1 in the early sandwich window; <= 42 MiB wq_a/wkv_a/router.gate stay unpinned.
+      fsdp_rs_min_bytes=48 * 1024**2,
+      fsdp_rs_sc0_max_bytes=128 * 1024**2,
       layout_pin="outer",
   )
   config.compile.scan_deferred_grad_reduce = (
       "moe.routed_experts.inner_experts.w13_ED2F",
       "moe.routed_experts.inner_experts.w2_EFD",
       "attention.wo.weight",
+      "attention.wq_b.weight",
+      "attention.wkv_b.weight",
+      "moe.shared_experts.w13.weight",
+      "moe.shared_experts.w2.weight",
   )
   config.compile.scan_backward_weight_prefetch = True
   config.compile.scan_forward_weight_prefetch = True
@@ -984,12 +996,26 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.compile.scan_weight_prefetch_min_1d_bytes = 1024**2
   config.compile.scan_backward_drop_pipeline_ties = True
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  config.compile.scan_backward_ep_prefetch = True
   config.compile.scan_fuse_fp32_grad_accum = True
   config.compile.scan_replicate_1d_params = True
   config.compile.scan_moe_cross_layer = True
-  config.compile.save_regions = ("attention.inner_attention", "layer_output")
+  config.compile.save_regions = (
+      "attention.inner_attention",
+      "attention.wo",
+      "attention.qkv_a",
+      "feed_forward.w13",
+      "moe.shared_experts.w13",
+      "moe.routing",
+      "moe.roe_routing",
+      "layer_output",
+  )
   config.compile.scan_offload = ("layer_input", "layer_output")
   config.compile.scan_offload_min_bytes = 1
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars,
+      {"TT_MLA_SPLASH_FWD_BLOCK": "512"},
+  )
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,
       xla_sink_broadcast_of_constant_into_while_loop=False,

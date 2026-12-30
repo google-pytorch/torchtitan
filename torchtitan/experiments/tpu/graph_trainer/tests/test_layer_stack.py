@@ -6,6 +6,7 @@ plausible loss, and a dropped view shows up only as a checkpoint that no longer
 loads.
 """
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -3215,7 +3216,7 @@ class TestPeriodicPrequantizedGathers(unittest.TestCase):
             stacks[key] = param.detach().clone()
         stack.fsdp_plan = {key: self._spec() for _, _, key in stack.entries}
 
-        def fake_scan(body, carry, xs, regions):
+        def fake_scan(body, carry, xs, regions, **_kwargs):
             del regions
             n_rows = next(iter(xs.values())).shape[0]
             for row in range(n_rows):
@@ -4306,8 +4307,10 @@ class TestScanEpDropStats(_ScanEpStatsTestMixin, unittest.TestCase):
                 orig_scan = ls.scan_with_remat_policy
                 ys_types = []
 
-                def _rec_scan(body, init, xs, save_regions):
-                    c, ys = orig_scan(body, init, xs, save_regions)
+                def _rec_scan(body, init, xs, save_regions, **scan_kwargs):
+                    c, ys = orig_scan(
+                        body, init, xs, save_regions, **scan_kwargs
+                    )
                     ys_types.append(type(ys))
                     return c, ys
 
@@ -4484,6 +4487,98 @@ class TestScanEpDropStats(_ScanEpStatsTestMixin, unittest.TestCase):
                                     t.moe.routed_experts.token_dispatcher.last_dropped_count,
                                     msg=msg,
                                 )
+        finally:
+            torch._dynamo.reset()
+            dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
+                prev_skip
+            )
+
+    def test_cross_layer_scan_ep_drop_stats_match_pipeline3(self):
+        from types import SimpleNamespace
+        from torch._dynamo import config as dynamo_config
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_drop_stat_tensors,
+            collect_ep_received_stat_tensors,
+            configure_ep_drop_stats,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        prev_skip = dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
+        try:
+            torch.manual_seed(409)
+            x_base = torch.randn(4, 4, 8)
+            grad_out = torch.randn(4, 4, 8)
+            layer_specs = [("moe", 12), ("moe", 12), ("moe", 12)]
+            torch._dynamo.reset()
+            _, _, scanned_ref = self._build_scan_decoder_pair(
+                layer_specs,
+                segment_lengths=(len(layer_specs),),
+                ep_transport="ring_of_experts",
+                ep_capacity_factor=0.25,
+                use_stock_moe=True,
+                moe_pipeline=3,
+            )
+            _, _, scanned_xl = self._build_scan_decoder_pair(
+                layer_specs,
+                segment_lengths=(len(layer_specs),),
+                ep_transport="ring_of_experts",
+                ep_capacity_factor=0.25,
+                use_stock_moe=True,
+                moe_pipeline=3,
+            )
+            scanned_xl.layers.save_regions = (LAYER_OUTPUT,)
+            scanned_xl.layers.cross_layer_moe_carry = True
+            # `_TraceableEpDispatcher.dispatch_roe_ag` / `combine_roe_rs`
+            # return 1x shapes, so set `ep_mesh.size() == 1` to match
+            # `_roe_partial_shape` while keeping `local_e = num_experts // 2`
+            # and `ep_capacity_factor = 0.25` drops intact.
+            unit_ep_mesh = SimpleNamespace(
+                size=lambda: 1, get_local_rank=lambda: 0
+            )
+            for dec in (scanned_ref, scanned_xl):
+                for stack in dec.layers.stacks:
+                    for layer in stack.layers.values():
+                        layer.moe.routed_experts.token_dispatcher.ep_mesh = (
+                            unit_ep_mesh
+                        )
+                        layer.moe.routed_experts._ep_mesh = unit_ep_mesh
+            self.assertTrue(
+                configure_ep_drop_stats([scanned_ref], enabled=True)
+            )
+            self.assertTrue(
+                configure_ep_drop_stats([scanned_xl], enabled=True)
+            )
+
+            x_ref = x_base.clone().requires_grad_(True)
+            y_ref = scanned_ref(x_ref)
+            (y_ref * grad_out).sum().backward()
+            (ref_drop,) = collect_ep_drop_stat_tensors([scanned_ref])
+            (ref_recv,) = collect_ep_received_stat_tensors([scanned_ref])
+
+            torch._dynamo.reset()
+            x_xl = x_base.clone().requires_grad_(True)
+            y_xl = scanned_xl(x_xl)
+            (y_xl * grad_out).sum().backward()
+            (xl_drop,) = collect_ep_drop_stat_tensors([scanned_xl])
+            (xl_recv,) = collect_ep_received_stat_tensors([scanned_xl])
+
+            self.assertGreater(int(ref_drop[:, 0].sum()), 0)
+            self.assertEqual(xl_drop.dtype, torch.int32)
+            self.assertEqual(xl_drop.tolist(), ref_drop.tolist())
+            self.assertEqual(xl_recv.tolist(), ref_recv.tolist())
+            torch.testing.assert_close(y_xl, y_ref, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(
+                x_xl.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+            )
+            for t in list(scanned_xl.layers.stacks[0].layers.values())[:1]:
+                self.assertIsNone(
+                    t.moe.routed_experts.token_dispatcher.last_dropped_count
+                )
         finally:
             torch._dynamo.reset()
             dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
@@ -4819,7 +4914,7 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
     def test_periodic_and_homogeneous_ep_flattened_stacks_use_local_experts(self):
         """Regression test: 4 experts, ep=2, efsdp=4 (8 ranks) reshapes to 2 local experts."""
 
-        def fake_scan(body, carry, xs, regions):
+        def fake_scan(body, carry, xs, regions, **_kwargs):
             del regions
             n_rows = next(iter(xs.values())).shape[0]
             for row in range(n_rows):
@@ -4886,6 +4981,1238 @@ class TestPeriodicFlattenedEpStacks(unittest.TestCase):
                 torch.zeros(2, 8, requires_grad=True),
                 use_scan=True,
                 deferred_grad_reduce=("moe.routed_experts.inner_experts.w1",),
+            )
+
+
+class TestCrossLayerMoeScan(unittest.TestCase):
+    """Uniform N-layer cross-layer 2-MB MoE scan carry parity and guards."""
+
+    @staticmethod
+    def _build_pair(
+        block_cls,
+        n_layers: int,
+        dim: int,
+        *,
+        enable_balancer: bool = False,
+        moe_pipeline: int = 3,
+        moe_pipeline_barriers: int = 0,
+    ):
+        torch.manual_seed(17)
+        layers_ref = nn.ModuleDict(
+            {str(i): block_cls(dim) for i in range(n_layers)}
+        )
+        layers_test = nn.ModuleDict(
+            {str(i): block_cls(dim) for i in range(n_layers)}
+        )
+        for idx, (blk_r, blk_t) in enumerate(
+            zip(layers_ref.values(), layers_test.values(), strict=True)
+        ):
+            if enable_balancer:
+                num_experts = blk_r.moe.router.gate.out_features
+                for blk in (blk_r, blk_t):
+                    blk.moe.load_balance_coeff = 1e-3
+                    if hasattr(blk.moe, "expert_bias_E"):
+                        delattr(blk.moe, "expert_bias_E")
+                    blk.moe.register_buffer(
+                        "expert_bias_E",
+                        torch.linspace(-0.2, 0.2, num_experts) * (idx + 1),
+                    )
+                    blk.moe.router.register_buffer(
+                        "tokens_per_expert_E",
+                        torch.zeros(num_experts, dtype=torch.float32),
+                    )
+                    blk.moe.train()
+                    orig_router_fwd = blk.moe.router.forward
+
+                    def _balanced_fwd(
+                        x_TD,
+                        expert_bias_E=None,
+                        *,
+                        padding_mask_T=None,
+                        _orig=orig_router_fwd,
+                        _r=blk.moe.router,
+                        _E=num_experts,
+                        **kw,
+                    ):
+                        scores, ids, rmap = _orig(
+                            x_TD,
+                            expert_bias_E,
+                            padding_mask_T=padding_mask_T,
+                            **kw,
+                        )
+                        if expert_bias_E is not None:
+                            logits = _r.gate(x_TD) + expert_bias_E
+                            scores, ids = torch.topk(
+                                torch.softmax(logits, dim=-1), k=2, dim=-1
+                            )
+                        with torch.no_grad():
+                            counts = (
+                                torch.zeros(
+                                    (ids.numel(), _E),
+                                    dtype=torch.float32,
+                                    device=ids.device,
+                                )
+                                .scatter_(-1, ids.reshape(-1, 1), 1.0)
+                                .sum(dim=0)
+                            )
+                            _r.tokens_per_expert_E.add_(counts)
+                        return scores, ids, rmap
+
+                    blk.moe.router.forward = _balanced_fwd
+            else:
+                blk_r.moe.load_balance_coeff = None
+                blk_t.moe.load_balance_coeff = None
+
+        layers_test.load_state_dict(layers_ref.state_dict())
+        pre_ref = nn.Linear(dim, dim, bias=False)
+        pre_test = nn.Linear(dim, dim, bias=False)
+        pre_test.load_state_dict(pre_ref.state_dict())
+
+        holder_ref = LayerStackHolder()
+        stack_ref = LayerStack(
+            layers_ref,
+            holder_ref,
+            moe_pipeline=moe_pipeline,
+            moe_pipeline_barriers=moe_pipeline_barriers,
+        )
+        stack_ref.unregister_and_allocate()
+
+        holder_test = LayerStackHolder()
+        stack_test = LayerStack(
+            layers_test,
+            holder_test,
+            moe_pipeline=moe_pipeline,
+            moe_pipeline_barriers=moe_pipeline_barriers,
+        )
+        stack_test.unregister_and_allocate()
+
+        with torch.no_grad():
+            for _, pref in holder_ref.named_parameters():
+                pref.copy_(torch.randn_like(pref) * 0.1)
+        holder_test.load_state_dict(holder_ref.state_dict())
+        return (
+            layers_ref,
+            layers_test,
+            pre_ref,
+            pre_test,
+            holder_ref,
+            holder_test,
+            stack_ref,
+            stack_test,
+        )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_parity_and_missing_layer_output_guard(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        n_layers, dim = 3, 8
+        for shape, seq_len in (((TOKENS, dim), SEQ_LEN), ((4, 4, dim), None)):
+            with self.subTest(shape=shape):
+                (
+                    _,
+                    _,
+                    pre_ref,
+                    pre_test,
+                    holder_ref,
+                    holder_test,
+                    stack_ref,
+                    stack_test,
+                ) = self._build_pair(block_cls, n_layers, dim)
+
+                x_ref = torch.randn(*shape, requires_grad=True)
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                grad_out = torch.randn(*shape)
+
+                def _seq_ctx():
+                    return (
+                        set_unflatten_seq_len(seq_len)
+                        if seq_len is not None
+                        else contextlib.nullcontext()
+                    )
+
+                with (
+                    _seq_ctx(),
+                    torch._dynamo.config.patch(
+                        skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                    ),
+                ):
+                    torch._dynamo.reset()
+                    out_ref = stack_ref.run(
+                        pre_ref(x_ref),
+                        use_scan=True,
+                        cross_layer_moe_carry=False,
+                    )
+                    (out_ref * grad_out).sum().backward()
+
+                with (
+                    _seq_ctx(),
+                    torch._dynamo.config.patch(
+                        skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, "layer_output"):
+                        stack_test.run(
+                            pre_test(x_test),
+                            use_scan=True,
+                            save_regions=(),
+                            cross_layer_moe_carry=True,
+                        )
+
+                with (
+                    _seq_ctx(),
+                    torch._dynamo.config.patch(
+                        skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                    ),
+                ):
+                    torch._dynamo.reset()
+                    out_test = stack_test.run(
+                        pre_test(x_test),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+                    (out_test * grad_out).sum().backward()
+
+                torch.testing.assert_close(out_test, out_ref, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(
+                    x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    pre_test.weight.grad,
+                    pre_ref.weight.grad,
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                for pname, pref in holder_ref.named_parameters():
+                    ptest = dict(holder_test.named_parameters())[pname]
+                    torch.testing.assert_close(
+                        ptest.grad,
+                        pref.grad,
+                        rtol=1e-5,
+                        atol=1e-5,
+                        msg=f"grad mismatch on {pname}",
+                    )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_balancer_counts_parity(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        (
+            layers_ref,
+            layers_test,
+            pre_ref,
+            pre_test,
+            holder_ref,
+            holder_test,
+            stack_ref,
+            stack_test,
+        ) = self._build_pair(block_cls, 3, 8, enable_balancer=True)
+        self.assertEqual(stack_ref.balanced_moes, ["moe"])
+        self.assertEqual(stack_test.balanced_moes, ["moe"])
+
+        x_ref = torch.randn(4, 4, 8, requires_grad=True)
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(4, 4, 8)
+
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            torch._dynamo.reset()
+            out_ref = stack_ref.run(
+                pre_ref(x_ref), use_scan=True, cross_layer_moe_carry=False
+            )
+            (out_ref * grad_out).sum().backward()
+
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            torch._dynamo.reset()
+            out_test = stack_test.run(
+                pre_test(x_test),
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                cross_layer_moe_carry=True,
+            )
+            (out_test * grad_out).sum().backward()
+
+        torch.testing.assert_close(out_test, out_ref, rtol=1e-5, atol=1e-5)
+        for i in range(3):
+            ref_c = layers_ref[str(i)].moe.router.tokens_per_expert_E
+            test_c = layers_test[str(i)].moe.router.tokens_per_expert_E
+            self.assertGreater(float(ref_c.sum()), 0.0)
+            torch.testing.assert_close(test_c, ref_c, rtol=0, atol=0)
+        for pname, pref in holder_ref.named_parameters():
+            ptest = dict(holder_test.named_parameters())[pname]
+            torch.testing.assert_close(ptest.grad, pref.grad, rtol=1e-5, atol=1e-5)
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_rejects_ep_load_stats(self):
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        _, _, _, pre_test, _, _, _, stack_test = self._build_pair(
+            block_cls, 3, 8
+        )
+        x_test = torch.randn(4, 4, 8, requires_grad=True)
+        with patch(
+            "torchtitan.experiments.tpu.graph_trainer.layer_stack._ep_load_stat_paths",
+            return_value=["moe"],
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "log_required_ep_capacity_factor"
+            ):
+                stack_test.run(
+                    pre_test(x_test),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_tuple_x_all_with_barriers(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        (
+            layers_ref,
+            layers_test,
+            pre_ref,
+            pre_test,
+            holder_ref,
+            holder_test,
+            stack_ref,
+            stack_test,
+        ) = self._build_pair(
+            block_cls, 3, 8, moe_pipeline=3, moe_pipeline_barriers=2
+        )
+
+        # Wrap ep_dispatch_ag_stage to return a quantized-style 3-tuple
+        # `(x_q, x_scale, carrier)` matching `ep_quantize_token_all_gather`.
+        for layers in (layers_ref, layers_test):
+            for blk in layers.values():
+                routed = blk.moe.routed_experts
+                orig_gather = routed.ep_gather_experts_reduce_stage
+
+                def _tuple_dispatch(x_TD, scores_TK, ids_TK):
+                    x_scale = torch.ones(
+                        x_TD.shape[:-1], dtype=x_TD.dtype, device=x_TD.device
+                    )
+                    return (x_TD.detach(), x_scale, x_TD), scores_TK, ids_TK
+
+                def _tuple_gather(
+                    x_all_GD,
+                    scores_all_GK,
+                    ids_all_GK,
+                    x_TD,
+                    *,
+                    experts_params=None,
+                    _orig=orig_gather,
+                ):
+                    x_q, x_scale, carrier = x_all_GD
+                    # Route gradients via `carrier` just like quantized RoE.
+                    x_eff = carrier + (x_q * x_scale.unsqueeze(-1) - carrier.detach())
+                    return _orig(
+                        x_eff,
+                        scores_all_GK,
+                        ids_all_GK,
+                        x_TD,
+                        experts_params=experts_params,
+                    )
+
+                routed.ep_dispatch_ag_stage = _tuple_dispatch
+                routed.ep_gather_experts_reduce_stage = _tuple_gather
+
+        x_ref = torch.randn(4, 4, 8, requires_grad=True)
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(4, 4, 8)
+
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            torch._dynamo.reset()
+            out_ref = stack_ref.run(
+                pre_ref(x_ref), use_scan=True, cross_layer_moe_carry=False
+            )
+            (out_ref * grad_out).sum().backward()
+
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            torch._dynamo.reset()
+            out_test = stack_test.run(
+                pre_test(x_test),
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                cross_layer_moe_carry=True,
+            )
+            (out_test * grad_out).sum().backward()
+
+        torch.testing.assert_close(out_test, out_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+        for pname, pref in holder_ref.named_parameters():
+            ptest = dict(holder_test.named_parameters())[pname]
+            torch.testing.assert_close(ptest.grad, pref.grad, rtol=1e-5, atol=1e-5)
+
+    def test_multi_segment_optional_indexer_mask_only_warns(self):
+        import warnings
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            ATTENTION_INDEXER_MASK,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+            _validate_saved_regions,
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            _validate_saved_regions(
+                (ATTENTION_INDEXER_MASK,),
+                set(),
+                scope="any scan segment",
+            )
+        self.assertTrue(
+            any(ATTENTION_INDEXER_MASK in str(w.message) for w in caught)
+        )
+
+    @staticmethod
+    def _make_dense_block_cls():
+        class _DenseBlock(nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.proj = nn.Linear(dim, dim, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + torch.tanh(self.proj(x))
+
+        return _DenseBlock
+
+    @staticmethod
+    def _make_loop_model(layers: nn.ModuleDict) -> nn.Module:
+        class _LoopModel(nn.Module):
+            runs_tpu_layer_loop = True
+
+            def __init__(self, layer_dict: nn.ModuleDict):
+                super().__init__()
+                self.layers = layer_dict
+
+            def init_states(self, **kwargs):
+                del kwargs
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.layers(x)
+
+        return _LoopModel(layers)
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_rejects_ineligible_routed_stacks(self):
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        dense_cls = self._make_dense_block_cls()
+        dim = 8
+        _, _, _, pre_test, _, _, _, stack_test = self._build_pair(
+            block_cls, 3, dim
+        )
+        x = torch.randn(4, 4, dim, requires_grad=True)
+
+        with self.subTest("pipeline_disabled"):
+            _, _, _, pre_0, _, _, _, stack_0 = self._build_pair(
+                block_cls, 3, dim, moe_pipeline=0
+            )
+            with self.assertRaisesRegex(ValueError, "no MoE pipeline plan"):
+                stack_0.run(
+                    pre_0(x),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("pipeline_not_mode_3"):
+            _, _, _, pre_p1, _, _, _, stack_p1 = self._build_pair(
+                block_cls, 3, dim, moe_pipeline=1
+            )
+            with self.assertRaisesRegex(ValueError, "not mode=3 pure_sc_tc"):
+                stack_p1.run(
+                    pre_p1(x),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("single_layer_routed_stack"):
+            _, _, _, pre_1, _, _, _, stack_1 = self._build_pair(
+                block_cls, 1, dim, moe_pipeline=3
+            )
+            with self.assertRaisesRegex(ValueError, "n_layers=1 < 2"):
+                stack_1.run(
+                    pre_1(x),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("prequant_active"):
+            with patch.object(
+                LayerStack,
+                "_plan_prequantized_gathers",
+                return_value=[("moe", ["w"], None, None, None)],
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "prequantized FP8 weights active"
+                ):
+                    stack_test.run(
+                        pre_test(x),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+
+        with self.subTest("ep_disabled_no_ep_mesh"):
+            _, layers_no_ep, _, pre_no_ep, _, _, _, stack_no_ep = (
+                self._build_pair(block_cls, 3, dim, moe_pipeline=3)
+            )
+            for blk in layers_no_ep.values():
+                blk.moe.routed_experts.token_dispatcher.ep_mesh = None
+            with self.assertRaisesRegex(ValueError, "no MoE pipeline plan"):
+                stack_no_ep.run(
+                    pre_no_ep(x),
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        def _make_moe_block(*args, **kwargs):
+            blk = block_cls(*args, **kwargs)
+            blk.moe.load_balance_coeff = None
+            return blk
+
+        with self.subTest("routed_period_gt_1_run"):
+            layers_p2 = nn.ModuleDict({
+                "0": _make_moe_block(dim, num_experts=4),
+                "1": _make_moe_block(dim, num_experts=6),
+                "2": _make_moe_block(dim, num_experts=4),
+                "3": _make_moe_block(dim, num_experts=6),
+            })
+            holder_p2 = LayerStackHolder()
+            stack_p2 = LayerStack(layers_p2, holder_p2, moe_pipeline=3)
+            stack_p2.unregister_and_allocate()
+            self.assertEqual(stack_p2.period, 2)
+            with self.assertRaisesRegex(ValueError, "period > 1 routed stacks"):
+                stack_p2.run(
+                    x,
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("routed_period_gt_1_apply_stacked"):
+            model_p2 = self._make_loop_model(
+                nn.ModuleDict({
+                    "0": _make_moe_block(dim, num_experts=4),
+                    "1": _make_moe_block(dim, num_experts=6),
+                    "2": _make_moe_block(dim, num_experts=4),
+                    "3": _make_moe_block(dim, num_experts=6),
+                })
+            )
+            with self.assertRaisesRegex(ValueError, "period=1 routed MoE"):
+                _apply_stacked_layers(
+                    model_p2,
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    moe_pipeline=3,
+                    cross_layer_moe_carry=True,
+                )
+
+        with self.subTest("dense_only_zero_routed_ep_experts"):
+            model_dense = self._make_loop_model(
+                nn.ModuleDict({"0": dense_cls(dim), "1": dense_cls(dim)})
+            )
+            with self.assertRaisesRegex(ValueError, "TpuRoutedExperts"):
+                _apply_stacked_layers(
+                    model_dense,
+                    use_scan=True,
+                    save_regions=(LAYER_OUTPUT,),
+                    moe_pipeline=3,
+                    cross_layer_moe_carry=True,
+                )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_multi_segment_dense_plus_moe_parity(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        torch.manual_seed(29)
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        dense_cls = self._make_dense_block_cls()
+        dim = 8
+
+        def _make_hybrid_model():
+            layers = nn.ModuleDict({
+                "0": dense_cls(dim),
+                "1": dense_cls(dim),
+                "2": block_cls(dim),
+                "3": block_cls(dim),
+                "4": block_cls(dim),
+            })
+            for k in ("2", "3", "4"):
+                layers[k].moe.load_balance_coeff = None
+            return self._make_loop_model(layers)
+
+        model_ref = _make_hybrid_model()
+        model_test = _make_hybrid_model()
+        pre_ref = nn.Linear(dim, dim, bias=False)
+        pre_test = nn.Linear(dim, dim, bias=False)
+        pre_test.load_state_dict(pre_ref.state_dict())
+
+        _apply_stacked_layers(
+            model_ref,
+            use_scan=True,
+            save_regions=(),
+            segment_lengths=(2, 3),
+            moe_pipeline=3,
+            cross_layer_moe_carry=False,
+        )
+        _apply_stacked_layers(
+            model_test,
+            use_scan=True,
+            save_regions=(LAYER_OUTPUT,),
+            segment_lengths=(2, 3),
+            moe_pipeline=3,
+            cross_layer_moe_carry=True,
+        )
+        self.assertEqual(len(model_test.layers.stacks), 2)
+        self.assertTrue(model_test.layers.cross_layer_moe_carry)
+
+        with torch.no_grad():
+            ref_params = dict(model_ref.named_parameters())
+            test_params = dict(model_test.named_parameters())
+            self.assertEqual(set(ref_params), set(test_params))
+            for pname, pref in ref_params.items():
+                pref.copy_(torch.randn_like(pref) * 0.1)
+                test_params[pname].copy_(pref)
+
+        x_ref = torch.randn(4, 4, dim, requires_grad=True)
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(4, 4, dim)
+
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            torch._dynamo.reset()
+            out_ref = model_ref(pre_ref(x_ref))
+            (out_ref * grad_out).sum().backward()
+
+        with torch._dynamo.config.patch(
+            skip_fwd_side_effects_in_bwd_under_checkpoint=True
+        ):
+            torch._dynamo.reset()
+            out_test = model_test(pre_test(x_test))
+            (out_test * grad_out).sum().backward()
+
+        torch.testing.assert_close(out_test, out_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(
+            pre_test.weight.grad, pre_ref.weight.grad, rtol=1e-5, atol=1e-5
+        )
+        test_params = dict(model_test.named_parameters())
+        for pname, pref in model_ref.named_parameters():
+            torch.testing.assert_close(
+                test_params[pname].grad,
+                pref.grad,
+                rtol=1e-5,
+                atol=1e-5,
+                msg=f"grad mismatch on {pname}",
+            )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_multi_segment_scan_raises_when_save_region_missing_everywhere(
+        self,
+    ):
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            ATTENTION_INNER_ATTENTION,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.scan_remat_policy import (
+            _torch_has_scan_sac_fixes,
+        )
+
+        if not _torch_has_scan_sac_fixes():
+            self.skipTest("Requires PyTorch scan SAC fixes")
+        dense_cls = self._make_dense_block_cls()
+        dim = 8
+        model = self._make_loop_model(
+            nn.ModuleDict({
+                "0": dense_cls(dim),
+                "1": dense_cls(dim),
+                "2": dense_cls(dim),
+                "3": dense_cls(dim),
+            })
+        )
+        _apply_stacked_layers(
+            model,
+            use_scan=True,
+            save_regions=(ATTENTION_INNER_ATTENTION,),
+            segment_lengths=(2, 2),
+        )
+        self.assertEqual(len(model.layers.stacks), 2)
+        x = torch.randn(4, 4, dim, requires_grad=True)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(ValueError, "any scan segment"):
+            model(x)
+
+    def test_roe_partial_shape_ep_scaled_2d_and_3d(self):
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _roe_partial_shape,
+        )
+
+        class _IntMesh:
+            def __init__(self, ep_size: int):
+                self._ep_size = ep_size
+
+            def size(self) -> int:
+                return self._ep_size
+
+        class _Dispatcher:
+            def __init__(self, ep_mesh, resolve_3d=None):
+                self.ep_mesh = ep_mesh
+                if resolve_3d is not None:
+                    self._resolve_roe_3d_tokens = resolve_3d
+
+        class _Routed(nn.Module):
+            def __init__(self, dispatcher):
+                super().__init__()
+                self.token_dispatcher = dispatcher
+
+        h_bf16 = torch.zeros(2, 8, 256, dtype=torch.bfloat16)
+        seen_args: list[tuple[int, int]] = []
+
+        def _resolve_false(hidden_dim: int, itemsize: int) -> bool:
+            seen_args.append((hidden_dim, itemsize))
+            return False
+
+        def _resolve_true(hidden_dim: int, itemsize: int) -> bool:
+            seen_args.append((hidden_dim, itemsize))
+            return True
+
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(_IntMesh(4), _resolve_false)), h_bf16),
+            (64, 256),
+        )
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(_IntMesh(4), _resolve_true)), h_bf16),
+            (64, 2, 128),
+        )
+        self.assertEqual(seen_args, [(256, 2), (256, 2)])
+        # Without `_resolve_roe_3d_tokens`, defaults to 2D `(ep_size * T, D)`.
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(_IntMesh(4))), h_bf16),
+            (64, 256),
+        )
+        # Non-int `ep_mesh.size()` or missing mesh falls back to `h_mb.shape`.
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(MagicMock())), h_bf16),
+            (2, 8, 256),
+        )
+        self.assertEqual(
+            _roe_partial_shape(_Routed(_Dispatcher(None)), h_bf16),
+            (2, 8, 256),
+        )
+        # Real roe_3d_tokens_unpadded at D=7168 diverges between FP32 (3D) and
+        # BF16 (2D); passing `dtype=torch.bfloat16` overrides FP32 residual.
+        from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+            roe_3d_tokens_unpadded,
+        )
+
+        h_d7168_fp32 = torch.zeros(2, 2, 7168, dtype=torch.float32)
+        routed_7168 = _Routed(
+            _Dispatcher(_IntMesh(4), roe_3d_tokens_unpadded)
+        )
+        self.assertEqual(
+            _roe_partial_shape(routed_7168, h_d7168_fp32), (16, 56, 128)
+        )
+        self.assertEqual(
+            _roe_partial_shape(
+                routed_7168, h_d7168_fp32, dtype=torch.bfloat16
+            ),
+            (16, 7168),
+        )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_fp32_residual_bf16_norm_d7168_parity(self):
+        """FP32 residual + BF16 ffn_norm/MoE at D=7168 uses BF16 2D carry."""
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components import token_dispatcher as td
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+            roe_3d_tokens_unpadded,
+        )
+        from torchtitan.models.common.moe import MoE
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        dim = 7168
+        ep_size = 2
+
+        class _IntMesh:
+            def size(self) -> int:
+                return ep_size
+
+        class _RealLayoutDispatcher:
+            def __init__(self):
+                self.ep_mesh = _IntMesh()
+                self.ep_transport = "ring_of_experts"
+
+            def resolve_ep_transport(self, _x):
+                return "ring_of_experts"
+
+            def _resolve_roe_3d_tokens(
+                self, hidden_dim: int, itemsize: int
+            ) -> bool:
+                return roe_3d_tokens_unpadded(hidden_dim, itemsize)
+
+        class _DiagRouter(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.scale = nn.Parameter(torch.ones(d, dtype=torch.bfloat16))
+
+            def forward(
+                self, x_TD, expert_bias_E=None, *, padding_mask_T=None
+            ):
+                del expert_bias_E, padding_mask_T
+                s = torch.sigmoid((x_TD * self.scale).mean(dim=-1, keepdim=True))
+                scores = torch.cat([s, 1.0 - s], dim=-1)
+                ids = torch.zeros(
+                    scores.shape, dtype=torch.int64, device=x_TD.device
+                )
+                counts = torch.ones(4, dtype=torch.int64, device=x_TD.device)
+                return scores, ids, counts
+
+        class _DiagInnerExperts(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.w = nn.Parameter(
+                    torch.full((d,), 0.25, dtype=torch.bfloat16)
+                )
+
+            def forward(self, x_TD, scores_TK):
+                return x_TD * self.w * scores_TK.sum(dim=-1, keepdim=True).to(
+                    x_TD.dtype
+                )
+
+        class _DiagRouted(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.token_dispatcher = _RealLayoutDispatcher()
+                self.inner_experts = _DiagInnerExperts(d)
+
+            def _apply_routed(self, x_TD, scores_TK, *, experts_params=None):
+                if experts_params is not None:
+                    return torch.func.functional_call(
+                        self.inner_experts, experts_params, (x_TD, scores_TK)
+                    )
+                return self.inner_experts(x_TD, scores_TK)
+
+            def forward(self, x_TD, scores_TK, ids_TK, counts_E):
+                capture = td._ACTIVE_ROUTED_CAPTURE
+                if capture is not None and capture[0] is self:
+                    capture[2] += 1
+                    capture[1] = (x_TD, scores_TK, ids_TK, counts_E)
+                    return torch.zeros_like(x_TD)
+                return self._apply_routed(x_TD, scores_TK)
+
+            def ep_dispatch_stage(self, x_TD, scores_TK, ids_TK, counts_E):
+                return x_TD, counts_E, (scores_TK, ids_TK)
+
+            def ep_dispatch_ag_stage(self, x_TD, scores_TK, ids_TK):
+                return x_TD, scores_TK, ids_TK
+
+            def ep_gather_experts_reduce_stage(
+                self,
+                x_all_GD,
+                scores_all_GK,
+                _ids_all_GK,
+                x_TD,
+                *,
+                experts_params=None,
+            ):
+                tokens_3d = self.token_dispatcher._resolve_roe_3d_tokens(
+                    x_TD.shape[-1], x_TD.element_size()
+                )
+                out = self._apply_routed(
+                    x_all_GD, scores_all_GK, experts_params=experts_params
+                )
+                out_2d = out.reshape(-1, dim)
+                partial = (out_2d / ep_size).repeat(ep_size, 1)
+                if tokens_3d:
+                    partial = partial.reshape(partial.shape[0], dim // 128, 128)
+                return partial
+
+            def ep_combine_rs_stage(self, partial_GD, x_TD):
+                num_tokens = x_TD.numel() // dim
+                return (
+                    partial_GD.reshape(ep_size, num_tokens, dim)
+                    .sum(dim=0)
+                    .reshape_as(x_TD)
+                )
+
+        class _DiagShared(nn.Module):
+            def __init__(self, d: int):
+                super().__init__()
+                self.w = nn.Parameter(
+                    torch.full((d,), 0.1, dtype=torch.bfloat16)
+                )
+
+            def forward(self, x):
+                return x * self.w
+
+        class _DiagStockMoE(MoE):
+            def __init__(self, d: int):
+                nn.Module.__init__(self)
+                self.router = _DiagRouter(d)
+                self.routed_experts = _DiagRouted(d)
+                self.shared_experts = _DiagShared(d)
+                self.expert_bias_E = None
+                self.load_balance_coeff = None
+                self.skip_padding_tokens = False
+                self.register_buffer(
+                    "tokens_per_expert_E", torch.zeros(4, dtype=torch.float32)
+                )
+
+        class _Fp32ResidBf16NormBlock(nn.Module):
+            def __init__(self, d: int, *, norm_dtype: torch.dtype):
+                super().__init__()
+                self.ffn_norm = nn.RMSNorm(d, dtype=norm_dtype)
+                self.moe = _DiagStockMoE(d)
+                self.moe.eval()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                norm_in = (
+                    x.to(self.ffn_norm.weight.dtype)
+                    if self.ffn_norm.weight.dtype != x.dtype
+                    else x
+                )
+                normed = self.ffn_norm(norm_in).to(torch.bfloat16)
+                return x + self.moe(normed)
+
+        for norm_dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(norm_dtype=norm_dtype):
+                torch.manual_seed(7168)
+                layers_ref = nn.ModuleDict({
+                    str(i): _Fp32ResidBf16NormBlock(dim, norm_dtype=norm_dtype)
+                    for i in range(2)
+                })
+                layers_test = nn.ModuleDict({
+                    str(i): _Fp32ResidBf16NormBlock(dim, norm_dtype=norm_dtype)
+                    for i in range(2)
+                })
+                layers_test.load_state_dict(layers_ref.state_dict())
+
+                holder_ref = LayerStackHolder()
+                stack_ref = LayerStack(layers_ref, holder_ref, moe_pipeline=3)
+                stack_ref.unregister_and_allocate()
+
+                holder_test = LayerStackHolder()
+                stack_test = LayerStack(layers_test, holder_test, moe_pipeline=3)
+                stack_test.unregister_and_allocate()
+                with torch.no_grad():
+                    for pname, pref in holder_ref.named_parameters():
+                        if "ffn_norm" in pname:
+                            pref.fill_(1.0)
+                        else:
+                            pref.copy_(
+                                (torch.randn_like(pref.float()) * 0.1).to(
+                                    pref.dtype
+                                )
+                            )
+                holder_test.load_state_dict(holder_ref.state_dict())
+
+                x_ref = torch.randn(
+                    2, 2, dim, dtype=torch.float32, requires_grad=True
+                )
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                grad_out = torch.randn(2, 2, dim, dtype=torch.float32)
+
+                with torch._dynamo.config.patch(
+                    skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                ):
+                    torch._dynamo.reset()
+                    out_ref = stack_ref.run(
+                        x_ref, use_scan=True, cross_layer_moe_carry=False
+                    )
+                    (out_ref * grad_out).sum().backward()
+
+                with torch._dynamo.config.patch(
+                    skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                ):
+                    torch._dynamo.reset()
+                    out_test = stack_test.run(
+                        x_test,
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+                    (out_test * grad_out).sum().backward()
+
+                self.assertEqual(out_test.dtype, torch.float32)
+                torch.testing.assert_close(
+                    out_test, out_ref, rtol=1e-4, atol=1e-4
+                )
+                torch.testing.assert_close(
+                    x_test.grad, x_ref.grad, rtol=1e-4, atol=1e-4
+                )
+                for pname, pref in holder_ref.named_parameters():
+                    ptest = dict(holder_test.named_parameters())[pname]
+                    torch.testing.assert_close(
+                        ptest.grad,
+                        pref.grad,
+                        rtol=1e-3,
+                        atol=1e-3,
+                        msg=f"grad mismatch on {pname}",
+                    )
+
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_cross_layer_scan_ep_scaled_carry_2d_3d_and_mismatch(self):
+        from torchtitan.experiments.tpu.components import scan_backward_patch
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+
+        self.assertTrue(scan_backward_patch.apply_scan_reverse_backward_patch())
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        ep_size = 2
+        dim = 128
+
+        class _IntMesh:
+            def size(self) -> int:
+                return ep_size
+
+        def _configure_ep_routed(
+            layers: nn.ModuleDict,
+            *,
+            tokens_3d: bool,
+            bad_shape: bool = False,
+            bad_dtype: bool = False,
+        ):
+            for blk in layers.values():
+                routed = blk.moe.routed_experts
+                routed.token_dispatcher.ep_mesh = _IntMesh()
+                routed.token_dispatcher._resolve_roe_3d_tokens = (
+                    lambda _d, _e, _t=tokens_3d: _t
+                )
+                orig_gather = routed.ep_gather_experts_reduce_stage
+
+                def _ep_gather(
+                    x_all_GD,
+                    scores_all_GK,
+                    ids_all_GK,
+                    x_TD,
+                    *,
+                    experts_params=None,
+                    _orig=orig_gather,
+                    _t3d=tokens_3d,
+                    _bad_shape=bad_shape,
+                    _bad_dtype=bad_dtype,
+                ):
+                    out = _orig(
+                        x_all_GD,
+                        scores_all_GK,
+                        ids_all_GK,
+                        x_TD,
+                        experts_params=experts_params,
+                    )
+                    if _bad_shape:
+                        return out
+                    out_2d = out.reshape(-1, dim)
+                    partial = (out_2d / ep_size).repeat(ep_size, 1)
+                    if _t3d:
+                        partial = partial.reshape(
+                            partial.shape[0], dim // 128, 128
+                        )
+                    if _bad_dtype:
+                        partial = partial.to(torch.float64)
+                    return partial
+
+                def _ep_combine(partial_GD, x_TD):
+                    num_tokens = x_TD.numel() // dim
+                    if partial_GD.numel() == x_TD.numel():
+                        return partial_GD.reshape_as(x_TD)
+                    return (
+                        partial_GD.reshape(ep_size, num_tokens, dim)
+                        .sum(dim=0)
+                        .reshape_as(x_TD)
+                    )
+
+                routed.ep_gather_experts_reduce_stage = _ep_gather
+                routed.ep_combine_rs_stage = _ep_combine
+
+        # Happy paths: integer ep_mesh.size() for both 2D and 3D partial shapes.
+        for tokens_3d in (False, True):
+            with self.subTest(tokens_3d=tokens_3d):
+                (
+                    layers_ref,
+                    layers_test,
+                    pre_ref,
+                    pre_test,
+                    holder_ref,
+                    holder_test,
+                    stack_ref,
+                    stack_test,
+                ) = self._build_pair(block_cls, 3, dim)
+                _configure_ep_routed(layers_ref, tokens_3d=tokens_3d)
+                _configure_ep_routed(layers_test, tokens_3d=tokens_3d)
+
+                x_ref = torch.randn(2, 2, dim, requires_grad=True)
+                x_test = x_ref.detach().clone().requires_grad_(True)
+                grad_out = torch.randn(2, 2, dim)
+
+                with torch._dynamo.config.patch(
+                    skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                ):
+                    torch._dynamo.reset()
+                    out_ref = stack_ref.run(
+                        pre_ref(x_ref),
+                        use_scan=True,
+                        cross_layer_moe_carry=False,
+                    )
+                    (out_ref * grad_out).sum().backward()
+
+                with torch._dynamo.config.patch(
+                    skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                ):
+                    torch._dynamo.reset()
+                    out_test = stack_test.run(
+                        pre_test(x_test),
+                        use_scan=True,
+                        save_regions=(LAYER_OUTPUT,),
+                        cross_layer_moe_carry=True,
+                    )
+                    (out_test * grad_out).sum().backward()
+
+                torch.testing.assert_close(
+                    out_test, out_ref, rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    x_test.grad, x_ref.grad, rtol=1e-5, atol=1e-5
+                )
+                for pname, pref in holder_ref.named_parameters():
+                    ptest = dict(holder_test.named_parameters())[pname]
+                    torch.testing.assert_close(
+                        ptest.grad, pref.grad, rtol=1e-5, atol=1e-5
+                    )
+
+        # Carry shape and dtype mismatch guards in `_run_moe_cross_layer_step`.
+        def _eager_scan(body, carry, xs, _regions, **_kwargs):
+            n_rows = next(iter(xs.values())).shape[0]
+            for row in range(n_rows):
+                carry, _ = body(carry, {k: v[row] for k, v in xs.items()})
+            return carry, None
+
+        for mode, kw in (
+            ("shape_mismatch", {"tokens_3d": False, "bad_shape": True}),
+            ("dtype_mismatch", {"tokens_3d": False, "bad_dtype": True}),
+        ):
+            with self.subTest(mode=mode):
+                _, layers_bad, _, pre_bad, _, _, _, stack_bad = (
+                    self._build_pair(block_cls, 3, dim)
+                )
+                _configure_ep_routed(layers_bad, **kw)
+                x_bad = torch.randn(2, 2, dim, requires_grad=True)
+                with patch(
+                    "torchtitan.experiments.tpu.graph_trainer.layer_stack."
+                    "scan_with_remat_policy",
+                    side_effect=_eager_scan,
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "carry shape/dtype mismatch"
+                    ):
+                        stack_bad.run(
+                            pre_bad(x_bad),
+                            use_scan=True,
+                            save_regions=(LAYER_OUTPUT,),
+                            cross_layer_moe_carry=True,
+                        )
+                with torch._dynamo.config.patch(
+                    skip_fwd_side_effects_in_bwd_under_checkpoint=True
+                ):
+                    torch._dynamo.reset()
+                    with self.assertRaisesRegex(
+                        (ValueError, torch._dynamo.exc.Unsupported),
+                        "carry shape/dtype mismatch",
+                    ):
+                        stack_bad.run(
+                            pre_bad(x_bad),
+                            use_scan=True,
+                            save_regions=(LAYER_OUTPUT,),
+                            cross_layer_moe_carry=True,
+                        )
+
+    def test_cross_layer_scan_rejects_deferred_grad_reduce(self):
+        """Both LayerStack.run and _apply_stacked_layers reject cross-layer + deferred."""
+        from torchtitan.experiments.tpu.components.remat_regions import (
+            LAYER_OUTPUT,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _apply_stacked_layers,
+        )
+
+        dim = 8
+        block_cls = TestPeriodicMoePipeline._make_generic_moe_block_cls()
+        _, _, _, pre, _, _, _, stack = self._build_pair(block_cls, 2, dim)
+        target_param = stack.names[0]
+        x = torch.randn(2, 2, dim, requires_grad=True)
+        with self.assertRaisesRegex(
+            ValueError, "not compatible with compile.scan_deferred_grad_reduce"
+        ):
+            stack.run(
+                pre(x),
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                deferred_grad_reduce=(target_param,),
+                cross_layer_moe_carry=True,
+            )
+
+        model = self._make_loop_model(
+            nn.ModuleDict({str(i): block_cls(dim) for i in range(2)})
+        )
+        with self.assertRaisesRegex(
+            ValueError, "not compatible with compile.scan_deferred_grad_reduce"
+        ):
+            _apply_stacked_layers(
+                model,
+                use_scan=True,
+                save_regions=(LAYER_OUTPUT,),
+                deferred_grad_reduce=(target_param,),
+                moe_pipeline=3,
+                cross_layer_moe_carry=True,
             )
 
 

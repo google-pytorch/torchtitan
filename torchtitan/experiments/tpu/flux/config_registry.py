@@ -16,6 +16,7 @@
 
 import dataclasses
 
+from torchtitan.experiments.tpu.components.attention import use_tpu_sdpa
 from torchtitan.models.flux import build_model_config
 from torchtitan_recipes.tests.models.flux import flux_debugmodel
 from torchtitan.models.flux.trainer import FluxTrainer
@@ -35,7 +36,9 @@ def flux_testmodel() -> FluxTrainer.Config:
     The trainer config.
   """
   config = flux_debugmodel()
-  config.model = build_model_config("flux-debug", parallelism=config.parallelism)
+  config.model = use_tpu_sdpa(
+      build_model_config("flux-test", parallelism=config.parallelism)
+  )
   config.hf_assets_path = f"{_TEST_ASSETS}tokenizer"
   config.tokenizer.test_mode = True
   config.tokenizer.t5_tokenizer_path = f"{_TEST_ASSETS}tokenizer"

@@ -91,6 +91,8 @@ def _get_attention_metadata(
         max_num_documents=batch_size,
         max_context_length=seq_len,
     )
+    if not hasattr(metadata, "cu_seq_k"):
+        return metadata
     cp_size = spmd_mesh_size(MeshAxisName.CP)
     return replace(
         metadata,
@@ -279,7 +281,11 @@ class FluxModel(BaseModel):
                             preserve_rng_state=False,
                         )(block.forward)
 
-            self._parallelize(parallelism_context)
+            # Flux only declares CP sharding; when TP is active, replicate its
+            # parameters via annotate_replicated_parameters instead of hitting
+            # Module._parallelize's missing-sharding_config check.
+            if not parallelism_context.tp_enabled:
+                self._parallelize(parallelism_context)
             annotate_replicated_parameters(self, parallelism_context)
 
             # Fork divergence from upstream pytorch/torchtitan: per-component

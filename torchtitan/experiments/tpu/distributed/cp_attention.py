@@ -24,7 +24,7 @@ Tensor suffixes: ``T`` tokens, ``H`` heads, ``K`` qk head dim, ``V`` v head dim.
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 import math
 import sys
 from typing import Any, Literal
@@ -55,6 +55,7 @@ from torchtitan.models.common.attention import (
     Attention as BaseAttention,
     VarlenInnerAttention,
 )
+from torchtitan.models.common.attention.mla import MLAAttention
 
 
 def prepare_context_parallel_input(
@@ -716,6 +717,12 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
     # all-gathering positions only when called directly with sharded inputs.
     positions = kwargs.pop("positions", None)
     seg = kwargs.get("segment_ids")
+    attn_meta = kwargs.get("attention_metadata")
+    if attn_meta is not None:
+      if seg is None:
+        seg = getattr(attn_meta, "segment_ids", None)
+      if positions is None:
+        positions = getattr(attn_meta, "positions", None)
     if seg is None or seg.shape[_TOKEN_DIM] != q_THK.shape[_TOKEN_DIM]:
       full_seg = getattr(positions, "_cp_full_segment_ids", None)
       if full_seg is not None:
@@ -738,6 +745,8 @@ class UlyssesCPInnerAttention(_TPUCPInnerAttention):
 
 class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
   """MaxText-style load-balanced KV All-Gather CP mixin for inner attention."""
+
+  _supported_cp_load_balancers = (HeadTailCPLoadBalancer,)
 
   def __init__(self, config: Any) -> None:
     super().__init__(config)  # pyrefly: ignore[bad-argument-count]
@@ -809,6 +818,8 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     _cache_cp_rank_for_mesh(cp_mesh)
     _patch_segment_ids_from_positions()
 
+    if isinstance(load_balancer_type, HeadTailCPLoadBalancer.Config):
+      load_balancer_type = "headtail"
     if load_balancer_type != "headtail":
       raise ValueError(
           "KV all-gather CP shards inputs in head-tail order, so"
@@ -920,7 +931,7 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
     # behavior when called from GQAttention (which passes attention_masks=None).
     use_segment_ids = segment_ids is not None and not (
         isinstance(self, ScaledDotProductInnerAttention)
-        and "attention_masks" in kwargs
+        and ("attention_masks" in kwargs or "attention_metadata" in kwargs)
     )
     del kwargs
     was_3d = q.ndim == 3
@@ -962,7 +973,9 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
       mask = mask & (q_pos[None, None, :, None] >= kv_pos[None, None, None, :])
     if use_segment_ids and segment_ids is not None:
       seg_2d = (
-          segment_ids.unsqueeze(0) if segment_ids.ndim == 1 else segment_ids
+          segment_ids.reshape(bsz, kv_len)
+          if segment_ids.ndim == 1
+          else segment_ids
       )
       if cp > 1:
         q_seg_full = reorder_sequence(seg_2d, cp_size=cp, seq_dim=1)
@@ -1108,6 +1121,12 @@ class KVAllGatherCPInnerAttention(_TPUCPInnerAttention):
       # all-gathering positions/segment_ids only when called with sharded inputs.
       positions = kwargs.pop("positions", None)
       seg = kwargs.get("segment_ids")
+      attn_meta = kwargs.get("attention_metadata")
+      if attn_meta is not None:
+        if seg is None:
+          seg = getattr(attn_meta, "segment_ids", None)
+        if positions is None:
+          positions = getattr(attn_meta, "positions", None)
       if seg is not None and seg.numel() == bsz * kv_seq_len:
         kwargs["segment_ids"] = seg.reshape(bsz, kv_seq_len)
       elif getattr(positions, "_cp_full_segment_ids", None) is not None:
@@ -1182,6 +1201,76 @@ class KVAllGatherCPVarlenInnerAttention(
     """Run ``local_forward`` on TPU when no kernel is plugged in (tests, tiny models)."""
 
 
+class UlyssesCPMLAAttention(UlyssesCPInnerAttention, MLAAttention):
+  """Ulysses CP wrapper around ``MLAAttention``.
+
+  Projects compact KV latents on the token-sharded inputs and delegates the
+  materialized Q/K/V attention (and any injected Splash kernel) to the wrapped
+  Ulysses CP inner attention.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(CPInnerAttention.Config, MLAAttention.Config):
+    pass
+
+  def __init__(self, config: Config) -> None:
+    inner_cfg = config.inner_attention
+    if not issubclass(inner_cfg._owner, UlyssesCPInnerAttention):
+      from torchtitan.config.transform.base import convert_config_type  # pylint: disable=g-import-not-at-top
+
+      inner_cfg = convert_config_type(
+          inner_cfg, tpu_cp_inner_attention(inner_cfg._owner, "ulysses")
+      )
+    super().__init__(replace(config, inner_attention=inner_cfg))
+
+  def set_local_attention(self, fn: Any) -> None:
+    super().set_local_attention(fn)
+    inner = getattr(self, "inner_attention", None)
+    if inner is not None and hasattr(inner, "set_local_attention"):
+      inner.set_local_attention(fn)
+
+  def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+    return MLAAttention.forward(self, *args, **kwargs)
+
+
+class KVAllGatherCPMLAAttention(KVAllGatherCPInnerAttention, MLAAttention):
+  """KV all-gather CP wrapper around ``MLAAttention``.
+
+  Projects compact KV latents on the token-sharded inputs and delegates the
+  materialized Q/K/V attention (and any injected Splash kernel) to the wrapped
+  KV all-gather CP inner attention.
+  """
+
+  @dataclass(kw_only=True, slots=True)
+  class Config(CPInnerAttention.Config, MLAAttention.Config):
+    reduce_dtype: Literal["float32", "bfloat16"] = "float32"
+    allow_reference_attention: bool = False
+    """Run ``local_forward`` on TPU when no kernel is plugged in (tests, tiny models)."""
+
+  def __init__(self, config: Config) -> None:
+    inner_cfg = config.inner_attention
+    if not issubclass(inner_cfg._owner, KVAllGatherCPInnerAttention):
+      from torchtitan.config.transform.base import convert_config_type  # pylint: disable=g-import-not-at-top
+
+      inner_cfg = replace(
+          convert_config_type(
+              inner_cfg, tpu_cp_inner_attention(inner_cfg._owner, "all_gather")
+          ),
+          reduce_dtype=config.reduce_dtype,
+          allow_reference_attention=config.allow_reference_attention,
+      )
+    super().__init__(replace(config, inner_attention=inner_cfg))
+
+  def set_local_attention(self, fn: Any) -> None:
+    super().set_local_attention(fn)
+    inner = getattr(self, "inner_attention", None)
+    if inner is not None and hasattr(inner, "set_local_attention"):
+      inner.set_local_attention(fn)
+
+  def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+    return MLAAttention.forward(self, *args, **kwargs)
+
+
 CPStrategy = Literal["ulysses", "all_gather"]
 
 # (single-device inner attention, Ulysses CP, KV All-Gather CP). Model packages
@@ -1197,6 +1286,11 @@ _CP_INNER_ATTENTIONS: list[tuple[type[Any], type[Any], type[Any]]] = [
         VarlenInnerAttention,
         UlyssesCPVarlenInnerAttention,
         KVAllGatherCPVarlenInnerAttention,
+    ),
+    (
+        MLAAttention,
+        UlyssesCPMLAAttention,
+        KVAllGatherCPMLAAttention,
     ),
 ]
 

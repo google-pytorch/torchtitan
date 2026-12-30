@@ -424,7 +424,9 @@ class GroupedExperts(Module):
         up_RF = self._grouped_mm(
             A=x_RD.bfloat16(), weight_EOI=self.w3_EFD, offs=offsets_E
         )
-        h_RF = self.activation_fn(gate_RF, up_RF)
+        h_RF = self.activation_fn(
+            torch.stack([gate_RF, up_RF], dim=-2), offsets=offsets_E
+        )
         return self._grouped_mm(A=h_RF, weight_EOI=self.w2_EDF, offs=offsets_E).type_as(
             x_RD
         )
@@ -696,8 +698,11 @@ class TokenChoiceTopKRouter(Module):
         ``aux_loss`` assigned after construction is honored.
         """
         aux_loss_needs_map = self.aux_loss is not None and not (
-            isinstance(self.aux_loss, MoELoadBalanceAuxLoss)
-            and self.aux_loss.type == "batch_wise"
+            (
+                isinstance(self.aux_loss, MoELoadBalanceAuxLoss)
+                and self.aux_loss.type == "batch_wise"
+            )
+            or isinstance(self.aux_loss, BatchWiseLoadBalanceLoss)
         )
         return self.token_count_impl == "routing_map" or aux_loss_needs_map
 
@@ -828,7 +833,9 @@ class TokenChoiceTopKRouter(Module):
                     if padding_mask_T is None
                     else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
                 )
-                masked_counts_E = masked_routing_map_TE.sum(dim=0)
+                masked_counts_E = masked_routing_map_TE.reshape(
+                    -1, self.num_experts
+                ).sum(dim=0)
             if not remat.is_recomputing():
                 with torch.no_grad():
                     self.tokens_per_expert_E.add_(masked_counts_E)
@@ -840,6 +847,11 @@ class TokenChoiceTopKRouter(Module):
                     raise ValueError("An auxiliary-loss denominator is required.")
                 else:
                     aux_kwargs["denominator"] = aux_loss_denominator
+                    if (
+                        isinstance(self.aux_loss, BatchWiseLoadBalanceLoss)
+                        and masked_routing_map_TE is None
+                    ):
+                        aux_kwargs["expert_counts_E"] = masked_counts_E
                 topk_scores_TK = self.aux_loss(
                     scores_TE,
                     masked_routing_map_TE,
@@ -1041,11 +1053,15 @@ def _microbatch_load_balance_local_stats(
     padding_mask_T: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute local counts and score sums without a compiled ``[T, E]`` temporary."""
-    counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
+    counts_E = (
+        routing_map_TE.to(scores_TE.dtype)
+        .reshape(-1, scores_TE.shape[-1])
+        .sum(dim=0)
+    )
     probs_TE = F.normalize(scores_TE, p=1, dim=-1)
     if padding_mask_T is not None:
         probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
-    return counts_E, probs_TE.sum(dim=0)
+    return counts_E, probs_TE.reshape(-1, probs_TE.shape[-1]).sum(dim=0)
 
 
 class MicrobatchWiseLoadBalanceLoss(AuxLoss):
@@ -1165,6 +1181,12 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
     def __init__(self, config: Config):
         super().__init__(config)
         self.num_experts = config.num_experts
+        self.type = "batch_wise"
+        self.collect_routing_metrics = False
+        self._counts_already_global = True
+        self.dp_mesh = None
+        self.cp_mesh = None
+        self.tp_mesh = None
         self.register_buffer(
             "_cumulative_expert_counts_E",
             torch.zeros(self.num_experts, dtype=torch.float32),
@@ -1198,20 +1220,32 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
         spmd.assert_type_like(cumulative_counts_E, global_counts_E)
         return cumulative_counts_E
 
-    def forward(
+    def forward(  # pyrefly: ignore [bad-override]
         self,
         scores_TE: torch.Tensor,
-        routing_map_TE: torch.Tensor,
+        routing_map_TE: torch.Tensor | None,
         *,
         carrier: torch.Tensor,
         padding_mask_T: torch.Tensor | None = None,
         denominator: torch.Tensor,
+        expert_counts_E: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute batch-wise balance and inject its router gradient."""
         E = scores_TE.size(-1)
-        # Cast before summing: casting a Partial tensor is non-linear and
-        # rejected by spmd_types.
-        counts_E = routing_map_TE.to(scores_TE.dtype).sum(dim=0)
+        if routing_map_TE is not None:
+            # Cast before summing: casting a Partial tensor is non-linear and
+            # rejected by spmd_types.
+            counts_E = routing_map_TE.to(scores_TE.dtype).reshape(-1, E).sum(dim=0)
+        elif expert_counts_E is not None:
+            # ``expert_counts_E`` holds integer per-expert counts from
+            # ``_tokens_per_expert`` (already Partial on token-sharded axes).
+            with torch.no_grad(), spmd.no_typecheck():
+                counts_E = expert_counts_E.to(scores_TE.dtype)
+            spmd.assert_type_like(counts_E, expert_counts_E)
+        else:
+            raise ValueError(
+                "BatchWiseLoadBalanceLoss requires routing_map_TE or expert_counts_E."
+            )
 
         # The rolling-count update is a forward side effect, and the snapshot
         # must match the original forward even if later microbatches' forwards
@@ -1241,7 +1275,16 @@ class BatchWiseLoadBalanceLoss(AuxLoss):
             prob_sums_E = self._norm_sum_scores_over_tokens(scores_TE, padding_mask_T)
             prob_sums_E = self._reduce_token_partials(prob_sums_E)
             loss = (f_E * prob_sums_E).sum()
-            return self.inject(loss, carrier=carrier, denominator=denominator)
+            out = self.inject(loss, carrier=carrier, denominator=denominator)
+        if self.collect_routing_metrics:
+            with torch.no_grad(), spmd.no_typecheck():
+                self._last_local_tokens_per_expert_E = (
+                    cumulative_counts_E.detach().float()
+                )
+                self._last_local_normalized_aux_loss = (
+                    loss / denominator.clamp_min(1)
+                ).detach().float()
+        return out
 
 
 class MoE(FeedForward):
@@ -1360,6 +1403,15 @@ class MoE(FeedForward):
                 "padding_mask_T must have dtype bool, "
                 f"got {padding_mask_T.dtype}."
             )
+        # Fork divergence from upstream pytorch/torchtitan: accept 3D (B, L, D)
+        # inputs (e.g. from the TPU unflatten shim) by flattening to (T, D) and
+        # restoring the leading shape on return.
+        orig_shape = None
+        if x_TD.ndim > 2:
+            orig_shape = x_TD.shape
+            x_TD = x_TD.reshape(-1, orig_shape[-1])
+            if padding_mask_T is not None and padding_mask_T.ndim > 1:
+                padding_mask_T = padding_mask_T.reshape(-1)
         (
             routed_x_TD,
             routed_padding_mask_T,
@@ -1400,7 +1452,7 @@ class MoE(FeedForward):
         shared_keep_T1 = None
         x_in_TD = routed_x_TD
         shared_x_TD = x_TD
-        if padding_mask_T is not None and self.skip_padding_tokens:
+        if padding_mask_T is not None and getattr(self, "skip_padding_tokens", False):
             dispatcher = getattr(self.routed_experts, "token_dispatcher", None)
             if getattr(dispatcher, "ep_mesh", None) is not None:
                 # Optional hook for EP dispatchers that handle the padding
@@ -1472,7 +1524,10 @@ class MoE(FeedForward):
         )
         if keep_T1 is not None:
             out_TD = torch.where(keep_T1, out_TD, 0.0)
-        return self._add_shared_experts_and_reduce_across_tp(out_TD, shared_x_TD)
+        out = self._add_shared_experts_and_reduce_across_tp(out_TD, shared_x_TD)
+        if orig_shape is not None:
+            out = out.reshape(orig_shape)
+        return out
 
     def _add_shared_experts_and_reduce_across_tp(
         self, routed_out_TD: torch.Tensor, x_TD: torch.Tensor

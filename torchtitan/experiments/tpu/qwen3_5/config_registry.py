@@ -243,7 +243,7 @@ def _use_graph_split(
   )
   # torch_tpu's fused AdamW updates every parameter in one program, computing
   # in FP32 and storing in each parameter buffer's dtype.
-  cfg.optim.optimizer.fused = True
+  cfg.optim.optimizer.implementation = "fused"
   return cfg
 
 
@@ -417,8 +417,10 @@ def graph_trainer_qwen35_moe_debugmodel_two_periods() -> TpuGraphTrainer.Config:
   n_value_heads, value_head_dim = 8, 64
   for _, delta_net, _, _ in model.traverse(TpuGatedDeltaNet.Config):
     delta_net.value_head_dim = value_head_dim
-    delta_net.in_proj_a.out_features = n_value_heads
-    delta_net.in_proj_b.out_features = n_value_heads
+    delta_net.n_heads = n_value_heads
+    delta_net.in_proj.out_features = delta_net.n_key_heads * sum(
+        delta_net.in_proj_split_sizes
+    )
     delta_net.norm.dim = value_head_dim
   for _, moe, _, _ in model.traverse(MoE.Config):
     moe.load_balance_coeff = None
@@ -483,7 +485,7 @@ def qwen35_moe_35b(flavor: str = "35B-A3B") -> TPUTrainerConfig:
       # Logging syncs the host on the loss; every 5 steps lets the host
       # dispatch the next step while the current one runs.
       metrics=MetricsProcessor.Config(log_freq=5),
-      model=model_registry(flavor, converters=_TPU_MOE_CONVERTERS),
+      model=model_registry(flavor, seq_len=2048, converters=_TPU_MOE_CONVERTERS),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, implementation="foreach"),
           # A 2-step warmup to the peak LR diverged the randomly initialized
@@ -733,15 +735,21 @@ def _qwen35_cp(
   load_balancer = tpu_cp_load_balancer(strategy)
   config.parallelism.context_parallel_degree = cp_degree
   config.parallelism.context_parallel_load_balancer = load_balancer
+  from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import CPTpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+
   inner_attention = config.model.first_full_attention_backend
   assert inner_attention is not None
   return apply_transforms(
       config,
       [
           ContextParallelTransform(
-              inner_attention=tpu_cp_inner_attention(
-                  inner_attention._owner, strategy
-              )
+              inner_attention_map={
+                  inner_attention._owner: tpu_cp_inner_attention(
+                      inner_attention._owner, strategy
+                  ),
+                  TpuInnerGatedDeltaNet: CPTpuInnerGatedDeltaNet,
+              }
           ),
           GatedDeltaNetContextParallelTransform(
               load_balancer=load_balancer,
@@ -756,7 +764,8 @@ def _allow_reference_attention(cfg: TPUTrainerConfig) -> None:
   """Lets KV all-gather CP run its plain-PyTorch attention (no Splash)."""
   assert cfg.model is not None
   for _, attn, _, _ in cfg.model.traverse(BaseAttention.Config):
-    attn.inner_attention.allow_reference_attention = True
+    if hasattr(attn.inner_attention, "allow_reference_attention"):
+      attn.inner_attention.allow_reference_attention = True
 
 
 def qwen35_debugmodel_allgather_cp2() -> TPUTrainerConfig:

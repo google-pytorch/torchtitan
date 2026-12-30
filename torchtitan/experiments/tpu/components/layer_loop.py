@@ -120,7 +120,10 @@ def _declares_layer_loop(model_cls: type) -> bool:
 
 def runs_layer_loop(model: torch.nn.Module) -> bool:
     """Whether ``model`` hands its layers to ``model.layers`` to run."""
-    return type(model).forward_embeddings is _forward_embeddings
+    return (
+        getattr(type(model), "forward_embeddings", None) is _forward_embeddings
+        or _declares_layer_loop(type(model))
+    )
 
 
 def builds_layer_loop(model_config: Decoder.Config) -> bool:
@@ -128,7 +131,11 @@ def builds_layer_loop(model_config: Decoder.Config) -> bool:
 
     Lets a caller check the rewrite landed without building the model.
     """
-    return model_config._owner.forward_embeddings is _forward_embeddings
+    owner = model_config._owner
+    return (
+        getattr(owner, "forward_embeddings", None) is _forward_embeddings
+        or _declares_layer_loop(owner)
+    )
 
 
 def model_subclass(
@@ -177,12 +184,28 @@ def tpu_model_class(config_cls: type) -> type:
     One class per config class, cached.
     """
     model_cls = config_cls._owner
+    if (
+        getattr(model_cls, "forward_embeddings", None) is _forward_embeddings
+        or _declares_layer_loop(model_cls)
+    ):
+        return model_cls  # already rewritten, or runs the container itself
     if not issubclass(model_cls, Decoder):
         raise TypeError(
             f"{model_cls.__name__} is not a Decoder running the stock forward"
         )
-    if model_cls.forward_embeddings is _forward_embeddings:
-        return model_cls  # already rewritten
+    if issubclass(model_cls, MTPDecoder):
+        if model_cls.forward_embeddings is not Decoder.forward_embeddings:
+            raise TypeError(
+                f"{model_cls.__name__} is not a Decoder running the stock forward"
+            )
+        return model_subclass(
+            model_cls,
+            config_cls,
+            f"Tpu{model_cls.__name__}",
+            forward=Decoder.forward,
+            forward_embeddings=_forward_embeddings,
+            __init__=_refuse_mtp_layers(model_cls),
+        )
     if model_cls.forward_embeddings is not Decoder.forward_embeddings:
         raise TypeError(
             f"{model_cls.__name__} is not a Decoder running the stock forward"
@@ -193,3 +216,18 @@ def tpu_model_class(config_cls: type) -> type:
         f"Tpu{model_cls.__name__}",
         forward_embeddings=_forward_embeddings,
     )
+
+
+def _refuse_mtp_layers(model_cls: type):
+    """``model_cls.__init__``, raising if the model has MTP layers."""
+
+    def __init__(self, *args, **kwargs):
+        model_cls.__init__(self, *args, **kwargs)
+        if self.mtp_layers:
+            raise ValueError(
+                f"{model_cls.__name__} has {len(self.mtp_layers)} MTP layers, "
+                "which the TPU layer loop (and so --compile.use-scan-layers) "
+                "does not run; set num_mtp_layers=0"
+            )
+
+    return __init__

@@ -34,7 +34,7 @@ def _maybe_enable_min_cost_redistribute(
       stack: Exit stack that must outlive both model construction and training.
       parallelism: Parallelism config carrying the opt-in flag.
     """
-    if not parallelism.enable_min_cost_redistribute:
+    if parallelism is None or not parallelism.enable_min_cost_redistribute:
         return
 
     # Private API: no public entry point exists for planner selection.
@@ -82,7 +82,7 @@ def main() -> None:
         with contextlib.ExitStack() as stack:
             _maybe_enable_min_cost_redistribute(
                 stack,
-                config.parallelism,  # pyrefly: ignore [missing-attribute]
+                getattr(config, "parallelism", None),
             )
 
             trainer = config.build()

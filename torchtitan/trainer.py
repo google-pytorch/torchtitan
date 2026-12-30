@@ -90,8 +90,17 @@ def prepare_model_config(
             world_size = int(ngpu_str)
         else:
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        dims = ParallelismContext.from_config(
-            config.parallelism, DistributedTopology(world_size=world_size)
+        dims = ParallelismContext(
+            dp_replicate=config.parallelism.data_parallel_replicate_degree,
+            dp_shard=config.parallelism.data_parallel_shard_degree,
+            cp=config.parallelism.context_parallel_degree,
+            tp=config.parallelism.tensor_parallel_degree,
+            pp=config.parallelism.pipeline_parallel_degree,
+            ep=config.parallelism.expert_parallel_degree,
+            world_size=world_size,
+            enable_sequence_parallel=config.parallelism.enable_sequence_parallel,
+            enable_tpu_topo_mesh=config.parallelism.enable_tpu_topo_mesh,
+            enable_tpu_ep_topo_mesh=config.parallelism.enable_tpu_ep_topo_mesh,
         )
         dp_degree = dims.dp_replicate * dims.dp_shard
     max_context_length = model_config.max_context_length
@@ -579,7 +588,8 @@ class Trainer(Configurable):
             **collect_aux_loss_metrics(parallelism_context),
             **loss_metrics,
         }
-        extra_metrics.update(get_moe_load_balancing_metrics(engine.model_parts))
+        if getattr(engine, "model_parts", None) is not None:
+            extra_metrics.update(get_moe_load_balancing_metrics(engine.model_parts))
         self.metrics_processor.log_async(
             engine.num_completed_steps,
             global_avg_loss,
@@ -635,11 +645,9 @@ class Trainer(Configurable):
                     # Reduce timeout after the first train step of THIS process
                     # (assuming lazy init and compilation are finished). Use the
                     # relative step so this fires on resumed runs too.
-                    if (
-                        engine.num_completed_steps - loaded_step == 1
-                        and engine.device.type != "tpu"
-                        and engine.device.type != "cpu"
-                    ):
+                    if engine.num_completed_steps - loaded_step == 1 and getattr(
+                        getattr(engine, "device", None), "type", None
+                    ) not in ("tpu", "cpu"):
                         # TODO(vlasenkoalexey): TPU doesn't support set_pg_timeouts yet.
                         dist_utils.set_pg_timeouts(
                             timeout=timedelta(

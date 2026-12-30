@@ -45,8 +45,10 @@ def model_registry(
     seq_len: int | None = None,
     **kwargs,
 ) -> model.Mamba3Config:
-  del seq_len
-  return mamba3_configs[flavor](ssm_backend=ssm_backend, **kwargs)
+  cfg = mamba3_configs[flavor](ssm_backend=ssm_backend, **kwargs)
+  if seq_len is not None:
+    cfg.max_context_length = seq_len
+  return cfg
 
 
 def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
@@ -54,7 +56,7 @@ def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=1),
-      model=model_registry("2.7B"),
+      model=model_registry("2.7B", seq_len=262144),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, implementation="foreach"),

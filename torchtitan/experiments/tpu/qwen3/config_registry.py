@@ -187,7 +187,7 @@ def _qwen3_debugmodel_plain_sdpa() -> TPUTrainerConfig:
   """Qwen3 debug model on plain SDPA, the base of the debug recipes below."""
 
   model_config = cast(
-      Qwen3Model.Config, model_registry("debugmodel", attn_backend="sdpa")
+      Qwen3Model.Config, model_registry("debugmodel", attn_backend="sdpa", seq_len=2048)
   )
   # Disable weight tying to mimic the configuration of larger Qwen3 models
   # (e.g. 8B, 14B, 32B). Note that this is different from the non-TPU
@@ -366,7 +366,7 @@ def graph_trainer_qwen3_moe_debugmodel() -> TpuGraphTrainer.Config:
 def qwen3_1_7b() -> TPUTrainerConfig:
   """Qwen3 1.7B model configuration for TPU."""
   model_config = cast(
-      Qwen3Model.Config, model_registry("1.7B", attn_backend="sdpa")
+      Qwen3Model.Config, model_registry("1.7B", attn_backend="sdpa", seq_len=2048)
   )
   model_config.enable_weight_tying = False
   model_config.tok_embeddings.param_init = {
@@ -430,7 +430,7 @@ def qwen3_1_7b() -> TPUTrainerConfig:
 
 def reg_trainer_qwen3_8b() -> TPUTrainerConfig:
   """Qwen3 8B model configuration for TPU (regular trainer)."""
-  model_config = _qwen3_dense_model_config("8B")
+  model_config = _qwen3_dense_model_config("8B", seq_len=2048)
 
   return TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
@@ -563,7 +563,9 @@ def qwen3_1_7b_ulysses_cp4() -> TPUTrainerConfig:
   return _qwen3_cp(_qwen3_1_7b_32k(), strategy="ulysses", cp_degree=4)
 
 
-def _qwen3_dense_model_config(flavor: str) -> Qwen3Model.Config:
+def _qwen3_dense_model_config(
+    flavor: str, *, seq_len: int | None = None
+) -> Qwen3Model.Config:
   """Upstream dense Qwen3 flavor with packed QKV.
 
   Packed QKV keeps upstream's single fused ``wqkv`` parameter (one FSDP
@@ -572,7 +574,10 @@ def _qwen3_dense_model_config(flavor: str) -> Qwen3Model.Config:
   and -19.7 GiB peak HBM on 32B at local batch 8. Qwen3-8B used separate
   wq/wk/wv projections for the same reason before packed QKV existed.
   """
-  model_config = model_registry(flavor, attn_backend="sdpa")
+  registry_kwargs = {"attn_backend": "sdpa"}
+  if seq_len is not None:
+    registry_kwargs["seq_len"] = seq_len
+  model_config = model_registry(flavor, **registry_kwargs)
   model_config = cast(
       Qwen3Model.Config,
       TpuPackedQKVConverter.Config().build().convert(model_config),
@@ -586,7 +591,7 @@ def _qwen3_dense_model_config(flavor: str) -> Qwen3Model.Config:
 
 def qwen3_8b() -> TpuGraphTrainer.Config:
   """Qwen3 8B model configuration for TPU."""
-  model_config = _qwen3_dense_model_config("8B")
+  model_config = _qwen3_dense_model_config("8B", seq_len=2048)
 
   config = TPUTrainerConfig(
       hf_assets_path="./tests/assets/tokenizer",
@@ -760,6 +765,7 @@ def qwen3_moe_30b() -> TpuGraphTrainer.Config:
   cfg.model = model_registry(
       "30B-A3B",
       attn_backend="sdpa",
+      parallelism=cfg.parallelism,
       converters=[
           TpuTokenDispatcherConverter.Config(),
           TpuGroupedExpertsConverter.Config(),
@@ -769,6 +775,7 @@ def qwen3_moe_30b() -> TpuGraphTrainer.Config:
   # Real C4 as on main, through the TPU loader so `--dataloader.dataset_path`
   # can point at a local mirror. Upstream's GrainDataLoader shuffles by
   # default; main's HuggingFaceTextDataLoader did not. Keep main's data order.
+  cfg.metrics.enable_moe_routing = True
   cfg.dataloader = TPUGrainDataLoader.Config(dataset="c4", shuffle=False)
   # Upstream d771abb0 replaced local_batch_size/global_batch_size/seq_len with
   # token budgets. `qwen3_30b_a3b_global_aux` leaves max_context_length at its
@@ -1302,6 +1309,7 @@ def qwen3_moe_235b_scan() -> TpuGraphTrainer.Config:
   cfg.compile.fsdp_allreduce_slice_parameter_patterns = ()
   # The routing metrics stash tensors on the module, which a scan body cannot
   # do (https://github.com/google-pytorch/torchtitan/issues/28).
+  cfg.metrics.enable_moe_routing = False
   cfg.metrics.log_freq = 1
   # Left to the command line these get forgotten, and a scan step measured
   # without them runs ~10% slow.

@@ -38,14 +38,23 @@ def _testmodel_moe(
         max_context_length=TESTMODEL_MAX_CONTEXT_LENGTH,
         vocab_size=vocab_size,
         dim=dim,
-        norm=qwen3_models._qwen3_norm(dim),
+        norm=qwen3_models._qwen3_norm(
+            dim,
+            sharding_config=qwen3_models.norm_sharding_config(enable_sp=False),
+        ),
         tok_embeddings=Embedding.Config(
-            num_embeddings=vocab_size, embedding_dim=dim, param_init=qwen3_models._EMBEDDING_INIT
+            num_embeddings=vocab_size,
+            embedding_dim=dim,
+            param_init=qwen3_models._EMBEDDING_INIT,
+            sharding_config=qwen3_models.token_embedding_sharding_config(
+                enable_sp=False
+            ),
         ),
         lm_head=common_models.Linear.Config(
             in_features=dim,
             out_features=vocab_size,
             param_init=qwen3_models._LINEAR_INIT,
+            sharding_config=qwen3_models.lm_head_sharding_config(),
         ),
 
         # pytype: disable=wrong-keyword-args

@@ -228,9 +228,10 @@ class FluxTrainer(Trainer):
                 t5_model=self.t5_encoder,
                 clip_model=self.clip_encoder,
                 parallelism_context=self.engine.parallelism_context,
-                training=config.training,
+                precision=config.precision,
                 parallelism=config.parallelism,
-                symm_mem_scope=config.parallelism.fsdp_symm_mem_scope,
+                cpu_offload=config.parallelism.storage_sharding.enable_cpu_offloading,
+                symm_mem_scope=config.parallelism.storage_sharding.symm_mem_scope,
             )
 
             # 3. Materialize on device.
@@ -246,17 +247,6 @@ class FluxTrainer(Trainer):
 
         # The model's preprocess_inputs runs the encoders (or, with
         # precomputed/random embeddings, consumes the encodings as given).
-
-        # Apply FSDP to the T5 model / CLIP model
-        self.t5_encoder, self.clip_encoder = self._parallelize_encoders(
-            t5_model=self.t5_encoder,
-            clip_model=self.clip_encoder,
-            parallelism_context=self.engine.parallelism_context,
-            precision=config.precision,
-            parallelism=config.parallelism,
-            cpu_offload=config.parallelism.storage_sharding.enable_cpu_offloading,
-            symm_mem_scope=config.parallelism.storage_sharding.symm_mem_scope,
-        )
         self.engine.preprocess_inputs_kwargs = {
             "autoencoder": self.autoencoder,
             "clip_encoder": self.clip_encoder,

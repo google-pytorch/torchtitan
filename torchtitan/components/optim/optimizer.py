@@ -449,9 +449,15 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
         optimizer_config: BaseOptimizer.Config,
         implementation: str,
     ) -> BaseOptimizer.Config:
-        if implementation == "fused" or not isinstance(
-            optimizer_config, (Adam.Config, AdamW.Config)
-        ):
+        if not isinstance(optimizer_config, (Adam.Config, AdamW.Config)):
+            return optimizer_config
+        if implementation == "fused":
+            if (
+                isinstance(optimizer_config, AdamW.Config)
+                and optimizer_config.foreach is True
+                and optimizer_config.fused
+            ):
+                return dataclasses.replace(optimizer_config, fused=False)
             return optimizer_config
         if implementation == "foreach":
             replace_kwargs: dict[str, Any] = {"fused": False}
@@ -692,6 +698,8 @@ def _iter_moe_layers(
     model_parts: list[nn.Module],
 ) -> Iterator[tuple[nn.Module, _MoELike]]:
     """Yield ``(transformer_block, moe)`` for every MoE layer in the model."""
+    from torchtitan.models.common.moe import MoE
+
     for model_part in model_parts:
         # MTP decoder blocks live in ``mtp_layers`` after FSDP wrapping;
         # they are only temporarily inserted into ``layers`` while FSDP
@@ -710,6 +718,11 @@ def _iter_moe_layers(
             for transformer_block in layers.children():
                 if getattr(transformer_block, "moe_enabled", False):
                     yield transformer_block, cast(_MoELike, transformer_block.moe)
+                feed_forward = getattr(transformer_block, "feed_forward", None)
+                if isinstance(feed_forward, MoE) and feed_forward is not getattr(
+                    transformer_block, "moe", None
+                ):
+                    yield transformer_block, cast(_MoELike, feed_forward)
 
 
 def register_moe_load_balancing_hook(
@@ -749,7 +762,10 @@ def _moe_routing_metrics_aux_loss(moe: nn.Module) -> Any:
 
 
 def configure_moe_routing_metrics(
-    model_parts: list[nn.Module], enabled: bool
+    model_parts: list[nn.Module],
+    enabled: bool,
+    *,
+    parallelism_context: ParallelismContext | None = None,
 ) -> bool:
     """Enable graph-safe routing metric capture on supported MoE layers."""
     found_supported_layer = False
@@ -762,6 +778,13 @@ def configure_moe_routing_metrics(
                 "MoE routing metrics currently require batch_wise auxiliary loss"
             )
         aux_loss.collect_routing_metrics = enabled
+        if (
+            enabled
+            and parallelism_context is not None
+            and getattr(aux_loss, "_counts_already_global", False)
+            and getattr(aux_loss, "dp_mesh", None) is None
+        ):
+            aux_loss.dp_mesh = parallelism_context.get_optional_mesh("dp")
         found_supported_layer = True
     return enabled and found_supported_layer
 
@@ -846,17 +869,30 @@ def get_moe_load_balancing_metrics(
         if (aux_loss := _moe_routing_metrics_aux_loss(moe)) is not None
         and aux_loss.collect_routing_metrics
     ]
-    local_sums = torch.cat(
-        [local_tokens_per_expert_LE, local_normalized_aux_loss_L.unsqueeze(1)], dim=1
-    )
-    global_sums = _all_reduce_moe_metric_sums(local_sums, aux_loss_modules[0])
-    global_tokens_per_expert_LE = global_sums[:, :-1]
-    dp_degree = (
-        aux_loss_modules[0].dp_mesh.size()
-        if aux_loss_modules[0].dp_mesh is not None
-        else 1
-    )
-    normalized_aux_loss_L = global_sums[:, -1] / dp_degree
+    if getattr(aux_loss_modules[0], "_counts_already_global", False):
+        global_tokens_per_expert_LE = local_tokens_per_expert_LE
+        normalized_aux_loss_L = local_normalized_aux_loss_L.clone()
+        dp_mesh = aux_loss_modules[0].dp_mesh
+        if dp_mesh is not None:
+            with torch.no_grad():
+                torch.distributed.all_reduce(
+                    normalized_aux_loss_L,
+                    group=dp_mesh.get_group(),
+                    op=torch.distributed.ReduceOp.SUM,
+                )
+    else:
+        local_sums = torch.cat(
+            [local_tokens_per_expert_LE, local_normalized_aux_loss_L.unsqueeze(1)],
+            dim=1,
+        )
+        global_sums = _all_reduce_moe_metric_sums(local_sums, aux_loss_modules[0])
+        global_tokens_per_expert_LE = global_sums[:, :-1]
+        dp_degree = (
+            aux_loss_modules[0].dp_mesh.size()
+            if aux_loss_modules[0].dp_mesh is not None
+            else 1
+        )
+        normalized_aux_loss_L = global_sums[:, -1] / dp_degree
 
     mean_counts_L = global_tokens_per_expert_LE.mean(dim=1)
     max_mean_L = global_tokens_per_expert_LE.amax(dim=1) / mean_counts_L

@@ -154,6 +154,7 @@ def gemma4_debugmodel() -> TPUTrainerConfig:
   model_config = model_registry(
       "debugmodel", attn_backend="sdpa", enable_weight_tying=False
   )
+  model_config.max_context_length = 512
   # _EMBEDDING_INIT uses std=0.02 so that Gemma4Embedding's sqrt(dim) scaling
   # stays O(1) on large models (31B dim=5376, 26B-A4B dim=2816) for convergence.
   # In the backward pass, layers[0].attention_norm (RMSNorm) divides by

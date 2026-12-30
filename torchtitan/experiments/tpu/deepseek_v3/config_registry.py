@@ -65,7 +65,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     SplashAttentionKernelConfig,
     TPUConfig,
 )
-from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.feed_forward import DenseFeedForward as FeedForward
 from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
 from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.observability.profiler import Profiler
@@ -154,7 +154,7 @@ def deepseek_v3_debugmodel() -> TPUTrainerConfig:
       metrics=MetricsProcessor.Config(log_freq=1),
       # No Splash patch: the SDPA itself must mask the packed documents.
       model=use_packed_document_sdpa(
-          model_registry("debugmodel", attn_backend="sdpa")
+          model_registry("debugmodel", attn_backend="sdpa", seq_len=2048)
       ),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
@@ -547,7 +547,10 @@ def _scan_dense_then_moe_layers(config: TpuGraphTrainer.Config) -> None:
   no graph split, and no writes from the scan body to module state.
   """
   model_config = cast(DeepSeekV3Model.Config, config.model)
-  num_dense_layers = sum(layer.moe is None for layer in model_config.layers)
+  num_dense_layers = sum(
+      not isinstance(layer.feed_forward, MoE.Config)
+      for layer in model_config.layers
+  )
   config.compile.use_scan_layers = True
   config.compile.scan_segment_lengths = (
       num_dense_layers,

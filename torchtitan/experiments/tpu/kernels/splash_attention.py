@@ -869,7 +869,7 @@ class SplashAttention(nn.Module):
     if was_3d:
       q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
     if segment_ids is not None and segment_ids.dim() == 1:
-      segment_ids = segment_ids.unsqueeze(0)
+      segment_ids = segment_ids.reshape(q.shape[0], -1)
 
     unflattened_slots = False
     orig_seq_len = seq_len

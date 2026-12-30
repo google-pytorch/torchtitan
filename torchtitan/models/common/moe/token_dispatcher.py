@@ -174,7 +174,20 @@ class LocalTokenDispatcher(Module):
             num_local_tokens_per_expert_E: ``(E,)`` token counts per expert
             metadata: LocalDispatchMetadata for combine()
         """
-        num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
+        # Fork divergence from upstream pytorch/torchtitan: ``token_count_impl="histc"``
+        # skips materializing ``routing_map_TE`` (passing ``None``); count from
+        # ``topk_expert_ids_TK`` via histc (matching ``moe._tokens_per_expert``).
+        if routing_map_TE is None:
+            num_local_tokens_per_expert_E = torch.histc(
+                topk_expert_ids_TK.reshape(-1).float(),
+                bins=self.num_experts,
+                min=0,
+                max=self.num_experts,
+            ).to(torch.int64)
+        else:
+            num_local_tokens_per_expert_E = routing_map_TE.reshape(
+                -1, self.num_experts
+            ).sum(dim=0)
         # R = N (no EP all-to-all)
         (
             routed_input_RD,
@@ -461,7 +474,20 @@ class AllToAllTokenDispatcher(BaseEPTokenDispatcher):
                 routing_map_TE,
             )
 
-        num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
+        # Fork divergence from upstream pytorch/torchtitan: ``token_count_impl="histc"``
+        # skips materializing ``routing_map_TE`` (passing ``None``); count from
+        # ``topk_expert_ids_TK`` via histc (matching ``moe._tokens_per_expert``).
+        if routing_map_TE is None:
+            num_local_tokens_per_expert_E = torch.histc(
+                topk_expert_ids_TK.reshape(-1).float(),
+                bins=self.num_experts,
+                min=0,
+                max=self.num_experts,
+            ).to(torch.int64)
+        else:
+            num_local_tokens_per_expert_E = routing_map_TE.reshape(
+                -1, self.num_experts
+            ).sum(dim=0)
         (
             routed_input_RD,
             num_global_tokens_per_local_expert_e,
@@ -767,7 +793,20 @@ class TorchAOTokenDispatcher(AllToAllTokenDispatcher):
         # token groups aligned to pad_multiple. With ep_size=1,
         # num_local_tokens_per_expert_E is already the
         # full per-expert count.
-        num_local_tokens_per_expert_E = routing_map_TE.sum(dim=0)
+        # Fork divergence from upstream pytorch/torchtitan: ``token_count_impl="histc"``
+        # skips materializing ``routing_map_TE`` (passing ``None``); count from
+        # ``topk_expert_ids_TK`` via histc (matching ``moe._tokens_per_expert``).
+        if routing_map_TE is None:
+            num_local_tokens_per_expert_E = torch.histc(
+                topk_expert_ids_TK.reshape(-1).float(),
+                bins=self.num_experts,
+                min=0,
+                max=self.num_experts,
+            ).to(torch.int64)
+        else:
+            num_local_tokens_per_expert_E = routing_map_TE.reshape(
+                -1, self.num_experts
+            ).sum(dim=0)
         (
             routed_input_ND,
             token_indices_experts_sorted_N,

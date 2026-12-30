@@ -194,6 +194,10 @@ def supports_cp_inner_attention(
     }
     load_balancer_type = load_balancer_config._owner
     assert load_balancer_type is not None
+    if load_balancer_type in getattr(
+        cp_inner_attention, "_supported_cp_load_balancers", ()
+    ):
+        return True
     return any(
         issubclass(cp_inner_attention, supported_cp_inner_attention)
         for supported_cp_inner_attention in supported_cp_inner_attentions.get(

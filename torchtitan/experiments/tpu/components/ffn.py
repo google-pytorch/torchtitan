@@ -22,7 +22,7 @@ from torchtitan.models.common.decoder_sharding import (
     colwise_sharding_config,
     dense_activation_placement,
 )
-from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.feed_forward import DenseFeedForward as FeedForward
 from torchtitan.models.common.linear import ColumnParallelLinear, Linear
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,7 @@ class TpuTwoProjFeedForward(FeedForward):
         self.w2,
         self.remat_region_name("w2"),
         recompute=self.remat_should_recompute("w2"),
-    )(self.activation_fn(gate_TF, up_TF))
+    )(self.activation_fn(torch.stack([gate_TF, up_TF], dim=-2)))
     remat.recompute_needs_tensor(out_TD)
     return out_TD
 

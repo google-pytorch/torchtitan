@@ -62,7 +62,11 @@ def set_gqa_attention_sharding(attention: Gemma4Attention.Config, *, enable_sp: 
 
 
 def set_gqa_inner_attention_local_spmd(inner_attention) -> None:
-    inner_attention.sharding_config = inner_attention_local_spmd_sharding_config()
+    from torchtitan.experiments.tpu.components.attention import with_tpu_sdpa_sharding  # pylint: disable=g-import-not-at-top
+
+    inner_attention.sharding_config = with_tpu_sdpa_sharding(
+        inner_attention_local_spmd_sharding_config()
+    )
 
 
 def set_dense_ffn_sharding(ffn, *, attn_x_layout, enable_sp: bool) -> None:

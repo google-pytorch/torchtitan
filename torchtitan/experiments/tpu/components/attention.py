@@ -26,14 +26,43 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from torchtitan.models.common.attention import FlexInnerAttention, InnerAttention
+from torchtitan.models.common.attention import (
+    FlexInnerAttention,
+    InnerAttention,
+    VarlenInnerAttention,
+)
+
+
+def with_tpu_sdpa_sharding(sharding_config):
+  """Attach TPU SDPA positional-arg keys (q_BLHK/k_BLHK/v_BLHV) to a sharding config."""
+  if sharding_config is None:
+    return None
+  from dataclasses import replace  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.decoder_sharding import (  # pylint: disable=g-import-not-at-top
+      attention_activation_placement,
+  )
+
+  placements = attention_activation_placement()
+  input_shardings = dict(sharding_config.input_shardings or {})
+  for key in ("q_THK", "k_THK", "v_THV", "q_BLHK", "k_BLHK", "v_BLHV"):
+    input_shardings[key] = placements
+  return replace(
+      sharding_config,
+      input_shardings=input_shardings,
+      output_shardings=placements,
+  )
 
 
 def use_tpu_sdpa(model_config):
-  """Replace ``FlexInnerAttention.Config`` with ``ScaledDotProductInnerAttention.Config``."""
-  for _, cfg, parent, attr in list(model_config.traverse(FlexInnerAttention.Config)):
-    del cfg
-    replacement = ScaledDotProductInnerAttention.Config()
+  """Replace ``FlexInnerAttention`` / ``VarlenInnerAttention`` with ``ScaledDotProductInnerAttention``."""
+  for _, cfg, parent, attr in list(
+      model_config.traverse(
+          (FlexInnerAttention.Config, VarlenInnerAttention.Config)
+      )
+  ):
+    replacement = ScaledDotProductInnerAttention.Config(
+        sharding_config=with_tpu_sdpa_sharding(cfg.sharding_config)
+    )
     if parent is None:
       model_config = replacement
     elif isinstance(parent, list):
@@ -97,6 +126,15 @@ class TpuAttentionMetadata:
 
   segment_ids: torch.Tensor | None = None
   positions: torch.Tensor | None = None
+
+
+torch.utils._pytree.register_pytree_node(
+    TpuAttentionMetadata,
+    lambda m: ([m.segment_ids, m.positions], None),
+    lambda children, _: TpuAttentionMetadata(
+        segment_ids=children[0], positions=children[1]
+    ),
+)
 
 
 class ScaledDotProductInnerAttention(InnerAttention):

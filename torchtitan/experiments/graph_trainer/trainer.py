@@ -518,11 +518,15 @@ class GraphTrainer(Trainer):
             # to_graph_trainer_config and the flavor builders turn these off;
             # this catches a transform applied afterwards that builds them with
             # the eager default.
-            enabled = [
-                fqn
-                for fqn, linear_config, _, _ in self.model.traverse(Linear.Config)
-                if linear_config.inplace_wgrad_accum
-            ]
+            enabled = (
+                [
+                    fqn
+                    for fqn, linear_config, _, _ in self.model.traverse(Linear.Config)
+                    if linear_config.inplace_wgrad_accum
+                ]
+                if self.model is not None
+                else []
+            )
             if enabled:
                 raise ValueError(
                     "GraphTrainer traces the backward, which cannot add a WGRAD "
@@ -536,17 +540,23 @@ class GraphTrainer(Trainer):
             # TODO: trace Attention Gym's state-passing KDA CP once its staged
             # kernels (state summaries, slot folds, chunk passes) are registered
             # ops with fake implementations; today they launch raw Triton kernels.
-            untraceable = [
-                fqn
-                for fqn, _, _, _ in self.model.traverse(ContextParallelInnerKDA.Config)
-            ]
+            untraceable = (
+                [
+                    fqn
+                    for fqn, _, _, _ in self.model.traverse(
+                        ContextParallelInnerKDA.Config
+                    )
+                ]
+                if self.model is not None
+                else []
+            )
             if untraceable:
                 raise ValueError(
                     "GraphTrainer cannot trace ContextParallelInnerKDA, Attention "
                     "Gym's state-passing KDA context parallelism. Use "
                     f"UlyssesInnerKDA on {untraceable}."
                 )
-            if self.parallelism.pipeline_parallel_degree > 1:
+            if self.parallelism.pipeline_parallel_degree > 1 and self.model is not None:
                 from torchtitan.models.common.attention.cp_attention import Ulysses
 
                 # TODO: support once spmd_types' all_to_all uses functional

@@ -106,7 +106,12 @@ def select_route_permutations(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
 
 
 # The module that runs ``TokenChoiceTopKRouter._select_experts``.
-_ROUTER_FQN_PATTERN = "layers.*.moe.router"
+# Upstream moved ``layer.moe`` to ``layer.feed_forward``; keep ``.moe.`` for
+# models such as Gemma4 that retain a sibling ``layer.moe``.
+_ROUTER_FQN_PATTERNS = (
+    "layers.*.feed_forward.router",
+    "layers.*.moe.router",
+)
 
 
 def select_routing_decisions(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
@@ -121,8 +126,9 @@ def select_routing_decisions(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     last_topk: dict[str, torch.fx.Node] = {}
     for node in _forward_call_nodes(gm):
         fqn = _get_module_fqn(node)
-        if node.target is torch.ops.aten.topk.default and (
-            matches_module_fqn_pattern(_ROUTER_FQN_PATTERN, fqn)
+        if node.target is torch.ops.aten.topk.default and any(
+            matches_module_fqn_pattern(pattern, fqn)
+            for pattern in _ROUTER_FQN_PATTERNS
         ):
             last_topk[fqn] = node
     decisions = set()

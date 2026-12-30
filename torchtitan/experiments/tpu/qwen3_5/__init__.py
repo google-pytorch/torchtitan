@@ -80,14 +80,31 @@ def use_tpu_modules(config: Qwen35Model.Config) -> TpuQwen35Model.Config:
   """
   for i, layer in enumerate(config.layers):
     if isinstance(layer.attention, GatedDeltaNet.Config):
+      inner_cfg = derive(
+          layer.attention.inner_attention,
+          TpuInnerGatedDeltaNet.Config,
+          kernel=TpuGatedDeltaKernel.Config(),
+      )
+      if getattr(inner_cfg, "sharding_config", None) is not None:
+        from dataclasses import replace  # pylint: disable=g-import-not-at-top
+
+        in_shardings = dict(inner_cfg.sharding_config.input_shardings or {})
+        proj = in_shardings.pop("mixed_qkv_TC", None)
+        if proj is not None:
+          in_shardings.setdefault("query_TC", proj)
+          in_shardings.setdefault("key_TC", proj)
+          in_shardings.setdefault("value_TC", proj)
+        in_shardings.pop("attention_metadata", None)
+        inner_cfg = replace(
+            inner_cfg,
+            sharding_config=replace(
+                inner_cfg.sharding_config, input_shardings=in_shardings
+            ),
+        )
       layer.attention = derive(
           layer.attention,
           TpuGatedDeltaNet.Config,
-          inner_attention=derive(
-              layer.attention.inner_attention,
-              TpuInnerGatedDeltaNet.Config,
-              kernel=TpuGatedDeltaKernel.Config(),
-          ),
+          inner_attention=inner_cfg,
           norm=derive(layer.attention.norm, TpuRMSNormGated.Config),
       )
       # TPU: SimpleFSDP-safe init; reset_parameters() inits a gathered copy.
@@ -106,8 +123,6 @@ def use_tpu_modules(config: Qwen35Model.Config) -> TpuQwen35Model.Config:
     if hasattr(layer.feed_forward, "load_balance_coeff"):
       layer.feed_forward.load_balance_coeff = None
     config.layers[i] = derive(layer, TpuQwen35TransformerBlock.Config)
-  if hasattr(config, "vision_encoder"):
-    return derive(config, TpuQwen35Model.Config, vision_encoder=None)
   return derive(config, TpuQwen35Model.Config)
 
 

@@ -101,8 +101,7 @@ def _on_scan_lane(config: TPUTrainerConfig) -> TpuGraphTrainer.Config:
   )
   # bf16 Adam moments halve the optimizer state, which is 12.7 GiB at 405B and
   # the difference between sequence 8192 fitting and not.
-  graph_config.optim.optimizer.fused = True
-  graph_config.optim.optimizer.moment_dtype = "bfloat16"
+  graph_config.optim.optimizer.implementation = "fused_opt_states_bf16"
   # Disable Shardy HLO sharding v3 (enabled by default in XLA cl/979222288 /
   # libtpu 0.0.48; see cl/979992733), which segfaults in
   # mlir::sdy::buildTensorFactorShardings on GraphTrainer.
@@ -121,7 +120,7 @@ def llama3_debugmodel() -> TPUTrainerConfig:
       hf_assets_path="./tests/assets/tokenizer",
       # No Splash patch: the SDPA itself must mask the packed documents.
       model=use_packed_document_sdpa(
-          model_registry("debugmodel", attn_backend="sdpa")
+          model_registry("debugmodel", attn_backend="sdpa", seq_len=2048)
       ),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4),
@@ -183,7 +182,9 @@ def llama3_1b() -> TPUTrainerConfig:
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       # No Splash patch: the SDPA itself must mask the packed documents.
-      model=use_packed_document_sdpa(model_registry("1B", attn_backend="sdpa")),
+      model=use_packed_document_sdpa(
+          model_registry("1B", attn_backend="sdpa", seq_len=128)
+      ),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -215,7 +216,7 @@ def llama3_8b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./assets/hf/Llama-3.1-8B",
-      model=model_registry("8B", attn_backend="sdpa"),
+      model=model_registry("8B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, eps=1e-8),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -270,7 +271,7 @@ def llama3_70b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model=model_registry("70B", attn_backend="sdpa"),
+      model=model_registry("70B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=1.5e-4),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -325,7 +326,7 @@ def llama3_405b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model=model_registry("405B", attn_backend="sdpa"),
+      model=model_registry("405B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-5),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -391,7 +392,7 @@ def sft_llama3_8b_metamath() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./assets/hf/Llama-3.1-8B",
-      model=model_registry("8B", attn_backend="sdpa"),
+      model=model_registry("8B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=2e-5),
           lr_scheduler=LRSchedulersContainer.Config(

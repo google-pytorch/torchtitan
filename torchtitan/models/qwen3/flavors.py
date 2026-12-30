@@ -157,7 +157,7 @@ def _build_qwen3_moe_layers(
     rope: RoPE.Config,
     enable_sp: bool,
     enable_ep: bool,
-    load_balance_coeff: float | None = 1e-3,
+    load_balance_coeff: float | None = None,
     global_aux_loss_coeff: float | None = None,
 ) -> list[TransformerBlock.Config]:
     """Build sharded per-layer configs for MoE Qwen3 models."""
@@ -628,7 +628,7 @@ def _30b_a3b(
     *,
     seq_len: int,
     parallelism: ParallelismConfig,
-    load_balance_coeff: float | None = 1e-3,
+    load_balance_coeff: float | None = None,
     global_aux_loss_coeff: float | None = None,
 ) -> Qwen3Model.Config:
     dim = 2048
@@ -686,10 +686,12 @@ def _30b_a3b_global_aux(
     attn_backend: str,
     *,
     seq_len: int,
+    parallelism: ParallelismConfig | None = None,
 ) -> Qwen3Model.Config:
     return _30b_a3b(
         attn_backend,
         seq_len=seq_len,
+        parallelism=parallelism,
         load_balance_coeff=None,
         global_aux_loss_coeff=1e-3,
     )

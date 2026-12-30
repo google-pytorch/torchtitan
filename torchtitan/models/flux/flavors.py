@@ -568,7 +568,6 @@ def _flux_debug(*, seq_len: int) -> FluxModel.Config:
 
 
 def _flux_test(*, seq_len: int = 512) -> FluxModel.Config:
-    del seq_len
     hidden_size = 256
     num_heads = 2
     mlp_ratio = 4.0
@@ -599,6 +598,7 @@ def _flux_test(*, seq_len: int = 512) -> FluxModel.Config:
         num_heads=num_heads,
         depth=depth,
         depth_single_blocks=depth_single_blocks,
+        max_context_length=seq_len,
         axes_dim=(16, 56, 56),
         theta=10_000,
         qkv_bias=qkv_bias,

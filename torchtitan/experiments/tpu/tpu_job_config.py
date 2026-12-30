@@ -482,6 +482,24 @@ class BaseTPUTrainerFields:
     self.training.disable_accelerator_graphs = True
     if not isinstance(self.model, _FluxModelConfigTypes()):
       align_model_context_length(self, shrink_rope=False)
+    if self.model is not None:
+      from torchtitan.experiments.tpu.components.expert_parallel import (  # pylint: disable=g-import-not-at-top
+          sync_routed_experts_ep_sharding,
+      )
+
+      sync_routed_experts_ep_sharding(
+          self.model, enable_ep=self.parallelism.expert_parallel_degree > 1
+      )
+      if (
+          getattr(self.parallelism, "use_simple_fsdp", False)
+          or getattr(getattr(self, "tpu", None), "use_simple_fsdp", False)
+          or getattr(getattr(self, "compile", None), "enable", False)
+      ):
+        from torchtitan.experiments.graph_trainer.common_utils import (  # pylint: disable=g-import-not-at-top
+            disable_inplace_wgrad_accum,
+        )
+
+        disable_inplace_wgrad_accum(self.model)
     if (
         self.model is not None
         and self.parallelism.context_parallel_degree > 1

@@ -405,6 +405,22 @@ def use_tokamax_splash_attention_patch(model: nn.Module, sa_config: Any) -> None
     q = unflatten_tensor(q, expected_flat_ndim=3)
     k = unflatten_tensor(k, expected_flat_ndim=3)
     v = unflatten_tensor(v, expected_flat_ndim=3)
+    attention_metadata = extra_args.pop("attention_metadata", None)
+    attn_masks = extra_args.get("attention_masks")
+    if (
+        attn_masks is not None
+        and hasattr(attn_masks, "segment_ids")
+        and hasattr(attn_masks, "positions")
+    ):
+      if attention_metadata is None:
+        attention_metadata = attn_masks
+      extra_args.pop("attention_masks", None)
+    if attention_metadata is not None:
+      if extra_args.get("segment_ids") is None:
+        extra_args["segment_ids"] = getattr(attention_metadata, "segment_ids", None)
+      if extra_args.get("positions") is None:
+        extra_args["positions"] = getattr(attention_metadata, "positions", None)
+
     for kw, val in extra_args.items():
       if isinstance(val, torch.Tensor) and kw in ("positions", "segment_ids"):
         extra_args[kw] = unflatten_tensor(val, expected_flat_ndim=1)
@@ -414,13 +430,6 @@ def use_tokamax_splash_attention_patch(model: nn.Module, sa_config: Any) -> None
           "TPU SplashAttention Pallas kernel does not support runtime"
           " attention_masks."
       )
-
-    attention_metadata = extra_args.pop("attention_metadata", None)
-    if attention_metadata is not None:
-      if extra_args.get("segment_ids") is None:
-        extra_args["segment_ids"] = getattr(attention_metadata, "segment_ids", None)
-      if extra_args.get("positions") is None:
-        extra_args["positions"] = getattr(attention_metadata, "positions", None)
 
     local_window_size = getattr(self, "sliding_window_size", None)
 

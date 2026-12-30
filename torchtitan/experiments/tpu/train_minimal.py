@@ -214,6 +214,14 @@ class TrainerMinimal:
         f" with {self.model_config}"
     )
 
+    if (
+        getattr(job_config.compile, "enable", False)
+        or getattr(job_config.parallelism, "use_simple_fsdp", False)
+        or getattr(getattr(job_config, "tpu", None), "use_simple_fsdp", False)
+    ):
+      from torchtitan.experiments.graph_trainer.common_utils import disable_inplace_wgrad_accum  # pylint: disable=g-import-not-at-top
+
+      disable_inplace_wgrad_accum(model_config)
     with (
         torch.device("meta"),
         utils.set_default_dtype(TORCH_DTYPE_MAP[job_config.precision.dtype]),
@@ -324,16 +332,42 @@ class TrainerMinimal:
       def get_batch():
         """One microbatch as ``(tokens, labels, forward_kwargs, loss_kwargs)``."""
         batch = next(data_iterator)
+        routing_token_counts = None
         if isinstance(batch, TrainingMicrobatch):
           # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
           input_dict = batch.as_input_dict()
           labels_raw = batch.labels
+          routing_token_counts = batch.routing_token_counts
         elif isinstance(batch, tuple):
           input_dict, labels_raw = batch
         else:
           input_dict = batch
           labels_raw = batch["labels"]
         if uses_preprocess_inputs:
+          preprocess_kwargs = {}
+          if routing_token_counts is None:
+            padding_mask = input_dict.get("padding_mask")
+            if padding_mask is not None:
+              local_count = (~padding_mask).sum().to(torch.int64)
+            else:
+              local_count = torch.tensor(
+                  input_dict["input"].numel(), dtype=torch.int64
+              )
+            num_mtp_layers = len(getattr(self.model, "mtp_layers", None) or ())
+            routing_token_counts = (
+                local_count.reshape(1).expand(1 + num_mtp_layers).clone()
+            )
+          global_routing_token_counts = routing_token_counts.to(
+              self.device, non_blocking=True
+          )
+          if self.parallelism_context.dp_enabled:
+            global_routing_token_counts = dist_utils.dist_sum_tensor(
+                global_routing_token_counts,
+                self.parallelism_context.get_mesh("dp"),
+            )
+          preprocess_kwargs["global_routing_token_counts"] = (
+              global_routing_token_counts
+          )
           batch = {
               k: v.to(self.device) if isinstance(v, torch.Tensor) else v
               for k, v in {**input_dict, "labels": labels_raw}.items()
@@ -344,7 +378,7 @@ class TrainerMinimal:
               parallelism_context=self.parallelism_context,
               parallelism=self.job_config.parallelism,
               max_num_documents=getattr(self.dataloader, "max_num_documents", None),
-              max_context_length=seq_len,
+              **preprocess_kwargs,
           )
         tokens = input_dict["input"].to(self.device)
         labels = labels_raw.to(self.device)

@@ -88,7 +88,8 @@ def mla_kernel_inputs(
   k_pe_TR = attention.rope.apply_rotary_emb(
       k_pe_TR.unsqueeze(1), None, cis_T1R).squeeze(1)
 
-  kv_TK = attention.wkv_b(attention.kv_norm(c_kv_TC))  # K = H * 256
+  wkv_b = getattr(attention, "wkv_b", None) or attention.inner_attention.wkv_b
+  kv_TK = wkv_b(attention.kv_norm(c_kv_TC))  # K = H * 256
   # The reshapes have no spmd_types rule; callers run the kernel unchecked too.
   with spmd.no_typecheck():
     cos_BSR, sin_BSR = rope_pair_tables(cis_T1R.squeeze(1), batch, seq)

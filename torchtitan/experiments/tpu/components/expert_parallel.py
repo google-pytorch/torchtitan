@@ -335,6 +335,42 @@ def use_expert_parallel_from_config(model_config, config) -> None:
   )
 
 
+def sync_routed_experts_ep_sharding(model, *, enable_ep: bool) -> None:
+  """Aligns routed-expert weight sharding configs with ``enable_ep``.
+
+  TPU recipes build models at ``ep=1`` and later mutate
+  ``parallelism.expert_parallel_degree`` (via ``enable_expert_parallel`` or CLI
+  overrides) before ``Trainer.Config.__post_init__`` runs
+  ``_validate_declared_parallel_axes``.
+  """
+  from torchtitan.models.base.sharding import ShardingConfig  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.moe import RoutedExperts  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.common.moe.sharding import (  # pylint: disable=g-import-not-at-top
+      routed_expert_linear_sharding_config,
+      routed_expert_weight_placement,
+  )
+
+  traverse = getattr(model, "traverse", None)
+  if traverse is None:
+    return
+  placement = routed_expert_weight_placement(enable_ep=enable_ep)
+  linear_cfg = routed_expert_linear_sharding_config(enable_ep=enable_ep)
+  for _, routed, _, _ in traverse(RoutedExperts.Config):
+    inner = getattr(routed, "inner_experts", None)
+    if inner is not None:
+      if inner.sharding_config is not None:
+        inner.sharding_config = ShardingConfig(
+            state_shardings={
+                name: placement for name in ("w1_EFD", "w3_EFD", "w2_EDF")
+            }
+        )
+    else:
+      for attr in ("w13", "w2"):
+        child = getattr(routed, attr, None)
+        if child is not None and child.sharding_config is not None:
+          child.sharding_config = linear_cfg
+
+
 def enable_expert_parallel(cfg, *, ep_degree: int) -> None:
   """Sets what a TpuGraphTrainer recipe needs to run expert parallelism.
 

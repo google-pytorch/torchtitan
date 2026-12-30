@@ -130,8 +130,10 @@ def model_registry(
     seq_len: int | None = None,
     **kwargs,
 ) -> model.Mamba2Config:
-  del seq_len
-  return mamba2_configs[flavor](ssm_backend=ssm_backend, **kwargs)
+  cfg = mamba2_configs[flavor](ssm_backend=ssm_backend, **kwargs)
+  if seq_len is not None:
+    cfg.max_context_length = seq_len
+  return cfg
 
 
 def mamba2_debug() -> tpu_job_config.TPUTrainerConfig:
@@ -139,7 +141,7 @@ def mamba2_debug() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=1),
-      model=model_registry("debugmodel"),
+      model=model_registry("debugmodel", seq_len=512),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4, implementation="foreach"),
@@ -165,7 +167,7 @@ def mamba2_130m() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=10),
-      model=model_registry("130M"),
+      model=model_registry("130M", seq_len=2048),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4, implementation="foreach"),
@@ -191,7 +193,7 @@ def mamba2_370m() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=10),
-      model=model_registry("370M"),
+      model=model_registry("370M", seq_len=2048),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=6e-4, implementation="foreach"),
@@ -217,7 +219,7 @@ def mamba2_780m() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=10),
-      model=model_registry("780M"),
+      model=model_registry("780M", seq_len=2048),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=5e-4, implementation="foreach"),
@@ -243,7 +245,7 @@ def mamba2_1_3b() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=10),
-      model=model_registry("1.3B"),
+      model=model_registry("1.3B", seq_len=2048),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=4e-4, implementation="foreach"),
@@ -269,7 +271,7 @@ def mamba2_2_7b() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=10),
-      model=model_registry("2.7B"),
+      model=model_registry("2.7B", seq_len=2048),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, implementation="foreach"),
@@ -295,7 +297,7 @@ def mamba2_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=1),
-      model=model_registry("2.7B"),
+      model=model_registry("2.7B", seq_len=262144),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, implementation="foreach"),

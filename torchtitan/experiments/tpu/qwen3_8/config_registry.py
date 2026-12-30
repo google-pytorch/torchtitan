@@ -435,6 +435,11 @@ def _qwen38_bf16_champ(
 
   for _, moe, _, _ in base.model.traverse(MoE.Config):
     moe.load_balance_coeff = None
+    # Upstream #4772 enabled BatchWiseLoadBalanceLoss on the Qwen3.5/3.8 flavor;
+    # keep the BF16 champion recipe without aux loss to match the baseline perf
+    # recipe and avoid DP-wide count all-reduces inside the pure-TC scan
+    # pipeline stages.
+    moe.router.aux_loss = None
     # The default, stated because the MoE pipelining (`scan_moe_pipeline`)
     # depends on it: with the padding skip on, `LayerStack` turns the pipeline
     # off. Off, the batch's padding mask only drops padding from the router's

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import torchtitan.models.common as common_models
+from torchtitan.models.common.rope import YaRNScalingConfig
 from torchtitan.models.common.embedding import VocabParallelEmbedding as Embedding
 import torchtitan.models.deepseek_v3.flavors as deepseek_v3_models
 from torchtitan.experiments.tpu.components.attention import (
@@ -15,6 +16,7 @@ from torchtitan.experiments.tpu.deepseek_v3.infra.parallelize import parallelize
 from torchtitan.experiments.tpu.deepseek_v3.model import TpuDeepSeekV3Config
 
 def model_registry(flavor: str, **kwargs):
+  kwargs.setdefault("attn_backend", "sdpa")
   config = make_tpu_model_registry(deepseek_v3_models.build_model_config)(flavor, **kwargs)
   return TpuDeepSeekV3Config.from_dsv3(config)
 
@@ -58,11 +60,12 @@ def _testmodel(
           dim=head_dim,
           max_context_length=128,
           theta=10000.0,
-          scaling="yarn",
-          rope_factor=40.0,
-          beta_fast=32.0,
-          beta_slow=1.0,
-          original_seq_len=128,
+          scaling=YaRNScalingConfig(
+              factor=40.0,
+              beta_fast=32.0,
+              beta_slow=1.0,
+              original_seq_len=128,
+          ),
       ),
   )
   # pytype: enable=wrong-keyword-args
@@ -128,11 +131,12 @@ def _testmodel_moe(
           dim=head_dim,
           max_context_length=128,
           theta=10000.0,
-          scaling="yarn",
-          rope_factor=40.0,
-          beta_fast=32.0,
-          beta_slow=1.0,
-          original_seq_len=128,
+          scaling=YaRNScalingConfig(
+              factor=40.0,
+              beta_fast=32.0,
+              beta_slow=1.0,
+              original_seq_len=128,
+          ),
       ),
   )
   # pytype: enable=wrong-keyword-args

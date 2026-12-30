@@ -39,7 +39,7 @@ from torchtitan.experiments.transformers_modeling_backend.parallelize import (
     parallelize_hf_transformers,
 )
 
-from .model import substitute_tpu_experts
+from .model import patch_native_moe_builder, substitute_tpu_experts
 
 logger = logging.getLogger(__name__)
 
@@ -126,19 +126,20 @@ def parallelize_hf_transformers_tpu(
   # grouped-expert implementation.
   substitute_tpu_experts(model)
 
-  parallelize_hf_transformers(
-      model,
-      parallelism_context=parallelism_context,
-      precision=precision,
-      parallelism=parallelism,
-      local_compile=effective_compile_config,
-      activation_remat=effective_ac,
-      dump_folder=dump_folder,
-      # With SimpleFSDP this lane wraps data parallelism itself (below); with it
-      # off, the shared parallelize applies its own fully_shard in this same
-      # call -- Module.parallelize() may run only once per instance.
-      skip_dp=parallelism.use_simple_fsdp,
-  )
+  with patch_native_moe_builder(model):
+    parallelize_hf_transformers(
+        model,
+        parallelism_context=parallelism_context,
+        precision=precision,
+        parallelism=parallelism,
+        local_compile=effective_compile_config,
+        activation_remat=effective_ac,
+        dump_folder=dump_folder,
+        # With SimpleFSDP this lane wraps data parallelism itself (below); with it
+        # off, the shared parallelize applies its own fully_shard in this same
+        # call -- Module.parallelize() may run only once per instance.
+        skip_dp=parallelism.use_simple_fsdp,
+    )
 
   if parallelism.use_simple_fsdp:
     # The shard axis is named "fsdp" on some bases and "dp_shard" on others

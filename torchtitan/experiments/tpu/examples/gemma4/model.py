@@ -21,6 +21,7 @@ from torchtitan.models.common.attention import (
     get_efficient_causal_mask_mod_for_packed_document,
     get_sliding_window_mask_mod,
     GQAttention,
+    SlidingWindowVarlenInnerAttention,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
@@ -81,7 +82,7 @@ class Gemma4RoPE(CosSinRoPE):
         dim = cfg.dim
         max_seq_len = cfg.max_context_length
         base = cfg.theta
-        assert cfg.scaling == "none", f"RoPE scaling {cfg.scaling} is not supported"
+        assert cfg.scaling is None, f"RoPE scaling {cfg.scaling} is not supported"
         rope_angles = int(self.partial_rotary_factor * (dim // 2))
         inv_freq_rot = 1.0 / (
             base
@@ -630,7 +631,6 @@ class Gemma4TransformerBlock(TransformerBlock):
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominator: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        del aux_loss_denominator
         h_attn = self.attention(
             self.attention_norm(x),
             attention_masks,
@@ -646,7 +646,11 @@ class Gemma4TransformerBlock(TransformerBlock):
             assert self.post_feedforward_layernorm_2 is not None
             h_mlp = self.post_feedforward_layernorm_1(h_mlp)
             h_moe = self.post_feedforward_layernorm_2(
-                self.moe(h, padding_mask_T=padding_mask)
+                self.moe(
+                    h,
+                    padding_mask_T=padding_mask,
+                    aux_loss_denominator=aux_loss_denominator,
+                )
             )
             h_ffn = h_mlp + h_moe
         else:
@@ -722,8 +726,8 @@ class Gemma4Model(Decoder):
                     and attn.is_sliding
                     and attn.sliding_window_size is not None
                 ):
-                    attn.inner_attention = VarlenInnerAttention.Config(
-                        window_size=(attn.sliding_window_size - 1, 0)
+                    attn.inner_attention = SlidingWindowVarlenInnerAttention.Config(
+                        sliding_window_size=attn.sliding_window_size
                     )
 
             if (
@@ -859,11 +863,10 @@ class Gemma4Model(Decoder):
                 "basic_mask": basic_mask,
                 "sliding_window_mask": sliding_window_mask,
             }
-        return super().get_attention_masks(
+        return super()._get_attention_metadata(
             positions,
             padding_mask=padding_mask,
             max_num_documents=max_num_documents,
-            max_context_length=max_context_length,
         )
 
 

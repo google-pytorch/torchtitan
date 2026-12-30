@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import torch.nn as nn
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.qwen3 import (
     build_model_config as graph_trainer_model_registry,
@@ -48,14 +48,14 @@ class TpuGraphTrainerQwen3Model(GraphTrainerQwen3Model):
     def parallelize(
         self,
         *,
-        training: TrainingConfig,
+        precision: PrecisionConfig,
         parallelism_context: ParallelismContext,
         **kwargs,
     ) -> nn.Module:
         assert parallelism_context is not None
         return parallelize_qwen3(
             self,
-            training=training,
+            precision=precision,
             parallelism_context=parallelism_context,
             **kwargs,
         )
@@ -99,7 +99,7 @@ def with_maxtext_flops(
 def parallelize_qwen3(
     model: GraphTrainerQwen3Model,
     *,
-    training: TrainingConfig,
+    precision: PrecisionConfig,
     parallelism_context: ParallelismContext,
     **kwargs,
 ) -> nn.Module:
@@ -122,7 +122,7 @@ def parallelize_qwen3(
     configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
     model = graph_trainer_parallelize_qwen3(
         model,
-        training=training,
+        precision=precision,
         parallelism_context=parallelism_context,
         **kwargs,
     )
@@ -171,11 +171,21 @@ def to_graph_trainer_model_config(
     model and the recipe-owned hooks, but replace its model config type with the
     TPU GraphTrainer version.
     """
-    return TpuGraphTrainerQwen3Model.Config(
+    from torchtitan.distributed.local_compile import LocalCompileConfig  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.graph_trainer.common_utils import (  # pylint: disable=g-import-not-at-top
+        disable_inplace_wgrad_accum,
+    )
+
+    graph_model = TpuGraphTrainerQwen3Model.Config(
         **{
             field.name: getattr(model_config, field.name)
             for field in dataclasses.fields(model_config)
         }
     )
+    # Match upstream ``to_graph_trainer_config``: GraphTrainer traces the whole
+    # step, so drop local compile regions and disable in-place WGRAD accum.
+    graph_model.local_compile = LocalCompileConfig()
+    disable_inplace_wgrad_accum(graph_model)
+    return graph_model
 
 

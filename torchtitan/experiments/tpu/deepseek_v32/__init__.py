@@ -108,6 +108,10 @@ def indexer_attention(
     inner_attention = derive(
         inner_attention, SlidingWindowScaledDotProductInnerAttention.Config
     )
+  else:
+    from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa  # pylint: disable=g-import-not-at-top
+
+    use_packed_document_sdpa(inner_attention)
   return derive(
       attention, DeepSeekV32Attention.Config, inner_attention=inner_attention,
       indexer=indexer, sparse_attention=sparse_attention,

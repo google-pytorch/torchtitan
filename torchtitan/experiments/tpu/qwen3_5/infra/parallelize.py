@@ -118,7 +118,7 @@ def _parallelize_text_qwen3_5_with_cp(
     skip_dp: bool,
 ) -> nn.Module:
   """``Qwen35Model.parallelize`` for a text-only model, allowing CP."""
-  if model.vision_encoder is not None:
+  if getattr(model, "vision_encoder", None) is not None:
     raise NotImplementedError(
         "Qwen3.5 context parallelism on TPU is text-only."
     )

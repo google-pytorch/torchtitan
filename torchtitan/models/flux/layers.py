@@ -101,6 +101,29 @@ def _varlen_attention(
     *,
     attention_metadata: VarlenAttentionMetadata,
 ) -> Tensor:
+    if not isinstance(inner_attention, VarlenInnerAttention):
+        # TPU SDPA / non-varlen backends take 4D [B, L, H, D] tensors directly
+        # (preserving batch boundaries without cu_seqlens) and default to
+        # is_causal=True, whereas Flux attention is bidirectional.
+        cp_group = spmd_mesh_group(CP)
+        if cp_group is not None:
+            k_BLHK, v_BLHV = (
+                spmd.redistribute(
+                    x_BLHD,
+                    cp_group,
+                    src=spmd.S(1),
+                    dst=spmd.R,
+                    backward_options={"op_dtype": x_BLHD.dtype},
+                )
+                for x_BLHD in (k_BLHK, v_BLHV)
+            )
+        return inner_attention(
+            q_BLHK,
+            k_BLHK,
+            v_BLHV,
+            is_causal=False,
+            attention_metadata=attention_metadata,
+        )
     q_THK, k_THK, v_THV = _prepare_flux_attention_inputs(q_BLHK, k_BLHK, v_BLHV)
     out_THV = inner_attention(
         q_THK, k_THK, v_THV, attention_metadata=attention_metadata

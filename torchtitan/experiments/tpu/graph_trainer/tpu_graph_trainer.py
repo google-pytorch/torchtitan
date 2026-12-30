@@ -658,6 +658,25 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         self.model_cls._register_optimizer_hooks(
             optimizers, self.model_parts, self.parallelism_context
         )
+        if self._optimizer_in_graph:
+            # ``_configure_aux_loss_outputs`` already disabled aux-loss logging
+            # and warned that ``optimizer_compile='in_graph'`` never runs the
+            # aux-loss zeroing pre-hook. Drop only that hook so
+            # ``TracedOptimizerStep`` accepts MoE models with ``AuxLoss`` while
+            # still rejecting training-math hooks (e.g. MoE bias balancing,
+            # ``qk_clip``, or bf16 moment initialization).
+            from torchtitan.models.common.aux_loss import (  # pylint: disable=g-import-not-at-top
+                _AuxLossZeroHook,
+            )
+
+            pre_hooks = getattr(optimizers, "_optimizer_step_pre_hooks", None)
+            if isinstance(pre_hooks, dict):
+                for handle_id in [
+                    k
+                    for k, hook in pre_hooks.items()
+                    if isinstance(hook, _AuxLossZeroHook)
+                ]:
+                    del pre_hooks[handle_id]
         # Under EP, split optimizer param groups by device mesh, before the
         # engine builds the LR schedulers and the checkpointer.
         split_optimizers_by_mesh(optimizers)
@@ -1106,8 +1125,10 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         assert len(self.model_parts) == 1
         model = self.model_parts[0]
         with (
-            set_unflatten_seq_len(self.config.model.max_context_length),
-            self.parallelism_context.activate_spmd(),
+            set_unflatten_seq_len(
+                getattr(getattr(self.config, "model", None), "max_context_length", None)
+            ),
+            self._activate_spmd(),
         ):
             inputs, labels, extra_kwargs, _ = cast(BaseModel, model).preprocess_inputs(
                 input_dict,
@@ -1124,6 +1145,11 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 loss_fn=self.loss_fn if loss_fn is None else loss_fn,
                 cache_tag=cache_tag,
             )
+
+    def _activate_spmd(self, **kwargs):
+        if self.parallelism_context is None:
+            return contextlib.nullcontext()
+        return self.parallelism_context.activate_spmd(**kwargs)
 
     def _make_fx_forward_step(
         self,
@@ -1153,7 +1179,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
         if self._select_active_trace(cache_key):
             fwd_fn = make_fwd_step(model, loss_fn)
             with (
-                self.parallelism_context.activate_spmd(typechecking=False),
+                self._activate_spmd(typechecking=False),
                 _forward_only_trace_mode(model),
             ):
                 self._traced_step = minimal_fx_tracer(
@@ -1172,7 +1198,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step.gm, self._traced_step.example_inputs
                 )
             self._cache_active_trace(cache_key)
-        with self.parallelism_context.activate_spmd(
+        with self._activate_spmd(
             typechecking=self.config.debug.spmd_typechecking,
         ):
             outputs = run_traced(self._traced_step, module=model)(
@@ -1360,7 +1386,6 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                         self._traced_loss_fn(model),
                         collect_moe_routing_metrics=self._collect_moe_routing_metrics,
                     )
-                fwd_bwd_fn = _with_aux_loss_denominator(fwd_bwd_fn)
                 if self._ep_drop_stats_enabled:
                     fwd_bwd_fn = _with_ep_drop_stat_outputs(fwd_bwd_fn, model)
                 if self._ep_load_stats_enabled:
@@ -1368,7 +1393,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                 maybe_register_attention_metadata_pytree_nodes()
                 # Unlike upstream's GraphTrainingEngine, tracing honors
                 # `debug.spmd_typechecking`, like the traced run below.
-                with self.parallelism_context.activate_spmd(
+                with self._activate_spmd(
                     typechecking=self.config.debug.spmd_typechecking,
                 ):
                     self._traced_step = minimal_fx_tracer(
@@ -1413,7 +1438,7 @@ class TpuGraphTrainingEngine(GraphTrainingEngine):
                     self._traced_step
                 )
             self._cache_active_trace(cache_key)
-        with self.parallelism_context.activate_spmd(
+        with self._activate_spmd(
             typechecking=self.config.debug.spmd_typechecking,
         ):
             outputs = run_traced(
@@ -1556,31 +1581,6 @@ def _with_aux_loss_outputs(loss_fn: Callable, model: nn.Module) -> Callable:
     return loss_with_aux_loss_outputs
 
 
-def _with_aux_loss_denominator(step_fn: Callable) -> Callable:
-    """Returns ``step_fn`` with ``AuxLoss``'s step denominator bound to its
-    ``global_valid_tokens`` argument.
-
-    ``AuxLoss.inject`` reads the class variable ``AuxLoss._step_denominator``,
-    which ``TrainingEngine.prepare_step`` sets eagerly. Read while tracing, it
-    is a tensor from outside the graph, so the graph kept step 1's value as a
-    constant and the cached step scaled every later aux loss by step 1's
-    token count. Bound to the traced argument, it is a graph input. Restored
-    afterwards so eager code never sees a traced tensor.
-    """
-
-    def step_with_aux_loss_denominator(
-        inputs, labels, global_valid_tokens, extra_kwargs
-    ):
-        eager_denominator = AuxLoss._step_denominator
-        AuxLoss._step_denominator = global_valid_tokens
-        try:
-            return step_fn(inputs, labels, global_valid_tokens, extra_kwargs)
-        finally:
-            AuxLoss._step_denominator = eager_denominator
-
-    return step_with_aux_loss_denominator
-
-
 def _with_ep_drop_stat_outputs(step_fn: Callable, model: nn.Module) -> Callable:
     """Returns ``step_fn`` with the MoE layers' EP drop stats as an extra output.
 
@@ -1660,6 +1660,12 @@ class TpuGraphTrainer(GraphTrainer):
                 values["pass_pipeline"] = "tpu"
                 self.compile = TpuGraphTrainerCompileConfig(**values)
             self._prepare_tpu_config()
+            if self.model is not None:
+                from torchtitan.experiments.graph_trainer.common_utils import (
+                    disable_inplace_wgrad_accum,
+                )
+
+                disable_inplace_wgrad_accum(self.model)
             GraphTrainer.Config.__post_init__(self)
             self._finalize_tpu_config()
             self._validate_tpu_fields()
@@ -1668,7 +1674,7 @@ class TpuGraphTrainer(GraphTrainer):
         def from_tpu_trainer_config(
             cls,
             base_config: TPUTrainerConfig,
-            model_source: type[BaseModel.Config] | Callable[[str], BaseModel.Config],
+            model_source: type[BaseModel.Config] | Callable[..., BaseModel.Config],
         ) -> TpuGraphTrainer.Config:
             """Convert a TPU recipe to the final GraphTrainer config type.
 
@@ -1681,7 +1687,12 @@ class TpuGraphTrainer(GraphTrainer):
             elif hasattr(model_source, "_model_config_cls"):
                 model_config_cls = getattr(model_source, "_model_config_cls")
             else:
-                model_config_cls = type(model_source("debugmodel"))
+                try:
+                    model_config_cls = type(
+                        model_source("debugmodel", parallelism=base_config.parallelism)
+                    )
+                except TypeError:
+                    model_config_cls = type(model_source("debugmodel"))
             config = cast(
                 TpuGraphTrainer.Config,
                 to_graph_trainer_config(

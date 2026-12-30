@@ -170,7 +170,7 @@ class AuxLoss(Module):
         probs_TE = F.normalize(scores_TE, p=1, dim=-1)
         if padding_mask_T is not None:
             probs_TE = probs_TE * ~padding_mask_T.unsqueeze(-1)
-        return probs_TE.sum(dim=0)
+        return probs_TE.reshape(-1, probs_TE.shape[-1]).sum(dim=0)
 
     def _init_self_buffers(self, *, buffer_device: torch.device | None = None) -> None:
         if buffer_device is None:
@@ -296,6 +296,16 @@ def collect_aux_loss_metrics(
     return metrics
 
 
+class _AuxLossZeroHook:
+    """Step pre-hook that rolls and zeroes ``AuxLoss`` metric buffers."""
+
+    def __init__(self, model_parts: list[nn.Module]) -> None:
+        self.model_parts = model_parts
+
+    def __call__(self, *args: object, **kwargs: object) -> None:
+        _zero_aux_losses(self.model_parts)
+
+
 def register_aux_loss_zero_hook(
     optimizers: OptimizersContainer,
     model_parts: list[nn.Module],
@@ -309,11 +319,12 @@ def register_aux_loss_zero_hook(
     """
     # Fork divergence from upstream pytorch/torchtitan: skip registering a step
     # pre-hook when no AuxLoss modules exist so dense models don't crash
-    # TracedOptimizerStep.__init__ (which rejects optimizer pre-hooks).
+    # TracedOptimizerStep.__init__ (which rejects optimizer pre-hooks). Use a
+    # named callable so TpuGraphTrainingEngine can drop only this logging-only
+    # hook under optimizer_compile='in_graph' while keeping math-affecting hooks
+    # rejected by TracedOptimizerStep.
     if not any(
         isinstance(module, AuxLoss) for part in model_parts for module in part.modules()
     ):
         return
-    optimizers.register_step_pre_hook(
-        lambda *args, **kwargs: _zero_aux_losses(model_parts)
-    )
+    optimizers.register_step_pre_hook(_AuxLossZeroHook(model_parts))

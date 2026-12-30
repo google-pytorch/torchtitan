@@ -88,6 +88,7 @@ def _model_registry(flavor: str, *, seq_len: int):
   else:
     cfg = copy.deepcopy(_shared_flavors[flavor])
   cfg.max_seq_len = seq_len
+  cfg.max_context_length = seq_len
   return cfg
 
 def _fused_ce_loss() -> PallasCrossEntropyLoss.Config:

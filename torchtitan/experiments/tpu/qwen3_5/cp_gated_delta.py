@@ -49,6 +49,7 @@ import torch.nn.functional as F
 # pyformat: enable
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.transform import convert_config_type, ModelConfigTransform
+from torchtitan.distributed.context_parallel import HeadTailCPLoadBalancer
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
@@ -82,7 +83,11 @@ from torchtitan.models.common.linear import (
     Linear,
     RowParallelLinear,
 )
-from torchtitan.models.common.attention.gdn import GDN as GatedDeltaNet
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
+from torchtitan.models.common.attention.gdn import (
+    GDN as GatedDeltaNet,
+    _split_in_proj,
+)
 from torchtitan.models.base.module import Module
 
 __all__ = [
@@ -96,7 +101,13 @@ __all__ = [
 _TOKEN_DIM = 0
 _CHANNEL_DIM = 1
 
-LoadBalancer = Literal["headtail"] | None
+LoadBalancer = Literal["headtail"] | HeadTailCPLoadBalancer.Config | None
+
+
+def _normalize_load_balancer(lb: Any) -> Any:
+  if isinstance(lb, HeadTailCPLoadBalancer.Config):
+    return "headtail"
+  return lb
 GatedDeltaNetCPStrategy = Literal["all_to_all", "allgather_reducescatter"]
 _CP_STRATEGIES = ("all_to_all", "allgather_reducescatter")
 ReduceDtype = Literal["float32", "bfloat16"]
@@ -174,15 +185,8 @@ def _local_heads(x: torch.Tensor, rank: torch.Tensor, cp: int) -> torch.Tensor:
   )
 
 
-# The input projections, in ``GatedDeltaNet.forward`` order.
-_INPUT_PROJECTIONS = (
-    "in_proj_q",
-    "in_proj_k",
-    "in_proj_v",
-    "in_proj_z",
-    "in_proj_a",
-    "in_proj_b",
-)
+# The fused input projection in ``GDN`` (rows grouped by key head).
+_INPUT_PROJECTIONS = ("in_proj",)
 
 
 def _is_plain_linear(module: torch.nn.Module) -> bool:
@@ -241,7 +245,7 @@ def _sequence_positions(
   return gathered_positions
 
 
-class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
+class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet, CPInnerAttention):
   """Head-parallel ``TpuInnerGatedDeltaNet`` for context parallelism.
 
   See the module docstring. Requires an active CP mesh axis: a ``cp == 1``
@@ -250,20 +254,31 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
   """
 
   @dataclass(kw_only=True, slots=True)
-  class Config(TpuInnerGatedDeltaNet.Config):
+  class Config(TpuInnerGatedDeltaNet.Config, CPInnerAttention.Config):
     load_balancer: LoadBalancer = None
+
+  @staticmethod
+  def prepare_cp_metadata(
+      attention_metadata: Any,
+      *,
+      permutation: torch.Tensor | None = None,
+      **kwargs: Any,
+  ) -> Any:
+    del permutation, kwargs
+    return attention_metadata
     """How ``cp_shard`` lays the tokens out over the CP group: ``"headtail"``
     (KV all-gather CP) or ``None`` (contiguous, Ulysses CP). Must equal
     ``parallelism.context_parallel_load_balancer``."""
 
   def __init__(self, config: Config):
     super().__init__(config)
-    if config.load_balancer not in ("headtail", None):
+    lb = _normalize_load_balancer(config.load_balancer)
+    if lb not in ("headtail", None):
       raise ValueError(
           "CPTpuInnerGatedDeltaNet supports load_balancer 'headtail' or None,"
           f" got {config.load_balancer!r}."
       )
-    self.load_balancer = config.load_balancer
+    self.load_balancer = lb
 
   def _parallelize(self, parallelism_context: Any) -> None:
     super()._parallelize(parallelism_context)
@@ -288,8 +303,8 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
       conv_v_weight_C1W: torch.Tensor,
       A_log_H: torch.Tensor,
       dt_bias_H: torch.Tensor,
-      cu_seqlens: torch.Tensor | None,
       *,
+      cu_seqlens: torch.Tensor | None = None,
       key_head_dim: int,
       value_head_dim: int,
       positions: torch.Tensor | None = None,
@@ -377,7 +392,7 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
           _local_heads(conv_v_weight_C1W, rank, cp),
           _local_heads(A_log_H, rank, cp),
           _local_heads(dt_bias_H, rank, cp),
-          cu_seqlens,
+          cu_seqlens=cu_seqlens,
           key_head_dim=key_head_dim,
           value_head_dim=value_head_dim,
           positions=sequence_positions,
@@ -471,7 +486,7 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
     """``TpuGatedDeltaNet.forward`` with the configured CP strategy."""
     # The CP mesh is saved on the CP inner layer, which the transform always
     # installs (`GatedDeltaNetContextParallelTransform`).
-    group = module_cp_group(self.inner_gated_delta_net)
+    group = module_cp_group(self.inner_attention)
     if self.cp_strategy == "all_to_all" or group is None:
       return super().forward(
           x_TD, attention_masks, positions, full_positions=full_positions
@@ -499,7 +514,7 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
           dst=spmd.R,
           backward_options={"op_dtype": x_TD.dtype},
       )
-    inner = self.inner_gated_delta_net
+    inner = self.inner_attention
     if not isinstance(inner, CPTpuInnerGatedDeltaNet):
       raise TypeError(
           "cp_strategy='allgather_reducescatter' needs a"
@@ -514,8 +529,8 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
         )
     cp = group.size()
     _check_heads_divisible(
-        self.in_proj_q.out_features // self.key_head_dim,
-        self.in_proj_v.out_features // self.value_head_dim,
+        self.conv_q.weight.shape[0] // self.key_head_dim,
+        self.conv_v.weight.shape[0] // self.value_head_dim,
         cp,
     )
     headtail = inner.load_balancer == "headtail"
@@ -536,19 +551,28 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
           gathered_positions, full_positions, cp, headtail
       )
       num_tokens = x_full_TD.shape[0]
-      # This rank's heads of the six input projections. Slice weights outside
-      # `annotate_region` so FSDP weight all-gathers are never tagged for save.
-      wbs = [
-          (
-              _local_heads(proj.weight, rank, cp),
-              None if proj.bias is None else _local_heads(proj.bias, rank, cp),
-          )
-          for proj in (getattr(self, name) for name in _INPUT_PROJECTIONS)
-      ]
+      # This rank's key-head groups of the fused input projection. Slice weights
+      # outside `annotate_region` so FSDP weight all-gathers are never tagged
+      # for save.
+      w_in = _local_heads(self.in_proj.weight, rank, cp)
+      b_in = (
+          None
+          if self.in_proj.bias is None
+          else _local_heads(self.in_proj.bias, rank, cp)
+      )
       with annotate_region(GATED_DELTA_IN_PROJ):
-        query_TC, key_TC, value_TC, gate_TC, a_TH, b_TH = (
-            F.linear(x_full_TD, w, b) for w, b in wbs
-        )
+        projected_TC = F.linear(x_full_TD, w_in, b_in)
+      mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(
+          projected_TC, self.in_proj_split_sizes, self.value_head_dim
+      )
+      query_TC, key_TC, value_TC = mixed_qkv_TC.split(
+          [
+              self.conv_q.weight.shape[0] // cp,
+              self.conv_k.weight.shape[0] // cp,
+              self.conv_v.weight.shape[0] // cp,
+          ],
+          dim=-1,
+      )
       output_THV = inner.local_forward(
           query_TC,
           key_TC,
@@ -560,12 +584,11 @@ class CPTpuGatedDeltaNet(TpuGatedDeltaNet):
           _local_heads(self.conv_v.weight, rank, cp),
           _local_heads(self.A_log, rank, cp),
           _local_heads(self.dt_bias, rank, cp),
-          None,  # cu_seqlens: rows come from set_unflatten_seq_len.
+          cu_seqlens=None,  # rows come from set_unflatten_seq_len.
           key_head_dim=self.key_head_dim,
           value_head_dim=self.value_head_dim,
           positions=sequence_positions,
       )
-      gate_THV = gate_TC.view(num_tokens, -1, self.value_head_dim)
       output_THV = self.norm(output_THV, gate_THV)
       partial_TD = F.linear(
           output_THV.reshape(num_tokens, -1),
@@ -708,25 +731,27 @@ def validate_gated_delta_context_parallel(model: Any, parallelism: Any) -> None:
         " a vision encoder."
     )
   for fqn, delta_net, _, _ in delta_nets:
-    inner = delta_net.inner_gated_delta_net
+    inner = delta_net.inner_attention
     owner = getattr(inner, "_owner", None)
     if owner is None or not issubclass(owner, CPTpuInnerGatedDeltaNet):
       raise ValueError(
-          f"{fqn}.inner_gated_delta_net ({type(inner).__qualname__}) is not"
+          f"{fqn}.inner_attention ({type(inner).__qualname__}) is not"
           f" context-parallel: with context_parallel_degree={cp} it would run"
           " its causal convolution and recurrence on each rank's token shard."
           " Apply GatedDeltaNetContextParallelTransform (see"
           " qwen3_5/config_registry.py::_qwen35_cp)."
       )
-    if inner.load_balancer != parallelism.context_parallel_load_balancer:
+    if _normalize_load_balancer(inner.load_balancer) != _normalize_load_balancer(
+        parallelism.context_parallel_load_balancer
+    ):
       raise ValueError(
-          f"{fqn}.inner_gated_delta_net expects the"
+          f"{fqn}.inner_attention expects the"
           f" {inner.load_balancer!r} token layout, but"
           " context_parallel_load_balancer is"
           f" {parallelism.context_parallel_load_balancer!r}."
       )
-    n_key_heads = delta_net.in_proj_q.out_features // delta_net.key_head_dim
-    n_value_heads = delta_net.in_proj_v.out_features // delta_net.value_head_dim
+    n_key_heads = delta_net.n_key_heads
+    n_value_heads = delta_net.n_heads
     for name, count in (
         ("n_key_heads", n_key_heads),
         ("n_value_heads", n_value_heads),

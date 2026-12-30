@@ -502,7 +502,9 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         metrics_cfg = getattr(config, "metrics", None)
         enable_moe_routing = bool(getattr(metrics_cfg, "enable_moe_routing", False))
         self._collect_moe_routing_metrics = configure_moe_routing_metrics(
-            self.model_parts, enable_moe_routing
+            self.model_parts,
+            enable_moe_routing,
+            parallelism_context=self.parallelism_context,
         )
 
         # Under create_seed_checkpoint the params are plain tensors, not DTensors.

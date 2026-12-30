@@ -30,6 +30,7 @@ import torch
 import spmd_types as spmd
 import torch.nn.functional as F
 import torch.utils.checkpoint
+import torch_remat as remat
 
 from torchtitan.config.configurable import Configurable
 from torchtitan.config.override import override
@@ -619,6 +620,18 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
         default_factory=PallasCausalConv1d.Config
     )
 
+    def build_attention_metadata(
+        self,
+        positions: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        max_num_documents: int | None = None,
+        max_context_length: int | None = None,
+    ) -> None:
+      """Return ``None``: TPU GDN resets on ``positions``, not varlen ``cu_seqlens``."""
+      del positions, padding_mask, max_num_documents, max_context_length
+      return None
+
   def __init__(self, config: Config):
     super().__init__(config)
     self.conv1d_allow_tiled = config.causal_conv1d.tiled
@@ -636,8 +649,8 @@ class TpuInnerGatedDeltaNet(InnerGatedDeltaNet):
       conv_v_weight_C1W: torch.Tensor,
       A_log_H: torch.Tensor,
       dt_bias_H: torch.Tensor,
-      cu_seqlens: torch.Tensor | None,
       *,
+      cu_seqlens: torch.Tensor | None = None,
       key_head_dim: int,
       value_head_dim: int,
       positions: torch.Tensor | None = None,
@@ -924,9 +937,13 @@ class TpuGatedDeltaNet(GatedDeltaNet):
     """
     x_TD = maybe_gather_tp_input(self, x_TD)
     num_tokens = x_TD.shape[0]
-    if attention_masks is not None:
-      cu_seqlens = attention_masks.cu_seq_q
-    else:
+    varlen = (
+        getattr(attention_masks, "varlen", attention_masks)
+        if attention_masks is not None
+        else None
+    )
+    cu_seqlens = getattr(varlen, "cu_seq_q", None) if varlen is not None else None
+    if cu_seqlens is None:
       cu_seqlens = torch.arange(
           0,
           num_tokens + 1,
@@ -945,6 +962,8 @@ class TpuGatedDeltaNet(GatedDeltaNet):
         projected_TC = F.linear(x_TD, w, b)
     else:
       projected_TC = self.in_proj(x_TD)
+    # The split reads the in_proj output with bare ops.
+    remat.recompute_needs_tensor(projected_TC)
     mixed_qkv_TC, a_TH, b_TH, gate_THV = _split_in_proj(
         projected_TC, self.in_proj_split_sizes, self.value_head_dim
     )
@@ -962,7 +981,11 @@ class TpuGatedDeltaNet(GatedDeltaNet):
       if full_positions is not None:
         position_kwargs["full_positions"] = full_positions
 
-    output_THV = self.inner_attention(
+    output_THV = remat.region(
+        self.inner_attention,
+        self.remat_region_name("inner_attention"),
+        recompute=self.remat_should_recompute("inner_attention"),
+    )(
         query_TC,
         key_TC,
         value_TC,
@@ -973,13 +996,15 @@ class TpuGatedDeltaNet(GatedDeltaNet):
         self.conv_v.weight,
         self.A_log,
         self.dt_bias,
-        cu_seqlens,
+        cu_seqlens=cu_seqlens,
         key_head_dim=self.key_head_dim,
         value_head_dim=self.value_head_dim,
         # TPU: pass `positions` so packed documents restart conv + recurrence,
         # unless document resets are disabled (pretraining).
         **position_kwargs,
     )
+    # The gated norm reads the inner_attention and split outputs with bare ops.
+    remat.recompute_needs_tensor(output_THV, gate_THV)
     output_THV = self.norm(output_THV, gate_THV)
     out_TD = output_THV.reshape(num_tokens, -1)
     return self.out_proj(out_TD)

@@ -518,7 +518,9 @@ class Decoder(BaseModel):
         from torchtitan.distributed import context_parallel
         from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 
-        inner_attention = self.config.first_full_attention_backend
+        cfg = getattr(self, "config", None)
+        attn = getattr(cfg, "first_full_attention", None)
+        inner_attention = getattr(attn, "inner_attention", None)
         first_owner = (
             inner_attention._owner if inner_attention is not None else None
         )

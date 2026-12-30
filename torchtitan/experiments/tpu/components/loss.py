@@ -269,7 +269,7 @@ def build_cross_entropy_loss(
   """
   loss_config = job_config.loss
   if isinstance(loss_config, PallasCrossEntropyLoss.Config):
-    return loss_config.build(compile_config=job_config.compile)
+    return loss_config.build(compile_config=getattr(job_config, "compile", None))
   if not isinstance(loss_config, components_loss.CrossEntropyLoss.Config):
     # Another loss (e.g. MSE): upstream losses take no compile config.
     return loss_config.build()

@@ -602,7 +602,7 @@ def moe_load_balance_aux_loss_configs(
     """
     configs = []
     for layer_cfg in layers:
-        moe_cfg = getattr(layer_cfg, "moe", None)
+        moe_cfg = getattr(layer_cfg, "feed_forward", None)
         aux_loss = getattr(getattr(moe_cfg, "router", None), "aux_loss", None)
         if isinstance(aux_loss, MoELoadBalanceAuxLoss.Config):
             configs.append(aux_loss)

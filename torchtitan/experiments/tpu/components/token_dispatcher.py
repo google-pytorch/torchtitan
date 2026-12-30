@@ -968,32 +968,36 @@ class _EpAllGatherWithPresortedRouting(torch.autograd.Function):
     num_tokens = operand.shape[0]
     ctx.num_tokens = num_tokens
     row_shape = tuple(operand.shape[1:])
-    if operand.device.type == "tpu":
-      # pylint: disable=g-import-not-at-top
-      from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
-          roe_presort_and_pack_routing,
-      )
-      # pylint: enable=g-import-not-at-top
+    # Annotate the rank-local presort+pack as `moe.routing` (matching
+    # `unpack_routing_rows` in `_EpAllGatherWithRouting`) so scan remat
+    # configs requesting `save_regions=("moe.routing", ...)` match cleanly.
+    with annotate_region(MOE_ROUTING):
+      if operand.device.type == "tpu":
+        # pylint: disable=g-import-not-at-top
+        from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+            roe_presort_and_pack_routing,
+        )
+        # pylint: enable=g-import-not-at-top
 
-      routing_rows = roe_presort_and_pack_routing(
-          ids_TK.detach(),
-          scores_TK.detach(),
-          num_experts=num_experts,
-          ep_size=ep_size,
-          num_pad_rows=num_pad_rows,
-          row_shape=row_shape,
-          dtype=operand.dtype,
-      )
-    else:
-      routing_rows = pack_presorted_routing_rows(
-          scores_TK.detach(),
-          ids_TK.detach(),
-          num_pad_rows,
-          row_shape,
-          operand.dtype,
-          num_experts=num_experts,
-          ep_size=ep_size,
-      )
+        routing_rows = roe_presort_and_pack_routing(
+            ids_TK.detach(),
+            scores_TK.detach(),
+            num_experts=num_experts,
+            ep_size=ep_size,
+            num_pad_rows=num_pad_rows,
+            row_shape=row_shape,
+            dtype=operand.dtype,
+        )
+      else:
+        routing_rows = pack_presorted_routing_rows(
+            scores_TK.detach(),
+            ids_TK.detach(),
+            num_pad_rows,
+            row_shape,
+            operand.dtype,
+            num_experts=num_experts,
+            ep_size=ep_size,
+        )
     payload = torch.cat([operand.detach(), routing_rows], dim=0)
     gathered = _ep_all_gather_impl(payload, ep_mesh, pg)
     rows_per_rank = num_tokens + num_pad_rows

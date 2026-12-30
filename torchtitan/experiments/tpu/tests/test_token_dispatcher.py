@@ -2961,6 +2961,31 @@ def test_presort_routing_validation_and_autograd():
     assert torch.equal(x_req.grad, grad_g[:num_tokens])
     assert torch.equal(scores_req.grad, grad_s)
 
+    # Traced graph carries `MOE_ROUTING` even when nested inside
+    # `MOE_EP_DISPATCH` (as in `dispatch_roe_ag`), so scan remat policies with
+    # `save_regions=("moe.routing", ...)` match cleanly.
+    from torchtitan.experiments.tpu.components.remat_regions import (
+        annotate_region,
+        MOE_EP_DISPATCH,
+        MOE_ROUTING,
+        REMAT_REGION,
+    )
+
+    def _traced_fn(x_in, s_in, i_in):
+        with annotate_region(MOE_EP_DISPATCH):
+            return td._EpAllGatherWithPresortedRouting.apply(
+                x_in, s_in, i_in, pad, 16, 1, None, None
+            )
+
+    with torch.fx.traceback.preserve_node_meta():
+        gm = make_fx(_traced_fn)(x, scores, ids)
+    regions = {
+        (node.meta.get("custom") or {}).get(REMAT_REGION)
+        for node in gm.graph.nodes
+    }
+    assert MOE_ROUTING in regions, f"expected {MOE_ROUTING} in {regions}"
+    assert MOE_EP_DISPATCH in regions, f"expected {MOE_EP_DISPATCH} in {regions}"
+
 
 def test_use_expert_parallel_wires_approx_topk_and_presort_routing():
     """``use_expert_parallel`` wires ``router_approx_topk`` and ``roe_presort_routing``."""

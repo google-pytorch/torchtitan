@@ -2150,16 +2150,28 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     config = getattr(registry, f"{prefix}levers_{gbs}")()
     parent = getattr(registry, f"{prefix}{gbs}")()
 
+    assert config.model is not None
+    experts = [
+        e for _, e, _, _ in config.model.traverse(TpuGroupedExperts.Config)
+    ]
+    self.assertLen(experts, 58)
+    for e in experts:
+      self.assertFalse(e.use_fp8_grouped_mm)
+      self.assertTrue(e.use_pallas_grouped_mm)
+      self.assertTrue(e.use_kernel_native_weight_layout)
+      self.assertTrue(e.use_gmm_v2)
+      self.assertTrue(e.use_fused_w13)
+      self.assertIsNotNone(e.gmm_v2_tilings)
+
     dual_sc = config.compile.dual_sc_collectives
     self.assertTrue(dual_sc.enabled)
-    self.assertEqual(dual_sc.pin_ops, ("ag", "efsdp_rs"))
+    self.assertEqual(dual_sc.pin_ops, ("ag", "ep_rs", "efsdp_rs"))
     self.assertEqual(dual_sc.fsdp_group_sizes, (8, 32, 64, 128, 512))
     self.assertEqual(dual_sc.min_bytes, 4 * 1024**2)
     self.assertEqual(dual_sc.layout_pin, "outer")
     deferred = (
-        "moe.routed_experts.inner_experts.w1_EDF",
+        "moe.routed_experts.inner_experts.w13_ED2F",
         "moe.routed_experts.inner_experts.w2_EFD",
-        "moe.routed_experts.inner_experts.w3_EDF",
         "attention.wo.weight",
     )
     # Everything else is the parent recipe, including MAO and the batch.
@@ -2168,15 +2180,38 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         dataclasses.replace(
             parent,
             model=None,
+            dataloader=dataclasses.replace(
+                parent.dataloader,
+                balance_attention_window=256,
+            ),
+            tpu_config=dataclasses.replace(
+                parent.tpu_config,
+                ep_capacity_factor=2.0,
+                ep_overflow_mode="chunked",
+                ep_chunk_dw_fp32=True,
+                ep_roe_bf16_fused_bwd_gather=True,
+                log_required_ep_capacity_factor=False,
+            ),
             compile=dataclasses.replace(
                 parent.compile,
                 dual_sc_collectives=dual_sc,
                 scan_deferred_grad_reduce=deferred,
                 scan_backward_weight_prefetch=True,
                 scan_forward_weight_prefetch=True,
+                scan_weight_prefetch_include_copy_views=True,
+                scan_weight_prefetch_min_1d_bytes=1024**2,
                 scan_backward_drop_pipeline_ties=True,
                 scan_backward_drop_pipeline_ties_fence_gather_inputs=True,
                 scan_fuse_fp32_grad_accum=True,
+                scan_replicate_1d_params=True,
+                scan_moe_cross_layer=True,
+                save_regions=("attention.inner_attention", "layer_output"),
+                scan_offload=("layer_input", "layer_output"),
+                scan_offload_min_bytes=1,
+            ),
+            libtpu_init_flags=tpu_flags.merge_flags(
+                parent.libtpu_init_flags,
+                xla_sink_broadcast_of_constant_into_while_loop=False,
             ),
         ),
     )

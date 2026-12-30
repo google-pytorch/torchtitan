@@ -28,6 +28,7 @@ from torchtitan.experiments.tpu.components.ffn import (
     TpuSingleProjPackedFeedForward,
 )
 from torchtitan.experiments.tpu.components.grouped_experts import (
+    GmmV2SwigluTilings,
     TpuGroupedExperts,
     TpuGroupedExpertsConverter,
 )
@@ -903,22 +904,67 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048() -> (
   return config
 
 
-def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
-  """Turns on the scan and SparseCore levers measured on the BF16 EP16 recipe.
+# Empirically swept BF16 gmm_v2 / tgmm_v2 tiles on TPU7x for DeepSeek-V3 671B
+# (D=7168, F=2048): full-K (tk=7168, num_k=1) on w13_fwd (tn=512) and w13_remat
+# (tn=1024) unlocks cross-M-tile VMEM weight reuse under dual-SC HBM contention,
+# paired with wide tile_n on tgmm_w13 (4096) and tgmm_w2 (3584) within the
+# 57.6 MiB scoped VMEM budget.
+_DSV3_BF16_GMM_V2_TILINGS = GmmV2SwigluTilings(
+    w13_fwd=(512, 7168, 512, 2),
+    w13_remat=(512, 7168, 1024, 2),
+    w2_fwd=(768, 2048, 3584, 2),
+    w2_dgrad=(512, 1792, 2048, 3),
+    w13_dgrad=(512, 4096, 1792, 3),
+    tgmm_w13=(768, 1024, 4096),
+    tgmm_w2=(768, 1024, 3584),
+)
 
-  - SparseCore pins: EP token all-gathers on SC0; expert-FSDP and dense weight
-    all-gathers and the expert weight-gradient reduce-scatters on SC1, with
-    row-major layouts at the call boundary. Other reduce-scatters stay unpinned.
-  - The expert and attention ``wo`` weight-gradient reduce-scatters run one
-    backward scan step late (``scan_deferred_grad_reduce``).
-  - Each layer's weights are gathered one scan step early, forward and backward.
-  - The MoE pipeline's recomputed forward ties are dropped from the backward body.
-  - The two microbatches' weight gradients are summed in FP32 inside the scan
-    (``scan_fuse_fp32_grad_accum``).
+
+def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Turns on the scan, kernel, and SparseCore levers on the BF16 EP16 recipe.
+
+  - Unified ``gmm_v2`` + fused ``w13_ED2F`` expert GMMs with full-K
+    (``num_k=1``) DeepSeek-V3 TPU7x tiles and fused BF16 RoE backward gather
+    (``ep_roe_bf16_fused_bwd_gather``).
+  - Lineage-aligned dropless Ring-of-Experts (``ep_capacity_factor=2.0``,
+    ``ep_overflow_mode="chunked"``, ``ep_chunk_dw_fp32=True``), accumulating
+    expert weight gradients in FP32 across chunk 0 and overflow tail windows to
+    avoid per-window BF16 rounding (fits within 96 GiB TPU7x HBM at both 2/core
+    and 4/core thanks to ``scan_moe_cross_layer`` host-offload headroom).
+  - Splash-attention LPT microbatch balancing (``balance_attention_window=256``).
+  - SparseCore pins: EP token all-gathers and EP token reduce-scatters on SC0;
+    expert-FSDP and 512-way dense weight all-gathers and expert weight-gradient
+    reduce-scatters on SC1, with row-major layouts at the call boundary.
+  - Cross-layer 2-microbatch MoE combine carry (``scan_moe_cross_layer``) paired
+    with 3-parameter deferred grad reduce (``w13_ED2F``, ``w2_EFD``,
+    ``attention.wo.weight``), host-offloaded ``layer_input`` + ``layer_output``,
+    and ``log_required_ep_capacity_factor=False``.
+  - Forward and backward weight prefetch one scan step early, including
+    functionalized ``*_copy`` view chains and ``>= 1 MiB`` 1-D weight gathers
+    (required so cross-layer carry prefetches all 10 MoE / 7 dense weights).
+  - Replicated 1-D per-layer norms (``scan_replicate_1d_params``) with their
+    FP32 grad all-reduce hoisted outside the scan loop.
+  - Recomputed backward MoE pipeline ties dropped, microbatch weight gradients
+    summed in FP32 inside the scan (``scan_fuse_fp32_grad_accum``), and
+    ``xla_sink_broadcast_of_constant_into_while_loop=false``.
   """
+  assert config.model is not None
+  for _, experts, _, _ in config.model.traverse(TpuGroupedExperts.Config):
+    experts.use_pallas_grouped_mm = True
+    experts.use_kernel_native_weight_layout = True
+    experts.use_gmm_v2 = True
+    experts.use_fused_w13 = True
+    experts.gmm_v2_tilings = _DSV3_BF16_GMM_V2_TILINGS
+  config.dataloader.balance_attention_window = 256
+  tpu = config.tpu_config
+  tpu.ep_capacity_factor = 2.0
+  tpu.ep_overflow_mode = "chunked"
+  tpu.ep_chunk_dw_fp32 = True
+  tpu.ep_roe_bf16_fused_bwd_gather = True
+  tpu.log_required_ep_capacity_factor = False
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,
-      pin_ops=("ag", "efsdp_rs"),
+      pin_ops=("ag", "ep_rs", "efsdp_rs"),
       ep_group_size=16,
       # The default sizes plus 512: the dense weights shard over all 512
       # ranks, and their gathers left on SC0 delay the EP token gathers.
@@ -931,16 +977,26 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
       layout_pin="outer",
   )
   config.compile.scan_deferred_grad_reduce = (
-      "moe.routed_experts.inner_experts.w1_EDF",
+      "moe.routed_experts.inner_experts.w13_ED2F",
       "moe.routed_experts.inner_experts.w2_EFD",
-      "moe.routed_experts.inner_experts.w3_EDF",
       "attention.wo.weight",
   )
   config.compile.scan_backward_weight_prefetch = True
   config.compile.scan_forward_weight_prefetch = True
+  config.compile.scan_weight_prefetch_include_copy_views = True
+  config.compile.scan_weight_prefetch_min_1d_bytes = 1024**2
   config.compile.scan_backward_drop_pipeline_ties = True
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
   config.compile.scan_fuse_fp32_grad_accum = True
+  config.compile.scan_replicate_1d_params = True
+  config.compile.scan_moe_cross_layer = True
+  config.compile.save_regions = ("attention.inner_attention", "layer_output")
+  config.compile.scan_offload = ("layer_input", "layer_output")
+  config.compile.scan_offload_min_bytes = 1
+  config.libtpu_init_flags = tpu_flags.merge_flags(
+      config.libtpu_init_flags,
+      xla_sink_broadcast_of_constant_into_while_loop=False,
+  )
   return config
 
 

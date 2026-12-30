@@ -906,14 +906,15 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048() -> (
 def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   """Turns on the scan and SparseCore levers measured on the BF16 EP16 recipe.
 
-  - EP all-gathers pinned to SparseCore 0; expert-FSDP and 512-way dense
-    all-gathers and the expert weight-gradient reduce-scatters pinned to
-    SparseCore 1, with row-major layouts at the SparseCore call boundary;
-  - the expert and attention ``wo`` weight-gradient reduce-scatters deferred
-    one backward scan step;
-  - each layer's weights gathered one scan step early, forward and backward;
-  - the MoE pipeline's forward ties dropped from the backward body;
-  - the two microbatches' weight gradients summed in FP32 inside the scan (#480).
+  - SparseCore pins: EP token all-gathers on SC0; expert-FSDP and dense weight
+    all-gathers and the expert weight-gradient reduce-scatters on SC1, with
+    row-major layouts at the call boundary. Other reduce-scatters stay unpinned.
+  - The expert and attention ``wo`` weight-gradient reduce-scatters run one
+    backward scan step late (``scan_deferred_grad_reduce``).
+  - Each layer's weights are gathered one scan step early, forward and backward.
+  - The MoE pipeline's recomputed forward ties are dropped from the backward body.
+  - The two microbatches' weight gradients are summed in FP32 inside the scan
+    (``scan_fuse_fp32_grad_accum``).
   """
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,

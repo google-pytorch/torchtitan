@@ -15,8 +15,8 @@ and cluster setup.
 
 The recipes are `_with_bf16_levers` applied to
 `deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024` / `_gbs2048` in
-`deepseek_v3/config_registry.py`; the libtpu flags are in
-`_DSV3_671B_OFFLOAD_FLAGS` there.
+`deepseek_v3/config_registry.py`; the libtpu flags start from
+`_DSV3_671B_OFFLOAD_FLAGS` there, and the recipes add a few more.
 
 - **Model and routing:** full DeepSeek-V3 671B (3 dense + 58 MoE layers, 256
   experts). Each token picks its top 8 experts from its best 4 of 8 groups.
@@ -26,8 +26,9 @@ The recipes are `_with_bf16_levers` applied to
   states and gradient reduce-scatter (`mixed_precision_reduce = "float32"`).
   Gradient sums across the 2 microbatches (`scan_fuse_fp32_grad_accum`) and
   across expert overflow windows (`ep_chunk_dw_fp32`) are in FP32.
-- **Batch and parallelism:** 4,096-token sequences, 2 or 4 per core. FSDP over
-  all 512 cores; expert parallelism 16 (16 experts per core).
+- **Batch and parallelism:** 4,096-token sequences, 2 or 4 per core. Dense
+  weights are FSDP-sharded across all 512 cores; expert weights use expert
+  parallelism 16 (16 experts per core) and 32-way expert FSDP (512 / 16).
 - **Dropless experts:** Ring-of-Experts dispatch with
   `ep_capacity_factor = 2.0`; tokens over capacity run in extra windows
   (`ep_overflow_mode = "chunked"`), so none are dropped. `gmm_v2` expert
@@ -84,9 +85,9 @@ md5sum assets/hf/DeepSeek-V3/tokenizer.json  # a3acd066a7f206efd5d5dd020e847f1f
 
 # First 150,000 documents of allenai/c4 en train shard 00000, text field only
 mkdir -p assets/c4_150k
-curl -L -o c4-train.00000.json.gz \
+curl -L -o /tmp/c4-train.00000.json.gz \
   https://huggingface.co/datasets/allenai/c4/resolve/main/en/c4-train.00000-of-01024.json.gz
-zcat c4-train.00000.json.gz | head -n 150000 \
+zcat /tmp/c4-train.00000.json.gz | head -n 150000 \
   | python -c 'import sys, json; [print(json.dumps({"text": json.loads(l)["text"]})) for l in sys.stdin]' \
   > assets/c4_150k/data.json
 md5sum assets/c4_150k/data.json  # 60581e7a5c3377ca1722368dfd82bb40
@@ -94,7 +95,7 @@ md5sum assets/c4_150k/data.json  # 60581e7a5c3377ca1722368dfd82bb40
 
 Run these from the torchtitan repository root before building the Docker
 image: the Dockerfile copies `assets/` into the image, so both land under
-`/torchtitan/assets`, the image's working directory.
+`assets/` in `/torchtitan`, the image's working directory.
 
 ## Training command
 

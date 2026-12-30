@@ -25,7 +25,7 @@ and cluster setup.
   tokens per step) or 4 per core (global batch 2,048, 8.4M tokens per step).
 - **FSDP over 512 cores with EP = 16:** 16 of the 256 experts per core, on
   the TPU topology-aware EP mesh. Expert-bias balancer at `1e-3` (as in the
-  DeepSeek-V3 paper); this recipe leaves out the paper's sequence-wise
+  DeepSeek-V3 paper); this recipe leaves out the sequence-wise
   auxiliary loss.
 - **Dropless Ring-of-Experts:** `ep_transport = "ring_of_experts"`,
   `ep_capacity_factor = 2.0` with `ep_overflow_mode = "chunked"` (routes past

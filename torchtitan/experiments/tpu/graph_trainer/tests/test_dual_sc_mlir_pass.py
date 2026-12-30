@@ -1107,6 +1107,219 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
         _EXPECTED_CALLEES,
     )
 
+  def test_pin_ag_skips_1d_and_degenerate_2d_keeps_true_2d(self):
+    # XLA's SparseCore PartitionAllGather rejects 1-D and degenerate [1, N]
+    # all-gathers (effective rank < 2, e.g. flattened router.gate) below 4 MiB,
+    # while true 2-D all-gathers (including 2.0 MiB s32 EP router AGs and
+    # unaligned 2-D wkv_a [14, 576]) remain supported and pinned.
+    rg512 = [list(range(512))]
+    rg16 = [list(range(16))]
+    mlir = _module([
+        # 0: 1-D flattened router.gate (3.5 MiB) -> skipped.
+        ("ag", "tensor<3584xbf16>", "tensor<1835008xbf16>", 0, rg512),
+        # 1: degenerate [1, N] router.gate (3.5 MiB) -> skipped.
+        ("ag", "tensor<1x3584xbf16>", "tensor<1x1835008xbf16>", 1, rg512),
+        # 2: true 2-D s32 EP router AG (2.0 MiB) -> pinned to SC0.
+        ("ag", "tensor<4096x8xi32>", "tensor<65536x8xi32>", 0, rg16),
+        # 3: true 2-D unaligned wkv_a AG (7.88 MiB) -> pinned to SC1.
+        ("ag", "tensor<14x576xbf16>", "tensor<7168x576xbf16>", 0, rg512),
+    ])
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({512}),
+        min_bytes=2 * 1024 * 1024,
+        only_bf16=False,
+        pin_ag=True,
+        pin_rs=False,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(mlir, config=cfg)
+    self.assertEqual(_routing(stats), (1, 1, 0, 0))
+    self.assertEqual(stats["skipped_unaligned_ag"], 2)
+    self.assertEqual(
+        {i: c[0] for i, c in _summarize_calls(rewritten).items()},
+        {
+            2: "tt_sc0_ag_0",
+            3: "tt_sc1_ag_1",
+        },
+    )
+
+    # At >= 4 MiB (default min_bytes=4 MiB), the sub-4 MiB guard stays dormant
+    # so default-config behavior remains 100% bit-identical.
+    mlir_ge4m = _module([
+        ("ag", "tensor<1x4096xbf16>", "tensor<1x2097152xbf16>", 1, rg512),
+    ])
+    cfg_ge4m = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({512}),
+        min_bytes=4 * 1024 * 1024,
+        only_bf16=False,
+        pin_ag=True,
+        pin_rs=False,
+    )
+    _, stats_ge4m = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir_ge4m, config=cfg_ge4m
+    )
+    self.assertEqual(_routing(stats_ge4m), (0, 1, 0, 0))
+    self.assertEqual(stats_ge4m["skipped_unaligned_ag"], 0)
+
+  def test_pin_ep_rs_exempts_2mib_rank2_ep_rs_from_4mib_min_bytes(self):
+    # Regression check: 2.0 MiB rank-2 EP router-score gradient RS
+    # (`f32[65536, 8] -> f32[4096, 8]`) must pin deterministically to immutable
+    # `core_ids: [0]` (`SC0`) under `min_bytes = 4 MiB` + `pin_ep_rs=True`,
+    # while rank-1 / degenerate [1, N] / sub-16 KiB EP RS and sub-4 MiB FSDP RS
+    # stay skipped.
+    rg16 = [list(range(16))]
+    rg32 = [list(range(32))]
+    mlir = _module([
+        # 0: 2.0 MiB rank-2 EP router-score grad RS -> pinned to immutable SC0.
+        ("rs", "tensor<65536x8xf32>", "tensor<4096x8xf32>", 0, rg16),
+        # 1: 2.0 MiB rank-1 EP RS -> skipped by effective-rank>=2 guard.
+        ("rs", "tensor<524288xf32>", "tensor<32768xf32>", 0, rg16),
+        # 2: 2.0 MiB degenerate [1, N] EP RS -> skipped by effective-rank>=2 guard.
+        ("rs", "tensor<1x524288xf32>", "tensor<1x32768xf32>", 1, rg16),
+        # 3: 8 KiB (< 16 KiB) rank-2 EP RS -> skipped by 16 KiB SC RS floor.
+        ("rs", "tensor<256x8xf32>", "tensor<16x8xf32>", 0, rg16),
+        # 4: 2.0 MiB rank-2 eFSDP RS (< 4 MiB min_bytes) -> still skipped.
+        ("rs", "tensor<65536x8xf32>", "tensor<2048x8xf32>", 0, rg32),
+    ])
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({32, 512}),
+        min_bytes=4 * 1024 * 1024,
+        only_bf16=False,
+        pin_ag=True,
+        pin_rs=False,
+        pin_ep_rs=True,
+        pin_efsdp_rs=True,
+    )
+    mesh_groups = _MOD.DualScMeshGroups(
+        ep_replica_groups=frozenset({frozenset(range(16))}),
+        efsdp_group_size=32,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (0, 0, 1, 0))
+    self.assertEqual(stats["sc0_rs"], 1)
+    self.assertEqual(stats["sc1_rs"], 0)
+    self.assertEqual(stats["skipped_small_or_dtype"], 4)
+    calls = _summarize_calls(rewritten)
+    self.assertEqual({i: c[0] for i, c in calls.items()}, {0: "tt_sc0_rs_0"})
+    self.assertIn(r"\22core_ids\22: [0]", rewritten)
+    self.assertIn(r"\22core_id_mutability\22: false", rewritten)
+
+  def test_pin_fsdp_rs_pins_aligned_large_512_rs_to_sc1_with_row_major_pin(self):
+    # `pin_fsdp_rs` pins (8, 128)-aligned 512-way FP32 reduce-scatters
+    # >= `fsdp_rs_min_bytes` (e.g. 56 MiB shared.w2 `f32[28672,512]->[56,512]`,
+    # 448 MiB dWo `f32[16384,7168]->[32,7168]`) to immutable SC1 with row-major
+    # `@LayoutConstraint`, while leaving <= 42 MiB `wq_a` (`f32[12288,896]`),
+    # unaligned `wkv_a` (`f32[7168,576]->[14,576]`), and 1-D `router.gate`
+    # unpinned so XLA coalesces them into `all-reduce`.
+    rg512 = [list(range(512))]
+    mlir = _module([
+        # 0: 56 MiB shared.w2 RS (56 % 8 == 0, 512 % 128 == 0) -> SC1 + row-major.
+        ("rs", "tensor<28672x512xf32>", "tensor<56x512xf32>", 0, rg512),
+        # 1: 42 MiB wq_a RS (< 48 MiB fsdp_rs_min_bytes) -> skipped.
+        ("rs", "tensor<12288x896xf32>", "tensor<24x896xf32>", 0, rg512),
+        # 2: 63 MiB unaligned RS (out dim0 = 14, 14 % 8 != 0) -> skipped.
+        ("rs", "tensor<7168x2304xf32>", "tensor<14x2304xf32>", 0, rg512),
+        # 3: 64 MiB 1-D RS -> skipped.
+        ("rs", "tensor<16777216xf32>", "tensor<32768xf32>", 0, rg512),
+        # 4: 3.45 GiB (> 1.5 GiB SC single-op ceiling) vocab RS -> skipped.
+        ("rs", "tensor<131072x7168xf32>", "tensor<256x7168xf32>", 0, rg512),
+    ])
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({32, 512}),
+        min_bytes=4 * 1024 * 1024,
+        fsdp_rs_min_bytes=48 * 1024 * 1024,
+        only_bf16=False,
+        pin_ag=True,
+        pin_rs=False,
+        pin_ep_rs=True,
+        pin_efsdp_rs=True,
+        pin_fsdp_rs=True,
+        layout_pin="outer",
+    )
+    mesh_groups = _MOD.DualScMeshGroups(
+        ep_replica_groups=frozenset({frozenset(range(16))}),
+        efsdp_group_size=32,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (0, 0, 0, 1))
+    self.assertEqual(stats["sc1_rs"], 1)
+    calls = _summarize_calls(rewritten)
+    self.assertEqual(
+        {i: (c[0], c[1]) for i, c in calls.items()},
+        {0: ("tt_sc1_rs_0", True)},
+    )
+    self.assertIn(r"\22core_ids\22: [1]", rewritten)
+
+  def test_pin_fsdp_rs_sc0_max_bytes_splits_medium_to_sc0_and_large_to_sc1(self):
+    # `fsdp_rs_sc0_max_bytes = 128 MiB` pins `[48 MiB, 128 MiB)` 512-way
+    # FP32 reduce-scatters (`shared.w2` 56 MiB, `wkv_b` 64 MiB, `shared.w13`
+    # 112 MiB) to immutable SC0 (`core_ids: [0]`) and `[128 MiB, 1.5 GiB]`
+    # (`wq_b` 144 MiB, `dWo` 448 MiB) to immutable SC1 (`core_ids: [1]`), all
+    # with outer row-major `@LayoutConstraint`, while skipping <= 42 MiB `wq_a`
+    # and > 1.5 GiB vocab RS.
+    rg512 = [list(range(512))]
+    mlir = _module([
+        # 0: 56 MiB shared.w2 -> SC0 + row-major.
+        ("rs", "tensor<28672x512xf32>", "tensor<56x512xf32>", 0, rg512),
+        # 1: 64 MiB wkv_b -> SC0 + row-major.
+        ("rs", "tensor<32768x512xf32>", "tensor<64x512xf32>", 0, rg512),
+        # 2: 112 MiB shared.w13 -> SC0 + row-major.
+        ("rs", "tensor<4096x7168xf32>", "tensor<8x7168xf32>", 0, rg512),
+        # 3: 144 MiB wq_b -> SC1 + row-major.
+        ("rs", "tensor<24576x1536xf32>", "tensor<48x1536xf32>", 0, rg512),
+        # 4: 448 MiB dWo -> SC1 + row-major.
+        ("rs", "tensor<16384x7168xf32>", "tensor<32x7168xf32>", 0, rg512),
+        # 5: 42 MiB wq_a (< 48 MiB) -> skipped.
+        ("rs", "tensor<12288x896xf32>", "tensor<24x896xf32>", 0, rg512),
+        # 6: 3.45 GiB vocab (> 1.5 GiB) -> skipped.
+        ("rs", "tensor<131072x7168xf32>", "tensor<256x7168xf32>", 0, rg512),
+    ])
+    cfg = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({32, 512}),
+        min_bytes=4 * 1024 * 1024,
+        fsdp_rs_min_bytes=48 * 1024 * 1024,
+        fsdp_rs_sc0_max_bytes=128 * 1024 * 1024,
+        only_bf16=False,
+        pin_ag=True,
+        pin_rs=False,
+        pin_ep_rs=True,
+        pin_efsdp_rs=True,
+        pin_fsdp_rs=True,
+        layout_pin="outer",
+    )
+    mesh_groups = _MOD.DualScMeshGroups(
+        ep_replica_groups=frozenset({frozenset(range(16))}),
+        efsdp_group_size=32,
+    )
+    rewritten, stats = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir, config=cfg, mesh_groups=mesh_groups
+    )
+    self.assertEqual(_routing(stats), (0, 0, 3, 2))
+    self.assertEqual(stats["sc0_rs"], 3)
+    self.assertEqual(stats["sc1_rs"], 2)
+    calls = _summarize_calls(rewritten)
+    self.assertEqual(
+        {i: (c[0], c[1]) for i, c in calls.items()},
+        {
+            0: ("tt_sc0_rs_0", True),
+            1: ("tt_sc0_rs_1", True),
+            2: ("tt_sc0_rs_2", True),
+            3: ("tt_sc1_rs_3", True),
+            4: ("tt_sc1_rs_4", True),
+        },
+    )
+    self.assertEqual(rewritten.count(r"\22core_ids\22: [0]"), 3)
+    self.assertEqual(rewritten.count(r"\22core_ids\22: [1]"), 2)
+    self.assertEqual(rewritten.count(r"\22core_id_mutability\22: false"), 5)
+
 
 _EP16 = [list(range(16))]
 # (kind, in_ty, out_ty, collective dim, replica groups).

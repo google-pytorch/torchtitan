@@ -143,5 +143,47 @@ class SparseMlaShortRowsTest(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(g, np.float32), 0.0)
 
 
+  def test_joint_kl_poisoned_unselected_rows_stay_finite_and_unchanged(self):
+    """Joint SparseMLA + indexer-KL backward: never-selected KV/indexer-key rows at 1e36 change nothing."""
+    from torchtitan.experiments.tpu.kernels.tests import test_sparse_mla_joint_kl_pallas as jkl
+
+    rng = np.random.default_rng(7)
+    b, t, s, h, d_nope, d_rope, h_idx, d_idx, k_top = 1, 16, 64, 16, 128, 64, 16, 128, 16
+    scale = (d_nope + d_rope) ** -0.5
+
+    def arr(shape, sd):
+      return jnp.asarray(rng.standard_normal(shape) * sd, dtype=jnp.bfloat16)
+
+    qn, qr = arr((b, t, h, d_nope), 0.25), arr((b, t, h, d_rope), 0.25)
+    ckv, kr = arr((b, s, d_nope), 0.25), arr((b, s, d_rope), 0.25)
+    qi, ki = arr((b, t, h_idx, d_idx), 0.2), arr((b, s, d_idx), 0.2)
+    wi = jnp.asarray(rng.uniform(0.1, 0.5, size=(b, t, h_idx)), dtype=jnp.float32)
+    do = arr((b, t, h, d_nope), 0.25)
+    # Causal top-k over keys [0, t): rows t.. of every key tensor are never selected.
+    topk, lse_q = jkl._make_causal_topk_and_lse(rng, qi, ki, wi, k_top)
+
+    def run(ckv_, kr_, ki_):
+      o, lse = sparse_mla_pallas.sparse_mla_absorbed_fwd_jax(
+          qn, qr, ckv_, kr_, topk, scale=scale, qb=4, seg=128,
+          use_sparse_core=False, interpret=True,
+      )
+      grads = sparse_mla_pallas.sparse_mla_absorbed_joint_kl_bwd_jax(
+          qn, qr, ckv_, kr_, qi, ki_, wi, topk, lse_q, o, lse, do,
+          scale=scale, kl_scale=0.25, qb=4, seg=128,
+          use_sparse_core=False, interpret=True,
+      )
+      return (o, lse) + tuple(grads)
+
+    big = jnp.bfloat16(1e36)
+    clean = run(ckv, kr, ki)
+    poisoned = run(ckv.at[:, t:].set(big), kr.at[:, t:].set(big), ki.at[:, t:].set(big))
+    names = ("o", "lse", "dq_nope", "dq_rope", "dc_kv", "dk_rope", "dq_idx", "dk_idx", "dw_idx")
+    for name, c, p in zip(names, clean, poisoned, strict=True):
+      p32 = np.asarray(p, dtype=np.float32)
+      self.assertTrue(np.isfinite(p32).all(), name)
+      np.testing.assert_array_equal(np.asarray(c, dtype=np.float32), p32, err_msg=name)
+    for name, g in (("dc_kv", poisoned[4]), ("dk_rope", poisoned[5]), ("dk_idx", poisoned[7])):
+      self.assertEqual(float(jnp.max(jnp.abs(g[:, t:].astype(jnp.float32)))), 0.0, name)
+
 if __name__ == "__main__":
   unittest.main()

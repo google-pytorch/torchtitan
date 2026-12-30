@@ -52,9 +52,12 @@ def use_expert_parallel(
     roe_sorted_row_scales: bool | None = None,
     router_vpu_gather: bool | None = None,
     router_iterative_topk: bool | None = None,
+    router_approx_topk: bool | None = None,
+    router_approx_topk_recall: float | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
     roe_fuse_routing_into_token_ag: bool | None = None,
+    roe_presort_routing: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -148,7 +151,10 @@ def use_expert_parallel(
       ``None`` preserves the dispatcher's setting.
   """
   if ep_degree > 1 and (
-      router_vpu_gather is not None or router_iterative_topk is not None
+      router_vpu_gather is not None
+      or router_iterative_topk is not None
+      or router_approx_topk is not None
+      or router_approx_topk_recall is not None
   ):
     for _, router, parent, field_name in list(
         model_config.traverse(TokenChoiceTopKRouter.Config)
@@ -162,6 +168,15 @@ def use_expert_parallel(
           router_iterative_topk or getattr(router, "iterative_topk", False)
       ):
         deltas["iterative_topk"] = router_iterative_topk
+      if router_approx_topk is not None and (
+          router_approx_topk or getattr(router, "approx_topk", False)
+      ):
+        deltas["approx_topk"] = router_approx_topk
+      if router_approx_topk_recall is not None and (
+          router_approx_topk
+          or getattr(router, "approx_topk", False)
+      ):
+        deltas["approx_topk_recall"] = router_approx_topk_recall
       if not deltas:
         continue  # Already off; keep the router's type.
       replacement = to_tpu_router_config(router, **deltas)
@@ -268,6 +283,8 @@ def use_expert_parallel(
           derive_kwargs["roe_fuse_routing_into_token_ag"] = (
               roe_fuse_routing_into_token_ag
           )
+        if roe_presort_routing is not None:
+          derive_kwargs["roe_presort_routing"] = roe_presort_routing
         if quantize_token_all_gather is not None:
           derive_kwargs["ep_quantize_token_all_gather"] = (
               quantize_token_all_gather
@@ -311,6 +328,15 @@ def use_expert_parallel(
             parent.scale_before_down_proj
         ):
           ep_dispatcher.fuse_route_score_backward = False
+        if (
+            ep_dispatcher.roe_presort_routing
+            and isinstance(parent, TpuRoutedExperts.Config)
+            and not parent.scale_before_down_proj
+        ):
+          raise ValueError(
+              "roe_presort_routing requires scale_before_down_proj=True on"
+              " TpuRoutedExperts"
+          )
         if isinstance(parent, list):
           parent[field_name] = ep_dispatcher
         else:
@@ -351,6 +377,10 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       ),
       router_vpu_gather=getattr(tpu_cfg, "ep_router_vpu_gather", None),
       router_iterative_topk=getattr(tpu_cfg, "ep_router_iterative_topk", None),
+      router_approx_topk=getattr(tpu_cfg, "ep_router_approx_topk", None),
+      router_approx_topk_recall=getattr(
+          tpu_cfg, "ep_router_approx_topk_recall", None
+      ),
       quantize_token_all_gather=getattr(
           tpu_cfg, "ep_quantize_token_all_gather", None
       ),
@@ -360,6 +390,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_fuse_routing_into_token_ag=getattr(
           tpu_cfg, "ep_roe_fuse_routing_into_token_ag", None
       ),
+      roe_presort_routing=getattr(tpu_cfg, "ep_roe_presort_routing", None),
   )
 
 

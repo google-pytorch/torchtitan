@@ -90,6 +90,14 @@ class TPUConfig:
   # iterations instead of `torch.topk`'s full-width sort
   # (`TpuTokenChoiceTopKRouter.Config.iterative_topk`).
   ep_router_iterative_topk: bool | None = None
+  # True selects every router's top-k expert ids via TPU `jax.lax.approx_max_k`
+  # (`aggregate_to_topk=False`) + `top_k` VPU argmax+mask steps on the reduced
+  # candidate width (zero `sort` HLOs;
+  # `TpuTokenChoiceTopKRouter.Config.approx_topk`).
+  ep_router_approx_topk: bool | None = None
+  # Target recall in (0, 1] for `ep_router_approx_topk` (default 0.95 on the
+  # router config).
+  ep_router_approx_topk_recall: float | None = None
   # True quantizes tokens row-wise to e4m3 + FP32 scale before the
   # Ring-of-Experts all-gather and feeds them directly to FP8 experts.
   ep_quantize_token_all_gather: bool | None = None
@@ -102,6 +110,13 @@ class TPUConfig:
   # all-gather instead of separate all-gathers (see
   # `TpuAllToAllTokenDispatcher.Config.roe_fuse_routing_into_token_ag`).
   ep_roe_fuse_routing_into_token_ag: bool | None = None
+  # True pre-sorts each rank's local `T * K` routed slots by expert before
+  # packing them into the fused token all-gather, and post-AG gathers and
+  # decodes only this rank's local-expert slices into a `cap`-scale sort
+  # instead of unpacking and sorting all `EP * T * K` slots (100% bit-exact;
+  # requires `ep_roe_fuse_routing_into_token_ag=True` and
+  # `ep_scale_before_down_proj=True`).
+  ep_roe_presort_routing: bool | None = None
   # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
   # factor on every metrics step: the smallest `ep_capacity_factor` that would
   # have dropped no route in that step. That is the most-loaded token chunk's

@@ -293,6 +293,45 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
       self.assertTrue(router.iterative_topk)
       self.assertIsNotNone(router.num_expert_groups)
 
+  def test_router_approx_topk_and_presort_cli_flags(self):
+    config = ConfigManager().parse_args([
+        "--module=torchtitan.experiments.tpu.deepseek_v3",
+        "--config=deepseek_v3_671b_proxy_scan_4x4x4",
+        "--parallelism.expert_parallel_degree=8",
+        "--tpu_config.ep_router_approx_topk=True",
+        "--tpu_config.ep_router_approx_topk_recall=0.90",
+        "--tpu_config.ep_scale_before_down_proj=True",
+        "--tpu_config.ep_roe_fuse_routing_into_token_ag=True",
+        "--tpu_config.ep_roe_presort_routing=True",
+        "--compile.no-compile_grad_norm",
+    ])
+    config.model.update_from_config(config=config, **_BATCH_KWARGS)
+    apply_overrides(config.override, config)
+
+    routers = [
+        r
+        for _, r, _, _ in config.model.traverse(
+            TokenChoiceTopKRouter.Config
+        )
+    ]
+    self.assertLen(routers, 7)
+    for router in routers:
+      self.assertIs(
+          type(router), TpuDiscardedTokenCounterTpuDeepSeekV3Router.Config
+      )
+      self.assertTrue(router.approx_topk)
+      self.assertAlmostEqual(router.approx_topk_recall, 0.90)
+    dispatchers = [
+        d
+        for _, d, _, _ in config.model.traverse(
+            TpuAllToAllTokenDispatcher.Config
+        )
+    ]
+    self.assertLen(dispatchers, 7)
+    for disp in dispatchers:
+      self.assertTrue(disp.roe_fuse_routing_into_token_ag)
+      self.assertTrue(disp.roe_presort_routing)
+
 
 class _Chunked(nn.Module):
 

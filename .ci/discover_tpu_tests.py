@@ -34,7 +34,7 @@ DURATIONS_PATH = Path(__file__).with_name("test_durations.json")
 
 NUM_DISTRIBUTED_TPU_SHARDS = 4
 NUM_SINGLE_TPU_SHARDS = 2
-NUM_CPU_SHARDS = 2
+NUM_CPU_SHARDS = 4
 NUM_PYTEST_SHARDS = 2
 
 # Trees run under pytest even when a file has a unittest entry point. pytest

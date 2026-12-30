@@ -44,6 +44,7 @@ class Bf16BwdGatherTest(
       bucket_rows: int | None = None,
       cap: int | None = None,
       num_tokens: int = 1024,
+      use_default_tiles: bool = False,
   ):
     self._require_tpu()
     counts = np.asarray(counts, dtype=np.int32)
@@ -76,7 +77,9 @@ class Bf16BwdGatherTest(
     pre_act = jax.random.normal(k4, (cap, 2 * f_dim), dtype=jnp.bfloat16)
     row_scale = 0.1 + jax.random.uniform(k5, (cap,), dtype=jnp.float32)
 
-    if (
+    if use_default_tiles:
+      tiles = None
+    elif (
         d_dim == 7168
         and f_dim == 2048
         and stream_w
@@ -277,6 +280,31 @@ class Bf16BwdGatherTest(
         stream_w=stream_w,
         cap=256,
     )
+
+  def test_default_tile_resolver_non_deepseek_shape(self):
+    counts = np.array([0, 180, 180, 180, 0, 180, 180, 17], dtype=np.int32)
+    self._run_and_verify(
+        counts,
+        d_dim=3072,
+        f_dim=1024,
+        start_offset=32,
+        stream_w=True,
+        use_default_tiles=True,
+    )
+
+  def test_rejects_vmem_overflow(self):
+    with self.assertRaisesRegex(ValueError, "scratch VMEM"):
+      bf16_bwd_gather.linear_bwd_dgrad_bf16(
+          jnp.zeros((64, 8, 128), jnp.bfloat16),
+          jnp.zeros((256,), jnp.int32),
+          jnp.asarray(0, jnp.int32),
+          jnp.zeros((4, 512, 1024), jnp.bfloat16),
+          jnp.asarray([64, 64, 64, 64], jnp.int32),
+          jnp.zeros((256, 1024), jnp.bfloat16),
+          jnp.ones((256,), jnp.float32),
+          tiles=bf16_bwd_gather.Bf16DgradTiles(tile_n=512, tile_k=1024),
+          vmem_limit_bytes=1024,
+      )
 
   def test_rejects_unaligned_d_768(self):
     with self.assertRaises(ValueError):

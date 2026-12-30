@@ -247,13 +247,13 @@ def _resolve_tiles(
     tgmm_w13 = _make_tile_sizes(
         tile_m=768,
         tile_k=_divisor_tile(d_model, 1024),
-        tile_n=2048,
+        tile_n=_divisor_tile(2 * f_dim, 2048),
         bucket_base=256,
     )
     # dW2 = hidden^T @ dout: K = F, N = D.
     tgmm_w2 = _make_tile_sizes(
         tile_m=768,
-        tile_k=1024,
+        tile_k=_divisor_tile(f_dim, 1024),
         tile_n=_divisor_tile(d_model, 2048),
         bucket_base=256,
     )
@@ -351,6 +351,137 @@ def _call_tgmm_v2(
   )
 
 
+_DEFAULT_TPU7X_VMEM_BYTES = 64 * 1024**2
+_TGMM_VMEM_BUDGET_FRACTION = 0.90
+_TGMM_PARTIAL_SUM_VMEM_BUDGET_FRACTION = 0.75
+_TGMM_LANES = 128
+
+
+def _get_tpu_vmem_capacity_bytes() -> int | None:
+  try:
+    return int(pltpu.get_tpu_info().vmem_capacity_bytes)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+
+
+def _estimate_tgmm_vmem_bytes(
+    tile_m: int,
+    tile_k: int,
+    tile_n: int,
+    *,
+    out_dtype: jnp.dtype,
+    has_partial_sum: bool,
+    lhs_fused_swiglu: bool = False,
+    lhs_dtype: jnp.dtype = jnp.bfloat16,
+    rhs_dtype: jnp.dtype = jnp.bfloat16,
+    acc_dtype: jnp.dtype = jnp.float32,
+) -> int:
+  """Estimates VMEM bytes for ``tgmm_v2`` using Tokamax's buffer multipliers."""
+  acc_bytes = jnp.dtype(acc_dtype).itemsize
+  out_bytes = jnp.dtype(out_dtype).itemsize
+  lhs_bytes = jnp.dtype(lhs_dtype).itemsize
+  rhs_bytes = jnp.dtype(rhs_dtype).itemsize
+  num_buffers = 2
+  acc = tile_k * tile_n * acc_bytes
+  out = num_buffers * tile_k * tile_n * out_bytes
+  partial_sum = (num_buffers * tile_k * tile_n * out_bytes) if has_partial_sum else 0
+  if lhs_fused_swiglu:
+    # Fused SwiGLU LHS prologue reads [tm, 2*tk] pre_act + [tm, 128] f32
+    # row_scale; multiplier (num_buffers + 2) mirrors Tokamax's
+    # calculate_tgmm_tiling (HBM double-buffer + transposed cache + masked).
+    lhs = (
+        (num_buffers + 2) * tile_m * (2 * tile_k) * lhs_bytes
+        + num_buffers * tile_m * _TGMM_LANES * 4
+    )
+  else:
+    lhs = (num_buffers + 2) * tile_m * tile_k * lhs_bytes
+  rhs = (num_buffers + 1) * tile_m * tile_n * rhs_bytes
+  return acc + out + partial_sum + lhs + rhs
+
+
+def _next_smaller_tgmm_tile(
+    size: int, cur: int, min_tile: int
+) -> int | None:
+  """Returns the next smaller 128-aligned tile (preferring exact divisors)."""
+  if cur <= min_tile:
+    return None
+  for quantum in (256, _TGMM_LANES):
+    cand = _divisor_tile(size, cur - _TGMM_LANES, quantum=quantum)
+    if min_tile <= cand < cur and size % cand == 0 and cand % _TGMM_LANES == 0:
+      return cand
+  cand = ((cur // 2) // _TGMM_LANES) * _TGMM_LANES
+  if min_tile <= cand < cur:
+    return cand
+  return None
+
+
+def _fit_tgmm_tile_to_vmem(
+    tile: tokamax_gmm_v2.TileSizes | None,
+    *,
+    size_k: int,
+    size_n: int,
+    out_dtype: jnp.dtype,
+    has_partial_sum: bool,
+    lhs_fused_swiglu: bool = False,
+    vmem_capacity_bytes: int | None = None,
+) -> tokamax_gmm_v2.TileSizes | None:
+  """Shrinks TGMM ``tile_n`` / ``tile_k`` along divisors to fit VMEM budget."""
+  if tile is None:
+    return None
+  cap_bytes = (
+      vmem_capacity_bytes
+      if vmem_capacity_bytes is not None
+      else (_get_tpu_vmem_capacity_bytes() or _DEFAULT_TPU7X_VMEM_BYTES)
+  )
+  # Tokamax compiles with 0.90 * vmem_capacity_bytes; reserve extra headroom
+  # (0.75) when partial_sum adds an extra async-copy pipeline & Mosaic scratch.
+  budget_fraction = (
+      _TGMM_PARTIAL_SUM_VMEM_BUDGET_FRACTION
+      if has_partial_sum
+      else _TGMM_VMEM_BUDGET_FRACTION
+  )
+  budget = int(cap_bytes * budget_fraction)
+  cur_k = tile.tile_k
+  cur_n = tile.tile_n
+
+  def _fits(tk: int, tn: int) -> bool:
+    return (
+        _estimate_tgmm_vmem_bytes(
+            tile.tile_m,
+            tk,
+            tn,
+            out_dtype=out_dtype,
+            has_partial_sum=has_partial_sum,
+            lhs_fused_swiglu=lhs_fused_swiglu,
+        )
+        <= budget
+    )
+
+  # Prefer keeping MXU columns wide (>= 1024) before shrinking K (>= 512), then
+  # shrink further if needed for smaller VMEM capacities.
+  for dim, min_bound in (
+      ("n", min(1024, size_n)),
+      ("k", min(512, size_k)),
+      ("n", min(256, size_n)),
+      ("k", min(_TGMM_LANES, size_k)),
+  ):
+    while not _fits(cur_k, cur_n):
+      if dim == "n":
+        nxt = _next_smaller_tgmm_tile(size_n, cur_n, min_bound)
+        if nxt is None:
+          break
+        cur_n = nxt
+      else:
+        nxt = _next_smaller_tgmm_tile(size_k, cur_k, min_bound)
+        if nxt is None:
+          break
+        cur_k = nxt
+
+  if cur_k == tile.tile_k and cur_n == tile.tile_n:
+    return tile
+  return dataclasses.replace(tile, tile_k=cur_k, tile_n=cur_n)
+
+
 def _cap_partial_sum_tgmm_tiles(
     tgmm_w13: tokamax_gmm_v2.TileSizes | None,
     tgmm_w2: tokamax_gmm_v2.TileSizes | None,
@@ -359,37 +490,30 @@ def _cap_partial_sum_tgmm_tiles(
     w2_out_dtype: jnp.dtype,
     has_dw13_ps: bool,
     has_dw2_ps: bool,
-    d_model: int | None = None,
+    d_model: int,
+    f_dim: int,
+    w2_lhs_fused_swiglu: bool = False,
+    vmem_capacity_bytes: int | None = None,
 ) -> tuple[tokamax_gmm_v2.TileSizes | None, tokamax_gmm_v2.TileSizes | None]:
-  """Caps TGMM tile_n/tile_k when FP32 output or partial_sum doubles VMEM."""
-  if tgmm_w13 is not None:
-    if has_dw13_ps:
-      max_n = 1024 if jnp.dtype(w13_out_dtype) == jnp.float32 else 2048
-    elif jnp.dtype(w13_out_dtype) == jnp.float32:
-      max_n = 2048
-    else:
-      max_n = tgmm_w13.tile_n
-    if tgmm_w13.tile_n > max_n:
-      tgmm_w13 = dataclasses.replace(tgmm_w13, tile_n=max_n)
-  if tgmm_w2 is not None:
-    if has_dw2_ps:
-      max_n = 1792
-    elif jnp.dtype(w2_out_dtype) == jnp.float32:
-      if d_model is not None:
-        div_n = _divisor_tile(d_model, 2048, quantum=128)
-        max_n = div_n if div_n % 128 == 0 else 1792
-      else:
-        max_n = 1792
-    else:
-      max_n = tgmm_w2.tile_n
-    if tgmm_w2.tile_n > max_n:
-      tgmm_w2 = dataclasses.replace(tgmm_w2, tile_n=max_n)
-    if (
-        has_dw2_ps
-        and jnp.dtype(w2_out_dtype) == jnp.float32
-        and tgmm_w2.tile_k > 512
-    ):
-      tgmm_w2 = dataclasses.replace(tgmm_w2, tile_k=512)
+  """Fits TGMM tiles to VMEM when FP32 output or ``partial_sum`` grows scratch."""
+  tgmm_w13 = _fit_tgmm_tile_to_vmem(
+      tgmm_w13,
+      size_k=d_model,
+      size_n=2 * f_dim,
+      out_dtype=w13_out_dtype,
+      has_partial_sum=has_dw13_ps,
+      lhs_fused_swiglu=False,
+      vmem_capacity_bytes=vmem_capacity_bytes,
+  )
+  tgmm_w2 = _fit_tgmm_tile_to_vmem(
+      tgmm_w2,
+      size_k=f_dim,
+      size_n=d_model,
+      out_dtype=w2_out_dtype,
+      has_partial_sum=has_dw2_ps,
+      lhs_fused_swiglu=w2_lhs_fused_swiglu,
+      vmem_capacity_bytes=vmem_capacity_bytes,
+  )
   return tgmm_w13, tgmm_w2
 
 
@@ -520,6 +644,8 @@ def _gmm_v2_swiglu_bwd_impl(
       has_dw13_ps=dw13_accum is not None,
       has_dw2_ps=dw2_partial_sum is not None,
       d_model=d_model,
+      f_dim=f_dim,
+      w2_lhs_fused_swiglu=_HAS_GMM_FUSER,
   )
 
   # 1. Recompute w13 pre-activation [gate | up] (no w2 forward replay).
@@ -1230,6 +1356,8 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
       has_dw13_ps=dw13_partial_sum is not None,
       has_dw2_ps=dw2_partial_sum is not None,
       d_model=d_model,
+      f_dim=f_dim,
+      w2_lhs_fused_swiglu=False,
   )
   pre_act_r2f = _call_gmm_v2(
       x,
@@ -1612,8 +1740,14 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
 
   # Overflow tail backward: collective-free while_loop (0 iterations if <= cap).
   # Slice pre-sorted `scores_sorted_M` to avoid an async SparseCore gather fence.
+  from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
+      supports_bf16_bwd_gather,
+  )
+
   tail_gather_block = min(gather_block_size, tail_cap)
-  use_fused_tail = use_fused_bwd_gather and (tail_cap % 32 == 0)
+  use_fused_tail = use_fused_bwd_gather and supports_bf16_bwd_gather(
+      tail_cap, w2.shape[1], d_model
+  )
   start_abs = overflow_start_count_2[0].astype(jnp.int32)
   count_total = overflow_start_count_2[1].astype(jnp.int32)
   slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, tail_cap))

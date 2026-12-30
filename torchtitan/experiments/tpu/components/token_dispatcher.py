@@ -2965,6 +2965,9 @@ class TpuRoutedExperts(RoutedExperts):
     self.pack_routing_all_gather = config.pack_routing_all_gather
     self.roe_bf16_fused_bwd_gather = config.roe_bf16_fused_bwd_gather
     self._warned_chunk_snap: set[tuple[int, int]] = set()
+    self._warned_fused_bwd_gather_fallback: set[
+        tuple[int, int, int, int | None]
+    ] = set()
     self.scale_before_down_proj = config.scale_before_down_proj
     if self.roe_bf16_fused_bwd_gather and not self.scale_before_down_proj:
       raise ValueError(
@@ -3452,6 +3455,39 @@ class TpuRoutedExperts(RoutedExperts):
         return False
     return True
 
+  def _supports_fused_bwd_gather_or_warn(
+      self, size_m: int, size_f: int, size_d: int
+  ) -> bool:
+    """Checks ``linear_bwd_dgrad_bf16`` support and warns once on fallback."""
+    from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
+        _default_vmem_limit_bytes,
+        supports_bf16_bwd_gather,
+    )
+
+    vmem_limit = _default_vmem_limit_bytes()
+    if supports_bf16_bwd_gather(
+        size_m, size_f, size_d, vmem_limit_bytes=vmem_limit
+    ):
+      return True
+    key = (int(size_m), int(size_f), int(size_d), vmem_limit)
+    # Dynamo cannot trace the set mutation or the logger call; make_fx and
+    # eager run them as Python.
+    if (
+        not torch.compiler.is_compiling()
+        and key not in self._warned_fused_bwd_gather_fallback
+    ):
+      self._warned_fused_bwd_gather_fallback.add(key)
+      logger.warning(
+          "roe_bf16_fused_bwd_gather=True is unsupported for"
+          " (M=%d, F=%d, D=%d, vmem_limit_bytes=%s); falling back to unfused"
+          " gmm_v2 backward.",
+          size_m,
+          size_f,
+          size_d,
+          vmem_limit,
+      )
+    return False
+
   def _run_unified_chunked_gmm_v2_stage(
       self,
       x_all_GD: torch.Tensor,
@@ -3519,13 +3555,12 @@ class TpuRoutedExperts(RoutedExperts):
           pre_unsharded_weights=pre_unsharded_weights,
           experts_params=experts_params,
       )
-      hidden_dim = x_TD.shape[1]
       use_fused_bwd_gather = (
           self.roe_bf16_fused_bwd_gather
           and metadata.tokens_3d
-          and metadata.overflow.cap % 32 == 0
-          and (hidden_dim % 1024 == 0 or hidden_dim in (256, 512))
-          and w2_EFD.shape[1] % 128 == 0
+          and self._supports_fused_bwd_gather_or_warn(
+              metadata.overflow.cap, w2_EFD.shape[1], x_TD.shape[1]
+          )
       )
       partial_GD = gmm_v2_swiglu_chunked_combine_mlp(
           x_all_GD,
@@ -3597,10 +3632,11 @@ class TpuRoutedExperts(RoutedExperts):
         and metadata.tokens_3d
         and metadata.overflow is None
         and metadata.num_global_tokens > 0
-        and routed_input_RD.shape[0] % 32 == 0
-        and (
-            routed_input_RD.shape[1] % 1024 == 0
-            or routed_input_RD.shape[1] in (256, 512)
+        and hasattr(self.inner_experts, "expert_hidden_dim")
+        and self._supports_fused_bwd_gather_or_warn(
+            routed_input_RD.shape[0],
+            self.inner_experts.expert_hidden_dim(experts_params),
+            routed_input_RD.shape[1],
         )
     ):
       from torchtitan.experiments.tpu.components.grouped_experts import (

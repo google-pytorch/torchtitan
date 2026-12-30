@@ -16,6 +16,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuRoutedExperts,
 )
+from torchtitan.experiments.tpu.kernels import bf16_bwd_gather
 from torchtitan.experiments.tpu.kernels import gmm_v2_swiglu
 from torchtitan.protocols.module import Module
 
@@ -395,6 +396,8 @@ class ResolveTilesTest(parameterized.TestCase):
     wide_w2 = gmm_v2_swiglu._make_tile_sizes(
         tile_m=768, tile_k=1024, tile_n=3584, bucket_base=256
     )
+    vmem_64m = 64 * 1024**2
+    vmem_128m = 128 * 1024**2
 
     # Chunk 0 (no partial_sum) + BF16 preserves wide DeepSeek-V3 TGMM tiles.
     w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
@@ -405,11 +408,14 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=False,
         has_dw2_ps=False,
         d_model=7168,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertEqual(_tiles(w13), (768, 1024, 4096))
     self.assertEqual(_tiles(w2), (768, 1024, 3584))
 
-    # Chunk 0 + FP32 caps wide tiles to stay within 57.6 MiB scoped VMEM.
+    # Chunk 0 + FP32 shrinks wide tiles along exact divisors to fit 64 MiB VMEM.
     w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
         wide_w13,
         wide_w2,
@@ -418,6 +424,9 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=False,
         has_dw2_ps=False,
         d_model=7168,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=False,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertEqual(_tiles(w13), (768, 1024, 2048))
     self.assertEqual(_tiles(w2), (768, 1024, 1792))
@@ -434,10 +443,13 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=False,
         has_dw2_ps=False,
         d_model=8192,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertEqual(_tiles(w2_qwen), (768, 1024, 2048))
 
-    # Overflow tail (with partial_sum) + BF16 caps tile_n only.
+    # Overflow tail (with partial_sum) + BF16 halves along exact divisors.
     w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
         wide_w13,
         wide_w2,
@@ -446,12 +458,16 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=True,
         has_dw2_ps=True,
         d_model=7168,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertEqual(_tiles(w13), (768, 1024, 2048))
     self.assertEqual(_tiles(w2), (768, 1024, 1792))
 
-    # Overflow tail + FP32 caps w13 tile_n<=1024 and w2 tile_n<=1792, tile_k<=512.
-    w13, w2 = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+    # Overflow tail + FP32: both fused and unfused w2 (plus w13) shrink to
+    # exact divisor 1024 to stay safely within the 0.75 * 64 MiB ps budget.
+    w13, w2_fused = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
         wide_w13,
         wide_w2,
         w13_out_dtype=jnp.float32,
@@ -459,11 +475,62 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=True,
         has_dw2_ps=True,
         d_model=7168,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertEqual(_tiles(w13), (768, 1024, 1024))
-    self.assertEqual(_tiles(w2), (768, 512, 1792))
+    self.assertEqual(_tiles(w2_fused), (768, 1024, 1024))
 
-    # Non-128-aligned d_model falls back to 1792 (still 128-aligned).
+    _, w2_unfused = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        None,
+        wide_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=False,
+        has_dw2_ps=True,
+        d_model=7168,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=False,
+        vmem_capacity_bytes=vmem_64m,
+    )
+    self.assertEqual(_tiles(w2_unfused), (768, 1024, 1024))
+
+    # Qwen3.5 (D=4096, F=1024) FP32 ps shrinks w2 from 2048 -> 1024 (safe).
+    qwen35_w2 = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=768, tile_k=1024, tile_n=2048, bucket_base=256
+    )
+    _, w2_q35_ps = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        None,
+        qwen35_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=False,
+        has_dw2_ps=True,
+        d_model=4096,
+        f_dim=1024,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_64m,
+    )
+    self.assertEqual(_tiles(w2_q35_ps), (768, 1024, 1024))
+
+    # Larger VMEM capacity (128 MiB) keeps wider FP32 ps tiles (2048 / 1792).
+    w13_big, w2_big = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        wide_w13,
+        wide_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=True,
+        has_dw2_ps=True,
+        d_model=7168,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_128m,
+    )
+    self.assertEqual(_tiles(w13_big), (768, 1024, 2048))
+    self.assertEqual(_tiles(w2_big), (768, 1024, 1792))
+
+    # Non-128-aligned d_model shrinks to a 128-aligned tile without crashing.
     _, w2_odd_d = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
         None,
         wide_w2,
@@ -472,6 +539,9 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=False,
         has_dw2_ps=False,
         d_model=1000,
+        f_dim=2048,
+        w2_lhs_fused_swiglu=False,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertEqual(_tiles(w2_odd_d), (768, 1024, 1792))
 
@@ -487,9 +557,135 @@ class ResolveTilesTest(parameterized.TestCase):
         has_dw13_ps=True,
         has_dw2_ps=True,
         d_model=512,
+        f_dim=256,
+        w2_lhs_fused_swiglu=False,
+        vmem_capacity_bytes=vmem_64m,
     )
     self.assertIsNone(w13_none)
     self.assertEqual(_tiles(w2_small), (128, 256, 256))
+
+  def test_bf16_bwd_gather_resolve_tiles_and_supports(self):
+    vmem_64m_limit = int(64 * 1024**2 * 0.98)
+    vmem_128m_limit = int(128 * 1024**2 * 0.98)
+
+    # DeepSeek-V3 and Qwen3.8 resolve to default 256-row tiles at 64 MiB.
+    dsv3 = bf16_bwd_gather.resolve_bf16_dgrad_tiles(
+        16384, 2048, 7168, vmem_limit_bytes=vmem_64m_limit
+    )
+    self.assertEqual(dsv3, bf16_bwd_gather.DEFAULT_BF16_DGRAD_TILES)
+    self.assertTrue(
+        bf16_bwd_gather.supports_bf16_bwd_gather(
+            16384, 2048, 8192, vmem_limit_bytes=vmem_64m_limit
+        )
+    )
+
+    # Generic non-DeepSeek widths: small D=256/512 and arbitrary D%1024==0.
+    for size_m, size_f, size_d, exp_tk, exp_tn in (
+        (256, 128, 256, 256, 128),
+        (256, 256, 512, 512, 256),
+        (128, 1536, 3072, 1024, 512),
+        (256, 1024, 5120, 1024, 1024),
+    ):
+      res = bf16_bwd_gather.resolve_bf16_dgrad_tiles(
+          size_m, size_f, size_d, vmem_limit_bytes=vmem_64m_limit
+      )
+      self.assertIsNotNone(res, msg=(size_m, size_f, size_d))
+      self.assertEqual((res.tile_k, res.tile_n), (exp_tk, exp_tn))
+
+    # Unsupported alignment (M%32!=0, F%128!=0, relayout-invalid D=768/1536).
+    for bad in (
+        (0, 256, 1024),
+        (48, 256, 1024),
+        (256, 64, 1024),
+        (256, 256, 768),
+        (256, 256, 1536),
+    ):
+      self.assertFalse(
+          bf16_bwd_gather.supports_bf16_bwd_gather(
+              *bad, vmem_limit_bytes=vmem_64m_limit
+          ),
+          msg=bad,
+      )
+
+    # VMEM auto-halving: F=3072, D=7168 (42 MiB w_buf) overflows at tile_rows=256
+    # (70.5 MiB) but fits cleanly by auto-halving tile_rows -> 128 (56.25 MiB).
+    mid = bf16_bwd_gather.resolve_bf16_dgrad_tiles(
+        4096, 3072, 7168, vmem_limit_bytes=vmem_64m_limit
+    )
+    self.assertIsNotNone(mid)
+    self.assertEqual(mid.tile_rows, 128)
+    self.assertLessEqual(
+        bf16_bwd_gather.estimate_bf16_dgrad_vmem_bytes(3072, 7168, mid),
+        vmem_64m_limit,
+    )
+
+    # Oversized w_buf (F=4096, D=8192 -> 64 MiB w_buf alone): rejected at 64 MiB,
+    # accepted at 128 MiB.
+    self.assertFalse(
+        bf16_bwd_gather.supports_bf16_bwd_gather(
+            4096, 4096, 8192, vmem_limit_bytes=vmem_64m_limit
+        )
+    )
+    big = bf16_bwd_gather.resolve_bf16_dgrad_tiles(
+        4096, 4096, 8192, vmem_limit_bytes=vmem_128m_limit
+    )
+    self.assertIsNotNone(big)
+    self.assertEqual(big.tile_rows, 256)
+
+  def test_grouped_experts_expert_hidden_dim(self):
+    native = TpuGroupedExperts.Config(
+        dim=256,
+        hidden_dim=128,
+        num_experts=4,
+        use_pallas_grouped_mm=True,
+        use_kernel_native_weight_layout=True,
+        use_gmm_v2=True,
+        use_fused_w13=True,
+    ).build()
+    self.assertEqual(native.expert_hidden_dim(), 128)
+    self.assertEqual(
+        native.expert_hidden_dim({"w2_EFD": native.w2_EFD}), 128
+    )
+    self.assertEqual(native.expert_hidden_dim({}), 128)
+
+    canonical = TpuGroupedExperts.Config(
+        dim=256,
+        hidden_dim=192,
+        num_experts=4,
+        use_pallas_grouped_mm=False,
+        use_kernel_native_weight_layout=False,
+    ).build()
+    self.assertEqual(canonical.expert_hidden_dim(), 192)
+    self.assertEqual(
+        canonical.expert_hidden_dim({"w2_EDF": canonical.w2_EDF}), 192
+    )
+    self.assertEqual(canonical.expert_hidden_dim({}), 192)
+
+  def test_routed_experts_warns_once_on_fused_bwd_gather_fallback(self):
+    routed = TpuRoutedExperts.Config(
+        inner_experts=TpuGroupedExperts.Config(
+            dim=256,
+            hidden_dim=64,
+            num_experts=4,
+            use_pallas_grouped_mm=True,
+            use_gmm_v2=True,
+        ),
+        token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+            num_experts=4,
+            top_k=2,
+        ),
+        scale_before_down_proj=True,
+        roe_bf16_fused_bwd_gather=True,
+    ).build()
+    with self.assertLogs(
+        "torchtitan.experiments.tpu.components.token_dispatcher",
+        level="WARNING",
+    ) as cm:
+      self.assertFalse(routed._supports_fused_bwd_gather_or_warn(256, 64, 256))
+      # Second call with the same unsupported shape does not repeat warning.
+      self.assertFalse(routed._supports_fused_bwd_gather_or_warn(256, 64, 256))
+    self.assertLen(cm.output, 1)
+    self.assertIn("falling back to unfused gmm_v2 backward", cm.output[0])
 
 
 if __name__ == "__main__":

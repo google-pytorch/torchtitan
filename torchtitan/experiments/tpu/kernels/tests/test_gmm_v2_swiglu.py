@@ -1785,6 +1785,121 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
       torch.testing.assert_close(g.float(), r_s.float(), rtol=2e-2, atol=2e-2)
       torch.testing.assert_close(g.float(), r_e.float(), rtol=3e-2, atol=3e-2)
 
+  @parameterized.named_parameters(
+      (
+          "deepseek_v3_fused_bwd_gather",
+          7168,
+          2048,
+          True,
+          GmmV2SwigluTilings(
+              w13_fwd=(512, 7168, 512, 2),
+              w13_remat=(512, 7168, 1024, 2),
+              w2_fwd=(768, 2048, 3584, 2),
+              w2_dgrad=(512, 1792, 2048, 3),
+              w13_dgrad=(512, 4096, 1792, 3),
+              tgmm_w13=(768, 1024, 4096),
+              tgmm_w2=(768, 1024, 3584),
+          ),
+      ),
+      ("qwen35_unfused_bwd", 4096, 1024, False, None),
+  )
+  def test_chunked_combine_mlp_production_fp32_overflow_vmem_compile(
+      self, d_model, f_dim, use_fused_bwd_gather, tilings
+  ):
+    """Production D/F shapes compile & run FP32 chunk-0 + overflow tail on TPU7x."""
+    self._require_tpu()
+    device = self.accelerator_device
+    from torchtitan.experiments.tpu.kernels.gmm_v2_swiglu import (
+        gmm_v2_swiglu_chunked_combine_mlp,
+    )
+    from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (
+        roe_compute_routing_with_overflow_scores,
+    )
+
+    torch.manual_seed(11)
+    num_local = 2
+    g_tokens, top_k = 768, 2
+    cap_ov, tail_cap = 1024, 768  # 1536 routes -> chunk 0 (1024) + 1 tail window
+    x_all_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+    scores_flat = (
+        torch.softmax(torch.randn(g_tokens, top_k), dim=-1).reshape(-1).to(device)
+    )
+    ids_flat = (
+        torch.tensor([0, 1], dtype=torch.int32)
+        .repeat(g_tokens)
+        .to(device)
+    )
+    ep_rank_t = torch.tensor([0], dtype=torch.int32, device=device)
+    w13 = (
+        torch.randn(num_local, d_model, 2 * f_dim, dtype=torch.bfloat16) * 0.05
+    ).to(device).requires_grad_(True)
+    w2 = (
+        torch.randn(num_local, f_dim, d_model, dtype=torch.bfloat16) * 0.05
+    ).to(device).requires_grad_(True)
+    grad_out_3d = (
+        torch.randn(g_tokens, d_model // 128, 128, dtype=torch.bfloat16) * 0.1
+    ).to(device)
+
+    (
+        gs_0,
+        tok_cap,
+        slot_cap,
+        sc2,
+        src_rows,
+        tokens,
+        blocks,
+        slot_order_M,
+        unclamped_gs,
+        ov_sc2,
+        ws_cap,
+        scores_sorted_M,
+    ) = roe_compute_routing_with_overflow_scores(
+        ids_flat,
+        ep_rank_t,
+        scores_flat,
+        num_experts=num_local,
+        ep_size=1,
+        top_k=top_k,
+        num_out_tokens=g_tokens,
+        cap=cap_ov,
+        reduce_block_size=64,
+    )
+    x_in = x_all_3d.detach().clone().requires_grad_(True)
+    s_in = scores_flat.detach().clone().requires_grad_(True)
+    out = gmm_v2_swiglu_chunked_combine_mlp(
+        x_in,
+        s_in,
+        w13,
+        w2,
+        local_group_sizes_e=gs_0,
+        token_ids_sorted_cap=tok_cap,
+        window_slot_order_cap=slot_cap,
+        start_count_2=sc2,
+        src_rows=src_rows,
+        tokens=tokens,
+        blocks=blocks,
+        slot_order_M=slot_order_M,
+        unclamped_group_sizes_e=unclamped_gs,
+        overflow_start_count_2=ov_sc2,
+        cap=cap_ov,
+        num_out_tokens=g_tokens,
+        top_k=top_k,
+        gather_block_size=64,
+        reduce_block_size=64,
+        out_3d=True,
+        window_scores_cap=ws_cap,
+        scores_sorted_M=scores_sorted_M,
+        fp32_dw_acc=True,
+        use_fused_bwd_gather=use_fused_bwd_gather,
+        overflow_tail_cap=tail_cap,
+        tilings=tilings,
+    )
+    grads = torch.autograd.grad(out, (x_in, s_in, w13, w2), grad_out_3d)
+    for t in (out, *grads):
+      self.assertTrue(torch.isfinite(t).all().item())
+
 
 if __name__ == "__main__":
   absltest.main()

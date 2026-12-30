@@ -47,7 +47,7 @@ def _build_qkv(
   if bias:
     init["bias"] = nn.init.normal_
   wqkv = Linear.Config(
-      in_features=DIM,
+      in_features=full_w.shape[1],
       out_features=full_w.shape[0],
       bias=bias,
       param_init=init,
@@ -165,24 +165,27 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
     _assert_eq(dst_kv.wqkv_packed.weight.full_tensor(), full_qk)
 
   def test_dim0_and_mixed_sharding(self) -> None:
-    """Only dim-0 placements gather; other dims, bias, and mixed loads work."""
+    """Move plain dim-0 shards to dim 1; keep other layouts compatible."""
     full_w = self._full_w()
     s0, s1 = _StridedShard(0, split_factor=2), _StridedShard(1, split_factor=2)
-    for shape, in_p, exp_p in (
-        ((4,), (Shard(0),), (Replicate(),)),
-        ((2, 2), (Shard(0), Shard(1)), (Replicate(), Shard(1))),
-        ((2, 2), (s0, Shard(0)), (Replicate(), Replicate())),
-        ((2, 2), (s1, Shard(1)), (s1, Shard(1))),
+    for shape, cols, in_p, exp_p in (
+        ((4,), DIM, (Shard(0),), (Shard(1),)),
+        ((4,), 6, (Shard(0),), (Shard(1),)),
+        ((2, 2), DIM, (Replicate(), Shard(0)), (Replicate(), Shard(1))),
+        ((2, 2), DIM, (Shard(0), Shard(1)), (Replicate(), Shard(1))),
+        ((2, 2), DIM, (s0, Shard(0)), (Replicate(), Shard(1))),
+        ((2, 2), DIM, (s1, Shard(1)), (s1, Shard(1))),
     ):
-      with self.subTest(shape=shape, placements=in_p):
+      with self.subTest(shape=shape, cols=cols, placements=in_p):
+        w = full_w[:, :cols].contiguous()
         mesh = init_device_mesh("cpu", shape)
-        src = _build_qkv(full_w, mesh, in_p)
-        dst = _build_qkv(torch.zeros_like(full_w), mesh, in_p)
+        src = _build_qkv(w, mesh, in_p)
+        dst = _build_qkv(torch.zeros_like(w), mesh, in_p)
         sd = src.state_dict()
         self.assertEqual(sd["wqkv.weight"].placements, exp_p)
-        _assert_eq(sd["wqkv.weight"].full_tensor(), _interleaved(full_w))
+        _assert_eq(sd["wqkv.weight"].full_tensor(), _interleaved(w))
         dst.load_state_dict(sd)
-        _assert_eq(dst.wqkv_packed.weight.full_tensor(), full_w)
+        _assert_eq(dst.wqkv_packed.weight.full_tensor(), w)
 
     mesh1d = init_device_mesh("cpu", (4,))
     full_b = torch.arange(TOTAL_ROWS, dtype=torch.float32)
@@ -225,34 +228,61 @@ class TpuPackedQKVCheckpointDTensorTest(DTensorOpTestBase):
     dist.broadcast_object_list(box, src=0)
     tmpdir = box[0]
     try:
-      mesh, p = init_device_mesh("cpu", (2, 2)), (Replicate(), Shard(1))
-      full_w = self._full_w(offset=3.0)
-      sharded_dir = os.path.join(tmpdir, "sharded")
-      dcp.save(
-          {"model": ModelWrapper(_build_qkv(full_w, mesh, p))},
-          checkpoint_id=sharded_dir,
-      )
-      dist.barrier()
-      meta = dcp.FileSystemReader(sharded_dir).read_metadata()
-      cols = sorted(
-          int(c.sizes[1])
-          for c in meta.state_dict_metadata["model.wqkv.weight"].chunks
-      )
-      self.assertEqual(cols, [DIM // 2, DIM // 2])
+      for name, mesh_shape, p, rep_p, exp_cols in (
+          (
+              "dim1",
+              (2, 2),
+              (Replicate(), Shard(1)),
+              (Replicate(), Replicate()),
+              [DIM // 2, DIM // 2],
+          ),
+          (
+              "dim0",
+              (self.world_size,),
+              (Shard(0),),
+              (Replicate(),),
+              [DIM // self.world_size] * self.world_size,
+          ),
+      ):
+        mesh = init_device_mesh("cpu", mesh_shape)
+        full_w = self._full_w(offset=3.0)
+        src = _build_qkv(full_w, mesh, p)
+        wrapper = ModelWrapper(src)
+        cached = wrapper.cached_state_dict["wqkv.weight"]
+        self.assertEqual(cached.to_local().shape, (TOTAL_ROWS, exp_cols[0]))
+        with torch.no_grad():
+          src.wqkv_packed.weight.to_local().add_(1.0)
+        self.assertIs(wrapper.state_dict()["wqkv.weight"], cached)
+        expected_w = full_w + 1.0
 
-      legacy_dir = os.path.join(tmpdir, "legacy")
-      legacy_sd = {
-          k: distribute_tensor(v.clone(), mesh, (Replicate(), Replicate()))
-          for k, v in _slices(full_w).items()
-      }
-      dcp.save({"model": legacy_sd}, checkpoint_id=legacy_dir)
-      dist.barrier()
-      for ckpt_dir in (sharded_dir, legacy_dir):
-        with self.subTest(ckpt=os.path.basename(ckpt_dir)):
-          dst = _build_qkv(torch.zeros_like(full_w), mesh, p)
-          dcp.load({"model": ModelWrapper(dst)}, checkpoint_id=ckpt_dir)
-          self.assertEqual(dst.wqkv_packed.weight.placements, p)
-          _assert_eq(dst.wqkv_packed.weight.full_tensor(), full_w)
+        sharded_dir = os.path.join(tmpdir, f"{name}_sharded")
+        dcp.save({"model": wrapper}, checkpoint_id=sharded_dir)
+        dist.barrier()
+        meta = dcp.FileSystemReader(sharded_dir).read_metadata()
+        cols = sorted(
+            int(c.sizes[1])
+            for c in meta.state_dict_metadata["model.wqkv.weight"].chunks
+        )
+        self.assertEqual(cols, exp_cols)
+
+        legacy_dir = os.path.join(tmpdir, f"{name}_legacy")
+        legacy_sd = {
+            "wqkv.weight": distribute_tensor(
+                _interleaved(expected_w).clone(), mesh, rep_p
+            )
+        }
+        dcp.save({"model": legacy_sd}, checkpoint_id=legacy_dir)
+        dist.barrier()
+        for ckpt_dir in (sharded_dir, legacy_dir):
+          with self.subTest(case=name, ckpt=os.path.basename(ckpt_dir)):
+            dst = _build_qkv(torch.zeros_like(expected_w), mesh, p)
+            dcp.load({"model": ModelWrapper(dst)}, checkpoint_id=ckpt_dir)
+            self.assertEqual(dst.wqkv_packed.weight.placements, p)
+            _assert_eq(dst.wqkv_packed.weight.full_tensor(), expected_w)
+    except dcp.CheckpointException as exc:
+      # CheckpointException subclasses BaseException, which
+      # MultiThreadedTestCase._check_return_codes silently ignores.
+      raise RuntimeError(str(exc)) from exc
     finally:
       dist.barrier()
       if dist.get_rank() == 0:

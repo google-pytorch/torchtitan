@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor, Replicate
 import torch.nn.functional as F
 from torchtitan.config import derive
 from torchtitan.distributed.parallelism_context import ParallelismContext
+from torchtitan.experiments.tpu.utils import unshard_dim0_for_save
 from torchtitan.models.common.attention import QKVLinear
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.protocols.module import Module
@@ -81,8 +82,8 @@ def _packed_param_init(
 def _gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
   """Gather only a dim-0 shard, keeping placements on every other dim.
 
-  Hooks split/join on dim 0 only, so ranks slice/join their own shards instead
-  of holding, staging, and reloading the full packed weight on every rank.
+  Load hooks join on dim 0 only, so ranks keep shards on other dims instead
+  of reloading the full packed weight on every rank.
   """
   if not isinstance(tensor, DTensor):
     return tensor
@@ -226,11 +227,8 @@ class TpuPackedQKVLinear(Module):
       key = f"{prefix}wqkv_packed.{param}"
       if key not in state_dict:
         continue
-      # Q, K and V are row ranges (dim 0) of the packed weight. A rank that
-      # holds only a dim-0 shard cannot re-interleave them locally, so gather
-      # dim 0. Shards on other dims are kept, so each rank still saves only its
-      # part.
-      tensor = _gather_dim0(state_dict.pop(key))
+      # Re-interleaving requires all Q/K/V rows, but not all input columns.
+      tensor = unshard_dim0_for_save(state_dict.pop(key))
       tail = tensor.shape[1:]
       parts = [
           tensor[:q_end].reshape(

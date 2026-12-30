@@ -8,8 +8,7 @@ import logging
 
 import spmd_types as spmd
 import torch
-from torch.distributed.tensor import DTensor, Replicate, Shard
-from torch.distributed.tensor.placement_types import Placement
+from torch.distributed.tensor import DTensor, Replicate
 import torch.nn.functional as F
 import torch_remat as remat
 
@@ -17,6 +16,7 @@ from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.experiments.tpu.utils import unshard_dim0_for_save
 from torchtitan.models.common.decoder_sharding import (
     colwise_config,
     dense_activation_placement,
@@ -114,28 +114,6 @@ def _replicated(tensor: torch.Tensor) -> torch.Tensor:
         tensor.device_mesh, [Replicate()] * tensor.device_mesh.ndim
     )
   return tensor
-
-
-def _save_w13_placements(tensor: DTensor) -> tuple[Placement, ...]:
-  """Placements before ``unflatten(0, (2, -1))`` on save.
-
-  The checkpointer's ``ModelWrapper`` caches ``state_dict()`` entries for the
-  whole run, so a 2-D weight must not be replicated: move a dim-0 shard to
-  dim 1 (which becomes dim 2, the last dim, after ``unflatten``). If another
-  axis already shards dim 1, or for a non-``Shard`` dim-0 placement (e.g.
-  ``_StridedShard``), gather that axis instead. A 1-D bias is replicated.
-  """
-  if tensor.ndim < 2:
-    return (Replicate(),) * tensor.device_mesh.ndim
-  has_dim1 = any(getattr(p, "dim", None) == 1 for p in tensor.placements)
-  return tuple(
-      Shard(1)
-      if type(p) is Shard and p.dim == 0 and not has_dim1
-      else Replicate()
-      if getattr(p, "dim", None) == 0
-      else p
-      for p in tensor.placements
-  )
 
 
 def _gather_dims_01(tensor: torch.Tensor) -> torch.Tensor:
@@ -258,12 +236,9 @@ class TpuPackedFeedForward(TpuTwoProjFeedForward):
     for param_name in ("weight", "bias"):
       key = f"{prefix}w13.{param_name}"
       if key in state_dict:
-        tensor = state_dict[key]
-        if isinstance(tensor, DTensor):
-          tensor = tensor.redistribute(
-              tensor.device_mesh, _save_w13_placements(tensor)
-          )
-        state_dict[key] = tensor.unflatten(0, (2, -1))
+        state_dict[key] = unshard_dim0_for_save(state_dict[key]).unflatten(
+            0, (2, -1)
+        )
 
   @staticmethod
   def _flatten_w13_on_load(module, state_dict, prefix, *_args) -> None:

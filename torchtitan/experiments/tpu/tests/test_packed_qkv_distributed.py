@@ -11,7 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 import torch.multiprocessing as mp
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
 from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
@@ -41,6 +41,8 @@ def _test_simple_fsdp_checkpoint_roundtrip(
 
   fused_state = fused.state_dict()
   packed_state = packed.state_dict()
+  assert isinstance(packed_state["wqkv.weight"], DTensor)
+  assert packed_state["wqkv.weight"].placements == (Shard(1),)
   assert fused_state.keys() == packed_state.keys()
   for key in fused_state:
     torch.testing.assert_close(

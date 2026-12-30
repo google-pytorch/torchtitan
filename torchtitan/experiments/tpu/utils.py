@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING
 import torch
 from torch.distributed.algorithms._checkpoint import checkpoint_wrapper
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
 
@@ -21,6 +21,7 @@ __all__ = [
     "merge_into_fused_parameters",
     "ptd_checkpoint_wrapper_with_early_stop",
     "split_optimizers_by_mesh",
+    "unshard_dim0_for_save",
 ]
 
 
@@ -185,3 +186,32 @@ def merge_into_fused_parameters(
             if merge is not None:
                 merge(module, merged, prefix)
     return merged
+
+
+def unshard_dim0_for_save(tensor: torch.Tensor) -> torch.Tensor:
+    """Redistribute ``tensor`` off dim 0 while keeping weights sharded on dim 1.
+
+    ``ModelWrapper`` caches ``state_dict()`` entries for the lifetime of the
+    trainer, so save hooks that reshape or reorder dim 0 (such as packed QKV and
+    packed ``w13``) should not replicate a 2-D weight on every rank. For tensors
+    with ``ndim >= 2``, plain ``Shard(0)`` placements move to ``Shard(1)`` when
+    no mesh axis already shards dim 1, and any remaining dim-0 placement (such
+    as ``_StridedShard(0)``) is gathered. Tensors with ``ndim < 2`` (such as
+    biases) are replicated. Non-``DTensor`` inputs are returned unchanged.
+    """
+    if not isinstance(tensor, DTensor):
+        return tensor
+    if tensor.ndim < 2:
+        placements = (Replicate(),) * tensor.device_mesh.ndim
+    else:
+        has_dim1 = any(getattr(p, "dim", None) == 1 for p in tensor.placements)
+        placements = tuple(
+            # _StridedShard subclasses Shard, so require the exact type.
+            Shard(1)
+            if type(p) is Shard and p.dim == 0 and not has_dim1
+            else Replicate()
+            if getattr(p, "dim", None) == 0
+            else p
+            for p in tensor.placements
+        )
+    return tensor.redistribute(tensor.device_mesh, placements)

@@ -1036,6 +1036,21 @@ def construct_tpu_transform_passes(
                 ),
             )
         )
+    if config.compile.scan_backward_ep_prefetch:
+        from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_ep_prefetch import (
+            apply_scan_backward_ep_prefetch,
+        )
+
+        passes.append(
+            functools.partial(
+                apply_scan_backward_ep_prefetch,
+                min_bytes=config.compile.scan_backward_ep_prefetch_min_bytes,
+                max_gathers=config.compile.scan_backward_ep_prefetch_max_gathers,
+                fence_after_last_use=(
+                    config.compile.scan_backward_ep_prefetch_fence
+                ),
+            )
+        )
     return passes
 
 

@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""TPU top-k router: opt-in gather- and scatter-free top-k score selection."""
+"""TPU top-k router: opt-in sort-, gather-, and scatter-free top-k routing."""
 
 from dataclasses import dataclass
 
@@ -18,6 +18,28 @@ from torchtitan.models.common.moe import (
     TokenChoiceTopKRouter,
 )
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
+
+
+def _iterative_topk_indices(scores_TE: torch.Tensor, k: int) -> torch.Tensor:
+  """Exact top-k expert indices along dim=-1 via ``k`` VPU argmax+mask steps.
+
+  Each iteration finds the row-wise ``argmax`` on the VPU and masks the winning
+  column to ``-inf`` with a broadcast ``where`` (no ``sort`` or ``scatter``
+  HLOs). Produces descending top-k indices matching
+  ``torch.topk(..., dim=-1, sorted=True)`` with deterministic smallest-index
+  tie-breaking.
+  """
+  cols_1E = torch.arange(
+      scores_TE.shape[-1], device=scores_TE.device, dtype=torch.int32
+  ).unsqueeze(0)
+  masked_TE = scores_TE.detach()
+  indices = []
+  for step in range(k):
+    idx_T1 = masked_TE.argmax(dim=-1, keepdim=True).to(torch.int32)
+    indices.append(idx_T1)
+    if step + 1 < k:
+      masked_TE = torch.where(cols_1E == idx_T1, float("-inf"), masked_TE)
+  return torch.cat(indices, dim=-1).to(torch.int64)
 
 
 def _one_hot_select(scores_TE: torch.Tensor, idx_TK: torch.Tensor) -> torch.Tensor:
@@ -83,7 +105,7 @@ class _DistinctRowGather(torch.autograd.Function):
 
 
 class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
-  """``TokenChoiceTopKRouter`` with an opt-in VPU backward for its gather."""
+  """``TokenChoiceTopKRouter`` with opt-in VPU top-k and score gather."""
 
   @dataclass(kw_only=True, slots=True)
   class Config(TokenChoiceTopKRouter.Config):
@@ -95,11 +117,46 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     """Also select the forward top-k scores with one-hot masks on the VPU
     (``_one_hot_select``) instead of a ``gather``; values are identical.
     Implies ``vpu_gather_bwd``. Ignored off TPU."""
+    iterative_topk: bool = False
+    """Select the top-k expert indices via ``top_k`` VPU ``argmax`` + ``where``
+    iterations (``_iterative_topk_indices``) instead of ``torch.topk``'s
+    full-width ``sort`` HLO. Ignored off TPU."""
 
   def __init__(self, config: Config):
     super().__init__(config)
     self.vpu_gather_bwd = config.vpu_gather_bwd or config.vpu_gather_fwd
     self.vpu_gather_fwd = config.vpu_gather_fwd
+    self.iterative_topk = config.iterative_topk
+
+  def _should_use_iterative_topk(self, scores_TE: torch.Tensor) -> bool:
+    return self.iterative_topk and scores_TE.device.type == "tpu"
+
+  def _select_experts(
+      self,
+      scores_TE: torch.Tensor,
+      expert_bias_E: torch.Tensor | None = None,
+      **router_kwargs,
+  ) -> torch.Tensor:
+    if not self._should_use_iterative_topk(scores_TE):
+      return super()._select_experts(
+          scores_TE, expert_bias_E, **router_kwargs
+      )
+    scores_for_choice_TE = (
+        scores_TE if expert_bias_E is None else scores_TE + expert_bias_E
+    )
+    type_checking = spmd.is_type_checking()
+    if type_checking:
+      scores_type = (
+          spmd.get_local_type(scores_for_choice_TE),
+          spmd.get_partition_spec(scores_for_choice_TE),
+      )
+    with spmd.no_typecheck():
+      topk_expert_ids_TK = _iterative_topk_indices(
+          scores_for_choice_TE, self.top_k
+      )
+    if type_checking and not spmd.has_local_type(topk_expert_ids_TK):
+      spmd.assert_type(topk_expert_ids_TK, *scores_type)
+    return topk_expert_ids_TK
 
   def _gather_topk_scores(
       self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor
@@ -121,11 +178,12 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     return topk_scores_TK
 
 
-class TpuDeepSeekV3Router(TpuTokenChoiceTopKRouter, DeepSeekV3Router):
-  """``DeepSeekV3Router`` with ``TpuTokenChoiceTopKRouter``'s top-k gather.
+class TpuDeepSeekV3Router(DeepSeekV3Router, TpuTokenChoiceTopKRouter):
+  """``DeepSeekV3Router`` with ``TpuTokenChoiceTopKRouter``'s TPU hooks.
 
-  The MRO keeps DeepSeek-V3's group-limited ``_select_experts`` and takes the
-  TPU ``_gather_topk_scores``.
+  The MRO keeps DeepSeek-V3's group-limited ``_select_experts`` (which
+  delegates to ``TpuTokenChoiceTopKRouter._select_experts`` when
+  ``num_expert_groups is None``) and takes the TPU ``_gather_topk_scores``.
   """
 
   @dataclass(kw_only=True, slots=True)
@@ -134,10 +192,11 @@ class TpuDeepSeekV3Router(TpuTokenChoiceTopKRouter, DeepSeekV3Router):
     # bases that both add fields cannot be combined.
     vpu_gather_bwd: bool = False
     vpu_gather_fwd: bool = False
+    iterative_topk: bool = False
 
 
 class TpuRoundRobinTokenChoiceTopKRouter(
-    TpuTokenChoiceTopKRouter, RoundRobinTokenChoiceTopKRouter
+    RoundRobinTokenChoiceTopKRouter, TpuTokenChoiceTopKRouter
 ):
   """``RoundRobinTokenChoiceTopKRouter`` with ``TpuTokenChoiceTopKRouter``'s gather.
 

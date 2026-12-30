@@ -271,6 +271,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
         "--config=deepseek_v3_671b_proxy_scan_4x4x4",
         "--parallelism.expert_parallel_degree=8",
         "--tpu_config.ep_router_vpu_gather=True",
+        "--tpu_config.ep_router_iterative_topk=True",
         "--compile.no-compile_grad_norm",
     ])
     config.model.update_from_config(config=config, **_BATCH_KWARGS)
@@ -289,6 +290,7 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
           type(router), TpuDiscardedTokenCounterTpuDeepSeekV3Router.Config
       )
       self.assertTrue(router.vpu_gather_fwd)
+      self.assertTrue(router.iterative_topk)
       self.assertIsNotNone(router.num_expert_groups)
 
 

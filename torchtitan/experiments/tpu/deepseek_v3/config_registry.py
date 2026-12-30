@@ -903,6 +903,61 @@ def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048() -> (
   return config
 
 
+def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Turns on the scan and SparseCore levers measured on the BF16 EP16 recipe.
+
+  - SparseCore pins: EP token all-gathers on SC0; expert-FSDP and dense weight
+    all-gathers and the expert weight-gradient reduce-scatters on SC1, with
+    row-major layouts at the call boundary. Other reduce-scatters stay unpinned.
+  - The expert and attention ``wo`` weight-gradient reduce-scatters run one
+    backward scan step late (``scan_deferred_grad_reduce``).
+  - Each layer's weights are gathered one scan step early, forward and backward.
+  - The MoE pipeline's recomputed forward ties are dropped from the backward body.
+  - The two microbatches' weight gradients are summed in FP32 inside the scan
+    (``scan_fuse_fp32_grad_accum``).
+  """
+  config.compile.dual_sc_collectives = DualSparseCoreConfig(
+      enabled=True,
+      pin_ops=("ag", "efsdp_rs"),
+      ep_group_size=16,
+      # The default sizes plus 512: the dense weights shard over all 512
+      # ranks, and their gathers left on SC0 delay the EP token gathers.
+      fsdp_group_sizes=(8, 32, 64, 128, 512),
+      only_bf16=False,
+      # Below 4 MiB the router weight's 512-way gather (3.5 MiB) is also
+      # pinned, and the SparseCore compile fails on it (libtpu 0.0.51 and
+      # 0.0.55; the cause inside the compiler is not known).
+      min_bytes=4 * 1024**2,
+      layout_pin="outer",
+  )
+  config.compile.scan_deferred_grad_reduce = (
+      "moe.routed_experts.inner_experts.w1_EDF",
+      "moe.routed_experts.inner_experts.w2_EFD",
+      "moe.routed_experts.inner_experts.w3_EDF",
+      "attention.wo.weight",
+  )
+  config.compile.scan_backward_weight_prefetch = True
+  config.compile.scan_forward_weight_prefetch = True
+  config.compile.scan_backward_drop_pipeline_ties = True
+  config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  config.compile.scan_fuse_fp32_grad_accum = True
+  return config
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs1024() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._bf16_gbs1024`` (2 sequences per rank) with the scan and SC levers."""
+  return _with_bf16_levers(deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024())
+
+
+def deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs2048() -> (
+    TpuGraphTrainer.Config
+):
+  """``..._bf16_gbs2048`` (4 sequences per rank) with the scan and SC levers."""
+  return _with_bf16_levers(deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_gbs2048())
+
+
 def graph_trainer_deepseek_v3_debugmodel_tokamax_no_aux_loss() -> (
     TpuGraphTrainer.Config
 ):

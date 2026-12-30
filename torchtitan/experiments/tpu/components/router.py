@@ -13,6 +13,10 @@ import torch
 
 from torchtitan.config import derive
 from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.experiments.tpu.components.remat_regions import (
+    annotate_region,
+    MOE_ROUTING,
+)
 from torchtitan.models.common.moe import (
     RoundRobinTokenChoiceTopKRouter,
     TokenChoiceTopKRouter,
@@ -100,6 +104,17 @@ class TpuTokenChoiceTopKRouter(TokenChoiceTopKRouter):
     super().__init__(config)
     self.vpu_gather_bwd = config.vpu_gather_bwd or config.vpu_gather_fwd
     self.vpu_gather_fwd = config.vpu_gather_fwd
+
+  def _select_experts(
+      self,
+      scores_TE: torch.Tensor,
+      expert_bias_E: torch.Tensor | None = None,
+      **router_kwargs,
+  ) -> torch.Tensor:
+    with annotate_region(MOE_ROUTING):
+      return super()._select_experts(
+          scores_TE, expert_bias_E, **router_kwargs
+      )
 
   def _gather_topk_scores(
       self, scores_TE: torch.Tensor, topk_expert_ids_TK: torch.Tensor

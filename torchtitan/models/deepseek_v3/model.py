@@ -10,18 +10,28 @@ from dataclasses import dataclass, field
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName
 from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.experiments.tpu.components.remat_regions import (
+    ATTENTION_QKV_A,
+    ATTENTION_WO,
+    annotate_region,
+)
 from torchtitan.models.common.attention import (
     AttentionMasksType,
     BaseAttention,
     FlexInnerAttention,
 )
 from torchtitan.models.common.decoder import TransformerBlock
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    RowParallelLinear,
+)
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import RoPE
 from torchtitan.models.deepseek_v3.mtp import MTPDecoder
@@ -129,7 +139,23 @@ class Attention(BaseAttention):
         if self.q_lora_rank == 0:
             q = self.wq(x)
         else:
-            q = self.wq_a(x)
+            wq_a_fwd = type(self.wq_a).forward
+            if (
+                isinstance(self.wq_a, torch.nn.Linear)
+                and getattr(self.wq_a, "num_linears", 1) == 1
+                and (
+                    wq_a_fwd is torch.nn.Linear.forward
+                    or (
+                        wq_a_fwd in (Linear.forward, ColumnParallelLinear.forward)
+                        and type(self.wq_a)._linear is Linear._linear
+                    )
+                )
+            ):
+                wqa_w, wqa_b = self.wq_a.weight, self.wq_a.bias
+                with annotate_region(ATTENTION_QKV_A):
+                    q = F.linear(x, wqa_w, wqa_b)
+            else:
+                q = self.wq_a(x)
             q = self.wq_b(self.q_norm(q))
 
         # TODO(pianpwk): same QKV:S(1) unflatten case handled by even sharding
@@ -147,7 +173,23 @@ class Attention(BaseAttention):
         )
 
         # Key-value projection
-        kv = self.wkv_a(x)
+        wkv_a_fwd = type(self.wkv_a).forward
+        if (
+            isinstance(self.wkv_a, torch.nn.Linear)
+            and getattr(self.wkv_a, "num_linears", 1) == 1
+            and (
+                wkv_a_fwd is torch.nn.Linear.forward
+                or (
+                    wkv_a_fwd in (Linear.forward, ColumnParallelLinear.forward)
+                    and type(self.wkv_a)._linear is Linear._linear
+                )
+            )
+        ):
+            wkva_w, wkva_b = self.wkv_a.weight, self.wkv_a.bias
+            with annotate_region(ATTENTION_QKV_A):
+                kv = F.linear(x, wkva_w, wkva_b)
+        else:
+            kv = self.wkv_a(x)
         kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
 
         q_pe, k_pe = self.rope(q_pe, k_pe.unsqueeze(1), positions)
@@ -176,6 +218,38 @@ class Attention(BaseAttention):
             positions=positions, segment_ids=segment_ids,
         ).contiguous()
         output = output.view(num_tokens, -1)
+        wo_fwd = type(self.wo).forward
+        if (
+            isinstance(self.wo, torch.nn.Linear)
+            and getattr(self.wo, "num_linears", 1) == 1
+            and (
+                wo_fwd is torch.nn.Linear.forward
+                or (
+                    wo_fwd in (Linear.forward, RowParallelLinear.forward)
+                    and type(self.wo)._linear is Linear._linear
+                )
+            )
+        ):
+            tp_group = (
+                spmd_mesh_group(MeshAxisName.TP)
+                if isinstance(self.wo, RowParallelLinear)
+                else None
+            )
+            if tp_group is None:
+                weight, bias = self.wo.weight, self.wo.bias
+                with annotate_region(ATTENTION_WO):
+                    return F.linear(output, weight, bias)
+            if self.wo.bias is None:
+                weight = self.wo.weight
+                with annotate_region(ATTENTION_WO):
+                    out = F.linear(output, weight, None)
+                    return spmd.redistribute(
+                        out,
+                        tp_group,
+                        src=spmd.P,
+                        dst=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+                        backward_options={"op_dtype": out.dtype},
+                    )
         return self.wo(output)
 
 

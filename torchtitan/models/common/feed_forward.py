@@ -6,11 +6,25 @@
 
 from dataclasses import dataclass, field
 
+import spmd_types as spmd
 import torch
+from torch.distributed.tensor import DTensor
+import torch.nn.functional as F
 import torch_remat as remat
 
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.experiments.tpu.components.remat_regions import (
+    FEED_FORWARD_W13,
+    MOE_SHARED_EXPERTS_W13,
+    annotate_region,
+)
 from torchtitan.models.common.activation import BinaryActivationFn, SwiGLU
-from torchtitan.models.common.linear import Linear
+from torchtitan.models.common.linear import (
+    ColumnParallelLinear,
+    Linear,
+    SharedExpertRowParallelLinear,
+)
 from torchtitan.protocols.module import Module
 
 # Shape suffix legend:
@@ -58,13 +72,61 @@ class FeedForward(Module):
         self.w13 = config.w13.build()
         self.w2 = config.w2.build()
         self.activation_fn = config.activation_fn.build()
+        self._w13_remat_region = (
+            MOE_SHARED_EXPERTS_W13
+            if isinstance(self.w2, SharedExpertRowParallelLinear)
+            else FEED_FORWARD_W13
+        )
+
+    def _run_w13_annotated(self, x: torch.Tensor) -> torch.Tensor | None:
+        w13_fwd = type(self.w13).forward
+        if not (
+            isinstance(self.w13, torch.nn.Linear)
+            and (
+                w13_fwd is torch.nn.Linear.forward
+                or (
+                    w13_fwd in (Linear.forward, ColumnParallelLinear.forward)
+                    and type(self.w13)._linear is Linear._linear
+                )
+            )
+        ):
+            return None
+        raw_weight, raw_bias = self.w13.weight, self.w13.bias
+        if isinstance(raw_weight, DTensor):
+            return None
+        tp_group = (
+            spmd_mesh_group(MeshAxisName.TP)
+            if isinstance(self.w13, ColumnParallelLinear)
+            else None
+        )
+        x_in = (
+            spmd.redistribute(
+                x,
+                tp_group,
+                src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
+                dst=spmd.R,
+                backward_options={"op_dtype": x.dtype},
+            )
+            if tp_group is not None
+            else x
+        )
+        weight_2d = raw_weight.flatten(0, -2)
+        bias_1d = None if raw_bias is None else raw_bias.flatten()
+        region = getattr(self, "_w13_remat_region", FEED_FORWARD_W13)
+        with annotate_region(region):
+            out_2d = F.linear(x_in, weight_2d, bias_1d)
+        if getattr(self.w13, "num_linears", 1) == 1:
+            return out_2d
+        return out_2d.unflatten(-1, raw_weight.shape[:-1])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up_T2F = remat.region(
-            self.w13,
-            self.remat_region_name("w13"),
-            recompute=self.remat_should_recompute("w13"),
-        )(x)
+        gate_up_T2F = self._run_w13_annotated(x)
+        if gate_up_T2F is None:
+            gate_up_T2F = remat.region(
+                self.w13,
+                self.remat_region_name("w13"),
+                recompute=self.remat_should_recompute("w13"),
+            )(x)
         gate_TF, up_TF = gate_up_T2F.unbind(-2)
         remat.recompute_needs_tensor(gate_TF, up_TF)
         out_TD = remat.region(

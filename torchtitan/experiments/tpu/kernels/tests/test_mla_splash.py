@@ -351,10 +351,67 @@ class MlaSplashTest(parameterized.TestCase):
       # heads, over the 57.6 MiB limit) drops to 8 heads.
       self.assertEqual(mla_splash._rope_blocks(4096, 128, 64, 2), (1024, 16))
       self.assertEqual(mla_splash._rope_blocks(4096, 128, 64, 4), (1024, 8))
+      self.assertEqual(mla_splash._delta_blocks(4096, 128, 2), (1024, 16))
+      self.assertEqual(mla_splash._delta_blocks(4096, 128, 4), (1024, 16))
     # S not a multiple of 1024; H not a multiple of 4; Dr = 128 allows 1 head.
     self.assertEqual(mla_splash.forward_tiles(1536, 128, 64), (512, 512, 4))
     self.assertEqual(mla_splash.forward_tiles(4096, 6, 64), (1024, 1024, 2))
     self.assertEqual(mla_splash.forward_tiles(4096, 3, 128), (1024, 1024, 1))
+
+  @parameterized.parameters(
+      (2, 512, 4, jnp.float32),
+      (2, 512, 4, jnp.bfloat16),
+      (2, 512, 3, jnp.bfloat16),
+      (1, 1024, 16, jnp.float32),
+      (1, 1024, 16, jnp.bfloat16),
+  )
+  def test_delta_packed_parity_and_tpu_lowering(self, b, s, h, dtype):
+    k0, k1 = jax.random.split(jax.random.PRNGKey(17))
+    o = jax.random.normal(k0, (b, s, h * 128), dtype)
+    do = jax.random.normal(k1, (b, s, h * 128), dtype)
+    got = mla_splash._delta_packed(o, do, interpret=True)
+    ref = jnp.swapaxes(
+        jnp.sum(
+            do.reshape(b, s, h, 128).astype(jnp.float32)
+            * o.reshape(b, s, h, 128).astype(jnp.float32),
+            axis=-1,
+        ),
+        1,
+        2,
+    )[:, :, None, :]
+    self.assertEqual(got.dtype, jnp.float32)
+    self.assertEqual(got.shape, (b, h, 1, s))
+    atol = 0.0 if dtype == jnp.bfloat16 else 1e-5
+    np.testing.assert_allclose(got, ref, rtol=0, atol=atol)
+
+  def test_mla_splash_bwd_tpu_export_uses_pallas_delta(self):
+    from jax import export as jax_export
+
+    b, s, h, dr = 1, 4096, 128, 64
+    q_s = jax.ShapeDtypeStruct((b, s, h * (128 + dr)), jnp.bfloat16)
+    kv_s = jax.ShapeDtypeStruct((b, s, h * 256), jnp.bfloat16)
+    kpe_s = jax.ShapeDtypeStruct((b, s, dr), jnp.bfloat16)
+    cs_s = jax.ShapeDtypeStruct((b, s, dr), jnp.float32)
+    seg_s = jax.ShapeDtypeStruct((b, s), jnp.int32)
+    o_s = jax.ShapeDtypeStruct((b, s, h * 128), jnp.bfloat16)
+    lse_s = jax.ShapeDtypeStruct((b, h, 1, s), jnp.float32)
+
+    @jax.jit
+    def bwd_fn(q, kv, k_pe, cos, sin, seg, o, lse, do):
+      return mla_splash.mla_splash_bwd(
+          q, kv, k_pe, cos, sin, seg, o, lse, do,
+          scale=1.0 / math.sqrt(128 + dr),
+          block_q=1024, block_kv=512, heads_per_step=4, split=False,
+          interpret=False,
+      )
+
+    exp = jax_export.export(bwd_fn, platforms=("tpu",))(
+        q_s, kv_s, kpe_s, cs_s, cs_s, seg_s, o_s, lse_s, o_s
+    )
+    mlir_txt = exp.mlir_module()
+    self.assertIn("mla_delta_d", mlir_txt)
+    self.assertNotIn("tensor<1x4096x128x128xf32>", mlir_txt)
+    self.assertNotIn("tensor<4096x128x128xf32>", mlir_txt)
 
   def test_rejects_unsupported_shapes(self):
     q, kv, k_pe, cos, sin, seg, _ = _inputs(((512,), (512,)), jnp.float32)

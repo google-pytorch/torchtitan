@@ -10,7 +10,6 @@ import datetime
 import enum
 import logging
 import os
-import time
 from typing import Any, Callable, Iterator, Optional
 
 import torch.distributed as dist
@@ -33,6 +32,7 @@ EVAL_BADPUT = "eval"
 
 _recorder: Any = None
 _job_name: str = ""
+_flush_timeout_seconds: float = GoodputConfig.flush_timeout_seconds
 _preparation_open: bool = False
 _warned_unknown_rank: bool = False
 _warned_missing_checkpoint_api: bool = False
@@ -106,9 +106,11 @@ def initialize(config: GoodputConfig) -> None:
   Args:
     config: The `--goodput.*` options.
   """
-  global _recorder, _job_name, _preparation_open, _warned_missing_checkpoint_api
+  global _recorder, _job_name, _flush_timeout_seconds, _preparation_open
+  global _warned_missing_checkpoint_api
   _recorder = None
   _job_name = ""
+  _flush_timeout_seconds = config.flush_timeout_seconds
   _preparation_open = False
   _warned_missing_checkpoint_api = False
   if not (config.enable_goodput_recording or config.enable_goodput_monitoring):
@@ -142,11 +144,14 @@ def enabled() -> bool:
 
 
 def shutdown() -> None:
-  """Flushes buffered events and drops the global recorder."""
+  """Flushes buffered events and drops the global recorder.
+
+  The flush waits at most `--goodput.flush-timeout-seconds`.
+  """
   global _recorder, _preparation_open, _warned_missing_checkpoint_api
   if _recorder is not None:
     try:
-      _recorder.flush()
+      _recorder.flush(timeout_s=_flush_timeout_seconds)
     except Exception as e:  # pylint: disable=broad-exception-caught
       logger.warning("Goodput: flush failed: %s", e)
   _recorder = None
@@ -449,8 +454,9 @@ def maybe_monitor_goodput(
 
   Starts the cumulative uploader (with badput breakdown and step time
   deviation) and, if enabled, the rolling-window uploader. On exit each is
-  stopped, which does a final flush. Failures to start or stop are logged and
-  swallowed; exceptions from the block propagate. A no-op unless
+  stopped, which does a final flush bounded by
+  `--goodput.final-flush-timeout-seconds`. Failures to start or stop are
+  logged and swallowed; exceptions from the block propagate. A no-op unless
   `--goodput.enable-goodput-monitoring` is set.
 
   Args:
@@ -478,14 +484,7 @@ def maybe_monitor_goodput(
     monitor = None
   try:
     with _maybe_monitor_rolling_window(monitor, config):
-      try:
-        yield
-      finally:
-        if monitor is not None and config.final_flush_delay_seconds > 0:
-          # Opt-in (see GoodputConfig.final_flush_delay_seconds). The recorder
-          # was flushed just before this (see train.py); give Cloud Logging
-          # time to make the last entries readable.
-          time.sleep(config.final_flush_delay_seconds)
+      yield
   finally:
     if monitor is not None:
       try:
@@ -524,6 +523,9 @@ def _construct_monitor(config: GoodputConfig, default_tensorboard_dir: str):
       include_badput_breakdown=True,
       configured_ideal_step_time=config.configured_ideal_step_time,
       gcp_options=gcp_options,
+      final_flush_timeout_seconds=config.final_flush_timeout_seconds,
+      wait_for_job_end_seconds=config.wait_for_job_end_seconds,
+      min_step_time=config.min_step_time,
   )
 
 

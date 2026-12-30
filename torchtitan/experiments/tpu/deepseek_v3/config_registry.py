@@ -2417,3 +2417,48 @@ def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_bshare8_bf16() -> (
       cp_degree=8,
       index_share_block_size=8,
   )
+
+
+def deepseek_v32_671b_l5_scan_ep16_4x8x8_128k_cp8_absorbed_bf16() -> (
+    TpuGraphTrainer.Config
+):
+  """5L (1 dense + 4 MoE) depth proxy of ``..._128k_cp8_absorbed_bf16`` on the same 4x8x8 mesh."""
+  return _with_v32_absorbed_ep_scan_bf16_stack(
+      num_ranks=512,
+      seqs_per_dp_rank=1,
+      seq_len=131072,
+      ep_degree=16,
+      cp_degree=8,
+      num_dense_layers=1,
+      num_moe_layers=4,
+      index_share_block_size=1,
+      cp_headtail_stripes=8,
+  )
+
+
+def deepseek_v32_671b_l5_scan_ep16_4x8x8_bf16_gbs1024() -> (
+    TpuGraphTrainer.Config
+):
+  """5L (1 dense + 4 MoE) depth proxy of ``deepseek_v32_671b_fsdp_scan_ep16_4x8x8_bf16_gbs1024``."""
+  cfg = _make_v32_bf16_ep_scan_base(
+      num_ranks=512,
+      seqs_per_dp_rank=2,
+      num_dense_layers=1,
+      num_moe_layers=4,
+      ep_degree=16,
+      balance_attention_window=256,
+  )
+  _add_v32_pallas_short_ctx(
+      cfg,
+      seq_len=4096,
+      enable_kl=True,
+      use_pallas_kl_bwd=True,
+      use_pallas_mask_bits_indexer=True,
+      save_output_fp8=False,
+      fused_output_quant=False,
+  )
+  cfg.compile.save_regions = (
+      ATTENTION_INDEXER_MASK,
+      ATTENTION_INNER_ATTENTION,
+  )
+  return cfg

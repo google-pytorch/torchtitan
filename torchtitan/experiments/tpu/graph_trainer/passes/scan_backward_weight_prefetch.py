@@ -65,6 +65,15 @@ _SCAN = torch.ops.higher_order.scan
 # (`torch_tpu._internal.compile.scan`); it must not leak onto outer-graph nodes.
 _SCAN_REVERSE_ANNOTATION = "torch_tpu_scan_reverse"
 
+SCAN_BACKWARD_WEIGHT_PREFETCH_MODES = (
+    "all",
+    "bucketed",
+    "plast",
+    "plast_dense",
+    "plast_experts",
+    "plast_w13",
+)
+
 
 def _is_reverse_by_index_scan(node: fx.Node) -> bool:
     """A backward scan in ``scan_backward_patch``'s form: xs = one int64 index."""
@@ -102,12 +111,12 @@ def is_gathered_tensor(node: fx.Node) -> bool:
     )
 
 
-# What a weight gather does to a parameter row on its way to the collective
-# (`scan_fsdp.gather_slice`: pick the row, cast to the compute dtype, fold rows,
-# gather). Anything else in the chain is compute and stays in the body.
-_GATHER_CHAIN_OPS = frozenset({
+# Pure single-input view/cast/slice ops that can wrap a step-input parameter
+# stack in the outer graph (see `is_step_input`).
+_STEP_INPUT_VIEW_OPS = frozenset({
     "aten::index_select",
     "aten::squeeze",
+    "aten::unsqueeze",
     "aten::view",
     "aten::reshape",
     "aten::_unsafe_view",
@@ -121,6 +130,17 @@ _GATHER_CHAIN_OPS = frozenset({
     "aten::permute",
     "aten::slice",
     "aten::select",
+})
+
+# What a weight gather does to a parameter row on its way to the collective
+# (`scan_fsdp.gather_slice`: pick the row, cast to the compute dtype, fold rows,
+# gather; plus `bucket_all_gathers` padding and concatenation when small weight
+# gathers are bucketed). Anything else in the chain is compute and stays in the
+# body.
+_GATHER_CHAIN_OPS = _STEP_INPUT_VIEW_OPS | frozenset({
+    "aten::constant_pad_nd",
+    "aten::new_zeros",
+    "aten::cat",
     "_c10d_functional::all_gather_into_tensor",
     "_c10d_functional::wait_tensor",
     "tpu::_all_gather_dim",
@@ -198,7 +218,13 @@ def is_step_input(node: fx.Node) -> bool:
     saved activations; gathering those early would move compute, not a
     parameter gather.
     """
-    while node.op == "call_function" and _is_gather_chain_op(node):
+    while (
+        node.op == "call_function"
+        and isinstance(node.target, torch._ops.OpOverload)
+        and node.target._schema.name in _STEP_INPUT_VIEW_OPS
+        and node.args
+        and isinstance(node.args[0], fx.Node)
+    ):
         node = node.args[0]
     return node.op == "placeholder"
 
@@ -223,6 +249,8 @@ def copy_chain(
     that bitcast at 256 chips).
     """
     for node in chain:
+        if node in env:
+            continue
         copy = graph.node_copy(node, lambda n: env[n])
         if graph is not node.graph:
             copy.meta.pop("recompute", None)
@@ -359,7 +387,146 @@ def _gather_next_weights(
     return [env[w] for w in weights]
 
 
-def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
+def _is_bucketed_gather(chain: list[fx.Node]) -> bool:
+    """Whether ``chain`` is a multi-parameter bucket from ``bucket_all_gathers``."""
+    return any(n.target is torch.ops.aten.cat.default for n in chain)
+
+
+def _tensor_ndim(node: fx.Node) -> int:
+    val = node.meta.get("val")
+    return val.ndim if isinstance(val, torch.Tensor) else 0
+
+
+def _tensor_numel(node: fx.Node) -> int:
+    val = node.meta.get("val")
+    return val.numel() if isinstance(val, torch.Tensor) else 0
+
+
+def _tensor_nbytes(node: fx.Node) -> int:
+    val = node.meta.get("val")
+    return val.numel() * val.element_size() if isinstance(val, torch.Tensor) else 0
+
+
+def _select_backward_prefetch_gathers(
+    graph: fx.Graph,
+    weights: list[fx.Node],
+    chains: list[list[fx.Node]],
+    mode: str,
+) -> tuple[list[fx.Node], list[list[fx.Node]]]:
+    """Filters candidate backward weight gathers by ``mode``.
+
+    In a periodic scan with period ``P``, forward runs positions ``0..P-1`` and
+    backward executes them in reverse, so position ``P - 1`` (``plast``) is the
+    first sublayer executed in the backward body. Sublayers are identified by
+    their 3-D routed-expert weight gathers (two per MoE sublayer with fused
+    ``w13``/``w2``); each sublayer's dense (<= 2-D) gathers precede its expert
+    gathers.
+
+    Modes:
+      - ``"all"``: carry every eligible weight gather (default).
+      - ``"bucketed"``: carry only bucketed small-weight gathers emitted by
+        ``bucket_all_gathers`` (chains containing ``aten::cat``).
+      - ``"plast"``: carry position ``P - 1``'s gathers (all gathers up through
+        the first sublayer's expert gathers, plus any bucketed small-weight
+        gathers).
+      - ``"plast_dense"``: carry bucketed small-weight gathers plus position
+        ``P - 1``'s non-expert (<= 2-D) gathers before its first 3-D expert
+        gather.
+      - ``"plast_experts"``: carry only position ``P - 1``'s 3-D expert weight
+        gathers (``w13`` and ``w2``).
+      - ``"plast_w13"``: carry only position ``P - 1``'s fused ``w13`` expert
+        weight gather (the largest 3-D expert tensor of position ``P - 1``,
+        breaking ties by earliest graph order).
+    """
+    if mode not in SCAN_BACKWARD_WEIGHT_PREFETCH_MODES:
+        raise ValueError(
+            "compile.scan_backward_weight_prefetch_mode must be one of "
+            f"{SCAN_BACKWARD_WEIGHT_PREFETCH_MODES}, got {mode!r}"
+        )
+    if mode == "all":
+        return weights, chains
+
+    node_order = {n: i for i, n in enumerate(graph.nodes)}
+    ordered_indices = sorted(
+        range(len(weights)), key=lambda i: node_order[weights[i]]
+    )
+    bucketed_indices = [
+        i for i in ordered_indices if _is_bucketed_gather(chains[i])
+    ]
+    expert_indices = [
+        i
+        for i in ordered_indices
+        if not _is_bucketed_gather(chains[i]) and _tensor_ndim(weights[i]) == 3
+    ]
+
+    if mode == "bucketed":
+        keep = set(bucketed_indices)
+    elif mode == "plast_experts":
+        keep = set(expert_indices[:2])
+    elif mode == "plast_w13":
+        plast_experts = expert_indices[:2]
+        if plast_experts:
+            best = max(
+                plast_experts,
+                key=lambda i: (
+                    _tensor_numel(weights[i]),
+                    -node_order[weights[i]],
+                ),
+            )
+            keep = {best}
+        else:
+            keep = set()
+    elif mode == "plast":
+        if expert_indices:
+            last_expert = expert_indices[min(1, len(expert_indices) - 1)]
+            cutoff = node_order[weights[last_expert]]
+            keep = {
+                i
+                for i in ordered_indices
+                if node_order[weights[i]] <= cutoff
+            } | set(bucketed_indices)
+        else:
+            keep = set(ordered_indices)
+    elif mode == "plast_dense":
+        cutoff = (
+            node_order[weights[expert_indices[0]]] if expert_indices else None
+        )
+        keep = {
+            i
+            for i in ordered_indices
+            if _tensor_ndim(weights[i]) <= 2
+            and (cutoff is None or node_order[weights[i]] < cutoff)
+        } | set(bucketed_indices)
+    else:
+        raise AssertionError(f"unhandled mode {mode!r}")
+
+    return (
+        [w for i, w in enumerate(weights) if i in keep],
+        [c for i, c in enumerate(chains) if i in keep],
+    )
+
+
+def _format_gather_summary(
+    weights: list[fx.Node], chains: list[list[fx.Node]]
+) -> list[str]:
+    summary = []
+    for w, chain in zip(weights, chains):
+        val = w.meta.get("val")
+        shape = tuple(val.shape) if isinstance(val, torch.Tensor) else ()
+        dtype = (
+            str(val.dtype).removeprefix("torch.")
+            if isinstance(val, torch.Tensor)
+            else "unknown"
+        )
+        kind = "bucketed" if _is_bucketed_gather(chain) else f"{_tensor_ndim(w)}D"
+        mib = _tensor_nbytes(w) / (1024**2)
+        summary.append(f"{dtype}{list(shape)}({mib:.1f}MiB,{kind})")
+    return summary
+
+
+def _prefetch_in_scan(
+    gm: fx.GraphModule, scan: fx.Node, *, mode: str = "all"
+) -> int:
     """Rewrites one backward scan; returns how many gathers became carries."""
     body_attr, init, xs, additional = scan.args[:4]
     body: fx.GraphModule = getattr(gm, body_attr.target)
@@ -376,7 +543,27 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
     parameter_stacks = {
         p for p, arg in zip(invariant, additional) if is_step_input(arg)
     }
-    weights, chains = find_weight_gathers(body.graph, {row}, parameter_stacks)
+    all_weights, all_chains = find_weight_gathers(
+        body.graph, {row}, parameter_stacks
+    )
+    weights, chains = _select_backward_prefetch_gathers(
+        body.graph, all_weights, all_chains, mode
+    )
+    kept_mib = sum(_tensor_nbytes(w) for w in weights) / (1024**2)
+    total_mib = sum(_tensor_nbytes(w) for w in all_weights) / (1024**2)
+    skipped = len(all_weights) - len(weights)
+    logger.info(
+        "[scan_bwd_weight_prefetch] %s: mode=%s carried %d/%d weight gathers "
+        "(%.1f/%.1f MiB, skipped %d): %s",
+        scan.name,
+        mode,
+        len(weights),
+        len(all_weights),
+        kept_mib,
+        total_mib,
+        skipped,
+        _format_gather_summary(weights, chains),
+    )
     if not weights:
         return 0
     first_weights = _gather_first_weights(gm, scan, row, invariant, weights, chains)
@@ -387,36 +574,39 @@ def _prefetch_in_scan(gm: fx.GraphModule, scan: fx.Node) -> int:
 
 
 def apply_scan_backward_weight_prefetch(
-    gm: fx.GraphModule, example_inputs=None
+    gm: fx.GraphModule, example_inputs=None, *, mode: str = "all"
 ) -> fx.GraphModule:
     """Carries each backward scan's weight gathers one step ahead.
 
     Args:
         gm: The traced step, modified in place.
         example_inputs: Unused; the pass-pipeline signature.
+        mode: Which candidate weight gathers to prefetch. One of
+            ``SCAN_BACKWARD_WEIGHT_PREFETCH_MODES`` (default ``"all"``).
 
     Returns:
         ``gm``.
 
     Raises:
-        ValueError: if no backward scan has a weight gather to move, since
-            enabling the pass there is a configuration error.
+        ValueError: if ``mode`` is invalid or no backward scan has a matching
+            weight gather to move, since enabling the pass there is a
+            configuration error.
     """
     del example_inputs
+    if mode not in SCAN_BACKWARD_WEIGHT_PREFETCH_MODES:
+        raise ValueError(
+            "compile.scan_backward_weight_prefetch_mode must be one of "
+            f"{SCAN_BACKWARD_WEIGHT_PREFETCH_MODES}, got {mode!r}"
+        )
     moved = 0
     scans = [n for n in gm.graph.nodes if _is_reverse_by_index_scan(n)]
     for scan in scans:
-        count = _prefetch_in_scan(gm, scan)
-        logger.info(
-            "[scan_bwd_weight_prefetch] %s: %d weight gathers carried one step ahead",
-            scan.name,
-            count,
-        )
-        moved += count
+        moved += _prefetch_in_scan(gm, scan, mode=mode)
     if not moved:
         raise ValueError(
             "compile.scan_backward_weight_prefetch found no backward scan with "
-            f"a weight all-gather to prefetch ({len(scans)} backward scans)"
+            f"a weight all-gather to prefetch for mode={mode!r} "
+            f"({len(scans)} backward scans)"
         )
     gm.graph.lint()
     gm.recompile()

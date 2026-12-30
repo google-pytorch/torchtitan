@@ -1002,7 +1002,12 @@ def construct_tpu_transform_passes(
             apply_scan_backward_weight_prefetch,
         )
 
-        passes.append(apply_scan_backward_weight_prefetch)
+        passes.append(
+            functools.partial(
+                apply_scan_backward_weight_prefetch,
+                mode=config.compile.scan_backward_weight_prefetch_mode,
+            )
+        )
     if config.compile.scan_backward_drop_pipeline_ties:
         from torchtitan.experiments.tpu.graph_trainer.passes.scan_backward_pipeline_ties import (
             apply_scan_backward_drop_pipeline_ties,

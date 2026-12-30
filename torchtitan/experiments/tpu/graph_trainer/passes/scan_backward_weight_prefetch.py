@@ -90,6 +90,17 @@ def _is_reverse_by_index_scan(node: fx.Node) -> bool:
     )
 
 
+def body_runs_in_reverse(body: fx.GraphModule) -> bool:
+    """Whether torch_tpu runs this scan body's loop backwards.
+
+    The test torch_tpu applies (`scan._body_asks_for_reverse`).
+    """
+    return any(
+        (node.meta.get("custom") or {}).get(SCAN_REVERSE_ANNOTATION, False)
+        for node in body.graph.nodes
+    )
+
+
 def _rows_descend(scan: fx.Node, body: fx.GraphModule) -> bool:
     """Whether the loop visits rows L-1, ..., 0, as the rewrite assumes.
 
@@ -105,11 +116,7 @@ def _rows_descend(scan: fx.Node, body: fx.GraphModule) -> bool:
     descending = index.target is torch.ops.aten.arange.start_step and tuple(
         index.args
     ) == (n_rows - 1, -1, -1)
-    # The test torch_tpu applies (`scan._body_asks_for_reverse`).
-    reversed_loop = any(
-        (node.meta.get("custom") or {}).get(SCAN_REVERSE_ANNOTATION, False)
-        for node in body.graph.nodes
-    )
+    reversed_loop = body_runs_in_reverse(body)
     return (ascending and reversed_loop) or (descending and not reversed_loop)
 
 

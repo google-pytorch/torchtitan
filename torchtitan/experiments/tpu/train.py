@@ -239,10 +239,13 @@ class TPUTrainer(torchtitan.trainer.Trainer):
       # The engine builds `loss_fn` from `job_config.loss` (and, under
       # pipeline parallelism, binds it into the PP schedule), so fill
       # `global_vocab_size` from the final model config first.
+      from torchtitan.experiments.tpu.components.datasets import set_synthetic_vocab_size  # pylint: disable=g-import-not-at-top
       from torchtitan.experiments.tpu.components.loss import set_global_vocab_size  # pylint: disable=g-import-not-at-top
 
       if job_config.model is not None:
         set_global_vocab_size(job_config.loss, job_config.model)
+        # `--dataloader.dataset=synthetic` draws ids over the model's vocab.
+        set_synthetic_vocab_size(job_config.dataloader, job_config.model)
         # Recipes may set training.max_context_length or the model after
         # construction, past the config's own alignment.
         tpu_job_config_module.align_model_context_length(job_config)

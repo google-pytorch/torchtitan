@@ -6,8 +6,10 @@ import logging
 import os
 import pickle
 import tempfile
+import types
 
 from absl.testing import absltest
+import torch
 
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
@@ -241,6 +243,102 @@ class TPUGrainDataLoaderChatTest(absltest.TestCase):
     self.assertLen(bal_rows, window_rows)
     self.assertEqual(Counter(bal_rows), Counter(unbal_rows))
     self.assertNotEqual(bal_rows, unbal_rows)
+
+
+class SyntheticTokensTest(absltest.TestCase):
+
+  _TOKENIZER_PATH = "tests/assets/tokenizer"
+  _VOCAB_SIZE = 248320
+  _SEQ_LEN = 128
+  _NUM_TOKENS = 4 * _SEQ_LEN
+
+  def _build(self, dp_rank=0, **config):
+    config.setdefault("dataset", "synthetic")
+    if config["dataset"] == "synthetic":
+      config.setdefault("synthetic_vocab_size", self._VOCAB_SIZE)
+    loader = datasets.TPUGrainDataLoader.Config(**config).build(
+        dp_world_size=2,
+        dp_rank=dp_rank,
+        tokenizer=HuggingFaceTokenizer(tokenizer_path=self._TOKENIZER_PATH),
+        max_context_length=self._SEQ_LEN,
+        num_tokens_per_microbatch=self._NUM_TOKENS,
+    )
+    self.addCleanup(loader.close)
+    return loader
+
+  def _take(self, loader, n):
+    it = iter(loader)
+    return [next(it) for _ in range(n)]
+
+  def test_matches_real_loader_layout(self) -> None:
+    (real,) = self._take(self._build(dataset="c4_test", shuffle=False), 1)
+    (synth,) = self._take(self._build(), 1)
+    self.assertIs(type(synth), type(real))
+    for field in ("input", "labels", "positions", "padding_mask"):
+      with self.subTest(field=field):
+        self.assertEqual(getattr(synth, field).shape, getattr(real, field).shape)
+        self.assertEqual(getattr(synth, field).dtype, getattr(real, field).dtype)
+    for ids in (synth.input, synth.labels):
+      self.assertGreaterEqual(int(ids.min()), 0)
+      self.assertLess(int(ids.max()), self._VOCAB_SIZE)
+      # Far past the test tokenizer's ~2k ids: the whole vocab is used.
+      self.assertGreater(int(ids.max()), self._VOCAB_SIZE // 2)
+    self.assertFalse(torch.equal(synth.input, synth.labels))
+    torch.testing.assert_close(
+        synth.positions, torch.arange(self._NUM_TOKENS) % self._SEQ_LEN
+    )
+    self.assertFalse(synth.padding_mask.any())
+    self.assertEqual(synth.num_valid_tokens, self._NUM_TOKENS)
+
+  def test_fresh_batches_are_deterministic_per_rank(self) -> None:
+    first = self._take(self._build(), 3)
+    again = self._take(self._build(), 3)
+    other_rank = self._take(self._build(dp_rank=1), 3)
+    other_seed = self._take(self._build(seed=7), 3)
+    for a, b in zip(first, again, strict=True):
+      torch.testing.assert_close(a.input, b.input)
+      torch.testing.assert_close(a.labels, b.labels)
+    self.assertFalse(torch.equal(first[0].input, first[1].input))
+    self.assertFalse(torch.equal(first[0].input, other_rank[0].input))
+    self.assertFalse(torch.equal(first[0].input, other_seed[0].input))
+
+  def test_fixed_batch_repeats_one_microbatch(self) -> None:
+    batches = self._take(self._build(synthetic_fixed_batch=True), 3)
+    for mb in batches[1:]:
+      torch.testing.assert_close(mb.input, batches[0].input)
+      torch.testing.assert_close(mb.labels, batches[0].labels)
+
+  def test_resumes_from_checkpoint(self) -> None:
+    loader = self._build()
+    it = iter(loader)
+    next(it)
+    state = loader.state_dict()
+    expected = next(it)
+    resumed = self._build()
+    resumed.load_state_dict(state)
+    torch.testing.assert_close(next(iter(resumed)).input, expected.input)
+
+  def test_vocab_size_defaults_to_the_model(self) -> None:
+    model = types.SimpleNamespace(vocab_size=self._VOCAB_SIZE)
+    cfg = datasets.TPUGrainDataLoader.Config(dataset="synthetic")
+    datasets.set_synthetic_vocab_size(cfg, model)
+    self.assertEqual(cfg.synthetic_vocab_size, self._VOCAB_SIZE)
+    explicit = datasets.TPUGrainDataLoader.Config(
+        dataset="synthetic", synthetic_vocab_size=1000
+    )
+    datasets.set_synthetic_vocab_size(explicit, model)
+    self.assertEqual(explicit.synthetic_vocab_size, 1000)
+    real = datasets.TPUGrainDataLoader.Config(dataset="c4_test")
+    datasets.set_synthetic_vocab_size(real, model)
+    self.assertIsNone(real.synthetic_vocab_size)
+
+  def test_requires_a_vocab_size(self) -> None:
+    with self.assertRaisesRegex(ValueError, "synthetic_vocab_size"):
+      self._build(synthetic_vocab_size=None)
+    with self.assertRaisesRegex(ValueError, "synthetic_vocab_size"):
+      datasets.TPUGrainDataLoader.Config(
+          dataset="synthetic", synthetic_vocab_size=0
+      )
 
 
 class FluxRandomDataloaderTest(absltest.TestCase):

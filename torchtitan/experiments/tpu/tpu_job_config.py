@@ -94,6 +94,10 @@ class TPUConfig:
   # `ep_scale_before_down_proj=True` and `use_gmm_v2=True` on
   # `TpuGroupedExperts`).
   ep_roe_bf16_fused_bwd_gather: bool | None = None
+  # True fuses BF16 Ring-of-Experts chunk-0 3D token gather into W13 forward
+  # (`bf16_gather_gate_swiglu_fwd`) and W13 backward remat + 2D `x_0` stream-out
+  # (`bf16_gather_gate_remat_and_x`), eliminating `ragged_gather_tc_2d`.
+  ep_roe_bf16_fused_fwd_gather: bool | None = None
   # TpuGraphTrainer only. True logs each MoE layer's required EP capacity
   # factor on every metrics step: the smallest `ep_capacity_factor` that would
   # have dropped no route in that step. That is the most-loaded token chunk's

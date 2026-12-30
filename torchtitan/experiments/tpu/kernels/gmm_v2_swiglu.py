@@ -472,6 +472,141 @@ def _can_fuse_dw2_prologue(
   return f_dim <= 1024
 
 
+def _can_use_bf16_gather_gate(
+    x_all_3d: jax.Array, w13: jax.Array, size_m: int
+) -> bool:
+  """Whether chunk-0 ``w13_fwd`` / ``w13_remat`` can fuse 3D row gather in-kernel."""
+  if jax.default_backend() != "tpu":
+    return False
+  if x_all_3d.ndim != 3 or w13.ndim != 3:
+    return False
+  if x_all_3d.dtype != jnp.bfloat16 or w13.dtype != jnp.bfloat16:
+    return False
+  if x_all_3d.shape[-1] != 128:
+    return False
+  size_k, size_n = w13.shape[1], w13.shape[2]
+  if x_all_3d.shape[1] * 128 != size_k:
+    return False
+  if size_k < 1024 or size_k % 1024 != 0:
+    return False
+  if size_n % 256 != 0:
+    return False
+  half_n = size_n // 2
+  return size_m >= 32 and size_m % 32 == 0 and half_n >= 256 and half_n % 128 == 0
+
+
+def _call_bf16_gather_gate_fwd(
+    x_all_3d: jax.Array,
+    token_ids: jax.Array,
+    start: jax.Array | int,
+    w13: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    *,
+    cap: int,
+) -> jax.Array:
+  """Calls ``bf16_gather_gate_swiglu_fwd`` with TPU7x-tuned ``pn=512, direct_concat``."""
+  from torchtitan.experiments.tpu.kernels.bf16_gather_gate_gmm import (  # pylint: disable=g-import-not-at-top
+      Bf16GatherGateConfig,
+      bf16_gather_gate_swiglu_fwd,
+  )
+
+  half_n = w13.shape[2] // 2
+  if half_n >= 1024 and half_n % 512 == 0:
+    pn = 512
+  elif half_n >= 512 and half_n % 256 == 0:
+    pn = 256
+  else:
+    pn = 128
+  cfg = Bf16GatherGateConfig(
+      panel_n=pn,
+      max_rows=1024,
+      w_buffers=2,
+      x_buffers=1,
+      row_bucket=256,
+      split="min_tail",
+      min_tail=512,
+      relayout_mode="direct_concat",
+  )
+  return bf16_gather_gate_swiglu_fwd(
+      x_all_3d,
+      token_ids,
+      start,
+      w13,
+      group_sizes,
+      row_scale,
+      size_m=cap,
+      cfg=cfg,
+  )
+
+
+def _call_bf16_gather_gate_remat_and_x(
+    x_all_3d: jax.Array,
+    token_ids: jax.Array,
+    start: jax.Array | int,
+    w13: jax.Array,
+    group_sizes: jax.Array,
+    *,
+    cap: int,
+) -> tuple[jax.Array, jax.Array]:
+  """Calls ``bf16_gather_gate_remat_and_x`` with TPU7x-tuned ``pn=256, vmem_2d``."""
+  from torchtitan.experiments.tpu.kernels.bf16_gather_gate_gmm import (  # pylint: disable=g-import-not-at-top
+      Bf16GatherGateConfig,
+      bf16_gather_gate_remat_and_x,
+  )
+
+  half_n = w13.shape[2] // 2
+  pn = 256 if (half_n >= 512 and half_n % 256 == 0) else 128
+  cfg = Bf16GatherGateConfig(
+      panel_n=pn,
+      max_rows=1024,
+      w_buffers=2,
+      x_buffers=1,
+      row_bucket=256,
+      split="min_tail",
+      min_tail=512,
+      relayout_mode="vmem_2d",
+  )
+  res = bf16_gather_gate_remat_and_x(
+      x_all_3d,
+      token_ids,
+      start,
+      w13,
+      group_sizes,
+      size_m=cap,
+      return_x2d=True,
+      cfg=cfg,
+  )
+  assert isinstance(res, tuple)
+  return res
+
+
+def _can_use_bf16_gmm_3d_out(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    size_d: int,
+    *,
+    transpose_rhs: bool,
+) -> bool:
+  """Whether chunk-0 ``w2_fwd`` / ``w13_dgrad`` can emit 3D ``[M, D//128, 128]`` directly."""
+  if jax.default_backend() != "tpu":
+    return False
+  if lhs.ndim != 2 or rhs.ndim != 3:
+    return False
+  if lhs.dtype != jnp.bfloat16 or rhs.dtype != jnp.bfloat16:
+    return False
+  size_m, size_k = lhs.shape
+  rhs_k = rhs.shape[2] if transpose_rhs else rhs.shape[1]
+  return (
+      size_m >= 128
+      and size_m % 16 == 0
+      and size_k == rhs_k
+      and size_k % 128 == 0
+      and size_d >= 1024
+      and size_d % 1024 == 0
+  )
+
+
 def _gmm_v2_swiglu_bwd_impl(
     dout: jax.Array,
     x: jax.Array,
@@ -484,6 +619,8 @@ def _gmm_v2_swiglu_bwd_impl(
     dw13_accum: jax.Array | None = None,
     dw2_partial_sum: jax.Array | None = None,
     dw_dtype: jnp.dtype | None = None,
+    dx_out_3d: bool = False,
+    pre_act_r2f: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
   size_m, d_model = x.shape
   f_dim = w2.shape[1]
@@ -503,13 +640,14 @@ def _gmm_v2_swiglu_bwd_impl(
   )
 
   # 1. Recompute w13 pre-activation [gate | up] (no w2 forward replay).
-  pre_act_r2f = _call_gmm_v2(
-      x,
-      w13,
-      group_sizes,
-      tile_info=w13_remat,
-      preferred_element_type=x.dtype,
-  )
+  if pre_act_r2f is None:
+    pre_act_r2f = _call_gmm_v2(
+        x,
+        w13,
+        group_sizes,
+        tile_info=w13_remat,
+        preferred_element_type=x.dtype,
+    )
 
   # 2. dgrad_w2 + FP32 SwiGLU backward (+ optional row_scale grad).
   fuse_dgrad, num_lanes = _can_fuse_dgrad_w2_swiglu(
@@ -625,14 +763,25 @@ def _gmm_v2_swiglu_bwd_impl(
     dgate_up_r2f = jnp.concatenate([d_gate, d_up], axis=-1).astype(dout.dtype)
 
   # 3. Fused dgrad_w13 (single kernel for d_gate @ w1^T + d_up @ w3^T).
-  dx = _call_gmm_v2(
-      dgate_up_r2f,
-      w13,
-      group_sizes,
-      transpose_rhs=True,
-      tile_info=w13_dgrad,
-      preferred_element_type=dout.dtype,
-  )
+  if dx_out_3d and _can_use_bf16_gmm_3d_out(
+      dgate_up_r2f, w13, d_model, transpose_rhs=True
+  ):
+    from torchtitan.experiments.tpu.kernels.bf16_gmm_3d_out import (  # pylint: disable=g-import-not-at-top
+        bf16_gmm_3d_out,
+    )
+
+    dx = bf16_gmm_3d_out(
+        dgate_up_r2f, w13, group_sizes, transpose_rhs=True
+    )
+  else:
+    dx = _call_gmm_v2(
+        dgate_up_r2f,
+        w13,
+        group_sizes,
+        transpose_rhs=True,
+        tile_info=w13_dgrad,
+        preferred_element_type=dout.dtype,
+    )
 
   # 4. wgrad_w13 and wgrad_w2 via tgmm_v2.
   # Passing `partial_sum` adds a double-buffered accumulator tile in VMEM;
@@ -954,13 +1103,14 @@ def _gmm_v2_swiglu_combine_bwd(
       size_m, d_model, f_dim, tile_spec
   )
 
-  pre_act_r2f = _call_gmm_v2(
-      x,
-      w13,
-      group_sizes,
-      tile_info=w13_remat,
-      preferred_element_type=x.dtype,
-  )
+  if pre_act_r2f is None:
+    pre_act_r2f = _call_gmm_v2(
+        x,
+        w13,
+        group_sizes,
+        tile_info=w13_remat,
+        preferred_element_type=x.dtype,
+    )
   dgate_up_r2f, d_row_scale_m1, hidden_rf, dout_2d = linear_bwd_dgrad_bf16(
       grad_y,
       token_indices,
@@ -1188,6 +1338,8 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
     dw13_partial_sum: jax.Array | None = None,
     dw2_partial_sum: jax.Array | None = None,
     dw_dtype: jnp.dtype | None = None,
+    dx_out_3d: bool = False,
+    pre_act_r2f: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Fused BF16 backward gather (`linear_bwd_dgrad_bf16`) + `gmm_v2` / `tgmm_v2`."""
   from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
@@ -1210,13 +1362,14 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
       has_dw13_ps=dw13_partial_sum is not None,
       has_dw2_ps=dw2_partial_sum is not None,
   )
-  pre_act_r2f = _call_gmm_v2(
-      x,
-      w13,
-      group_sizes,
-      tile_info=w13_remat,
-      preferred_element_type=x.dtype,
-  )
+  if pre_act_r2f is None:
+    pre_act_r2f = _call_gmm_v2(
+        x,
+        w13,
+        group_sizes,
+        tile_info=w13_remat,
+        preferred_element_type=x.dtype,
+    )
   dgate_up_r2f, d_row_scale_m1, hidden_rf, dout_2d = linear_bwd_dgrad_bf16(
       grad_partial_3d,
       tok_ids,
@@ -1226,14 +1379,25 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
       pre_act_r2f,
       row_scale,
   )
-  dx = _call_gmm_v2(
-      dgate_up_r2f,
-      w13,
-      group_sizes,
-      transpose_rhs=True,
-      tile_info=w13_dgrad,
-      preferred_element_type=grad_partial_3d.dtype,
-  )
+  if dx_out_3d and _can_use_bf16_gmm_3d_out(
+      dgate_up_r2f, w13, d_model, transpose_rhs=True
+  ):
+    from torchtitan.experiments.tpu.kernels.bf16_gmm_3d_out import (  # pylint: disable=g-import-not-at-top
+        bf16_gmm_3d_out,
+    )
+
+    dx = bf16_gmm_3d_out(
+        dgate_up_r2f, w13, group_sizes, transpose_rhs=True
+    )
+  else:
+    dx = _call_gmm_v2(
+        dgate_up_r2f,
+        w13,
+        group_sizes,
+        transpose_rhs=True,
+        tile_info=w13_dgrad,
+        preferred_element_type=grad_partial_3d.dtype,
+    )
   dw13 = _call_tgmm_v2(
       x,
       dgate_up_r2f,
@@ -1286,6 +1450,7 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
     use_sorted_scores: bool,
     fp32_dw_acc: bool,
     use_fused_bwd_gather: bool,
+    use_fused_fwd_gather: bool,
     tile_spec: str,
 ) -> jax.Array:
   """Unified dropless RoE chunk-0 + collective-free ``while_loop`` overflow forward.
@@ -1317,15 +1482,6 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
 
   # Chunk 0: fast Pallas TC gather -> gmm_v2 -> Pallas TC gather-reduce.
   count_0 = start_count_2[1]
-  x_0 = _roe_gather_2d_impl(
-      x_all_3d,
-      token_ids_sorted_cap,
-      start_count_2[0],
-      count_0,
-      cap=cap,
-      gather_block_size=gather_block_size,
-      zero_pad_tail=zero_pad_tail,
-  )
   row_scale_0 = _chunk0_row_scales(
       scores_flat_M,
       window_slot_order_cap,
@@ -1334,16 +1490,46 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
       cap=cap,
       use_window_scores=use_window_scores,
   )
-  hidden_0 = _call_w13_silu_scaled_fused(
-      x_0, w13, local_group_sizes_e, row_scale_0, tile_info=w13_fwd
-  )
-  out_0 = _call_gmm_v2(
-      hidden_0,
-      w2,
-      local_group_sizes_e,
-      tile_info=w2_fwd,
-      preferred_element_type=x_0.dtype,
-  )
+  if use_fused_fwd_gather and _can_use_bf16_gather_gate(x_all_3d, w13, cap):
+    hidden_0 = _call_bf16_gather_gate_fwd(
+        x_all_3d,
+        token_ids_sorted_cap,
+        start_count_2[0],
+        w13,
+        local_group_sizes_e,
+        row_scale_0,
+        cap=cap,
+    )
+  else:
+    x_0 = _roe_gather_2d_impl(
+        x_all_3d,
+        token_ids_sorted_cap,
+        start_count_2[0],
+        count_0,
+        cap=cap,
+        gather_block_size=gather_block_size,
+        zero_pad_tail=zero_pad_tail,
+    )
+    hidden_0 = _call_w13_silu_scaled_fused(
+        x_0, w13, local_group_sizes_e, row_scale_0, tile_info=w13_fwd
+    )
+  if _can_use_bf16_gmm_3d_out(hidden_0, w2, d_model, transpose_rhs=False):
+    from torchtitan.experiments.tpu.kernels.bf16_gmm_3d_out import (  # pylint: disable=g-import-not-at-top
+        bf16_gmm_3d_out,
+    )
+
+    out_0_3d = bf16_gmm_3d_out(
+        hidden_0, w2, local_group_sizes_e, transpose_rhs=False
+    )
+  else:
+    out_0 = _call_gmm_v2(
+        hidden_0,
+        w2,
+        local_group_sizes_e,
+        tile_info=w2_fwd,
+        preferred_element_type=x_all_3d.dtype,
+    )
+    out_0_3d = _repack_2d_to_3d_valid_tc(out_0, count_0)
   meta_0 = RaggedGatherReduceMetadata(
       src_rows=src_rows,
       tokens=tokens,
@@ -1352,7 +1538,7 @@ def _gmm_v2_swiglu_chunked_combine_fwd(
       num_indices=token_ids_sorted_cap.shape[0],
   )
   partial_3d = ragged_gather_reduce_tc(
-      _repack_2d_to_3d_valid_tc(out_0, count_0),
+      out_0_3d,
       meta_0,
       num_out_tokens=num_out_tokens,
       top_k=top_k,
@@ -1471,6 +1657,7 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
     use_sorted_scores: bool,
     fp32_dw_acc: bool,
     use_fused_bwd_gather: bool,
+    use_fused_fwd_gather: bool,
     tile_spec: str,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Unified dropless RoE backward with in-place ``tgmm_v2(..., partial_sum=...)``.
@@ -1504,15 +1691,26 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
   dw_dtype = jnp.float32 if fp32_dw_acc else w13.dtype
 
   # Chunk 0 backward.
-  x_0 = _roe_gather_2d_impl(
-      x_all_3d,
-      token_ids_sorted_cap,
-      start_count_2[0],
-      count_0,
-      cap=cap,
-      gather_block_size=gather_block_size,
-      zero_pad_tail=zero_pad_tail,
-  )
+  if use_fused_fwd_gather and _can_use_bf16_gather_gate(x_all_3d, w13, cap):
+    pre_act_0, x_0 = _call_bf16_gather_gate_remat_and_x(
+        x_all_3d,
+        token_ids_sorted_cap,
+        start_count_2[0],
+        w13,
+        local_group_sizes_e,
+        cap=cap,
+    )
+  else:
+    pre_act_0 = None
+    x_0 = _roe_gather_2d_impl(
+        x_all_3d,
+        token_ids_sorted_cap,
+        start_count_2[0],
+        count_0,
+        cap=cap,
+        gather_block_size=gather_block_size,
+        zero_pad_tail=zero_pad_tail,
+    )
   row_scale_0 = _chunk0_row_scales(
       scores_flat_M,
       window_slot_order_cap,
@@ -1534,6 +1732,8 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
             row_scale_0,
             tile_spec=tile_spec,
             dw_dtype=dw_dtype,
+            dx_out_3d=True,
+            pre_act_r2f=pre_act_0,
         )
     )
   else:
@@ -1555,6 +1755,8 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
         row_scale_0,
         tile_spec=tile_spec,
         dw_dtype=dw_dtype,
+        dx_out_3d=True,
+        pre_act_r2f=pre_act_0,
     )
   assert d_row_scale_0 is not None
 
@@ -1565,8 +1767,13 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
       block_size=reduce_block_size,
       num_indices=token_ids_sorted_cap.shape[0],
   )
+  dx_0_in_3d = (
+      dx_0_rows
+      if dx_0_rows.ndim == 3
+      else _repack_2d_to_3d_valid_tc(dx_0_rows, count_0)
+  )
   dx_0_3d = ragged_gather_reduce_tc(
-      _repack_2d_to_3d_valid_tc(dx_0_rows, count_0),
+      dx_0_in_3d,
       meta_0,
       num_out_tokens=num_out_tokens,
       top_k=top_k,
@@ -1736,6 +1943,7 @@ def _setup_chunked_combine_context(ctx, inputs, output):
       use_sorted_scores,
       fp32_dw_acc,
       use_fused_bwd_gather,
+      use_fused_fwd_gather,
       tile_spec,
   ) = inputs
   ctx.save_for_backward(
@@ -1768,6 +1976,7 @@ def _setup_chunked_combine_context(ctx, inputs, output):
       use_sorted_scores,
       fp32_dw_acc,
       use_fused_bwd_gather,
+      use_fused_fwd_gather,
       tile_spec,
   )
 
@@ -1779,7 +1988,7 @@ def _chunked_combine_backward(ctx, grad_output):
       *saved,
       *ctx.cfg,
   )
-  return (dx_all_GD, d_scores_flat_M, dw13, dw2) + (None,) * 25
+  return (dx_all_GD, d_scores_flat_M, dw13, dw2) + (None,) * 26
 
 
 _gmm_v2_swiglu_chunked_combine_fwd.register_autograd(
@@ -1814,6 +2023,7 @@ def gmm_v2_swiglu_chunked_combine_mlp(
     scores_sorted_M: torch.Tensor | None = None,
     fp32_dw_acc: bool = False,
     use_fused_bwd_gather: bool = False,
+    use_fused_fwd_gather: bool = False,
     overflow_tail_cap: int | None = None,
     tilings: Any = None,
 ) -> torch.Tensor:
@@ -1869,6 +2079,7 @@ def gmm_v2_swiglu_chunked_combine_mlp(
       use_sorted_scores,
       fp32_dw_acc,
       use_fused_bwd_gather,
+      use_fused_fwd_gather,
       tile_spec,
   )
   return out.type_as(x_all_GD)

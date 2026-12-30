@@ -530,8 +530,12 @@ class ScanBackwardWeightPrefetchTest(absltest.TestCase):
           {"include_copy_views": True, "min_1d_bytes": 1048576},
       )
 
-  def test_layer_stack_defer10_shapes_with_5b_3c_parity(self):
-    """End-to-end LayerStack.run test on DEFER10 shapes + Exp 5B + Exp 3c + Exp 2."""
+  def test_layer_stack_copy_views_large_1d_and_replicated_norm_parity(self):
+    """End-to-end LayerStack.run parity for copy-view/1D weight prefetch.
+
+    Exercises deferred grad reduce and replicated 1D norms together with
+    copy-view and large-1D weight prefetch.
+    """
     import torch.nn as nn  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.graph_trainer.layer_stack import (  # pylint: disable=g-import-not-at-top
         LayerStack,

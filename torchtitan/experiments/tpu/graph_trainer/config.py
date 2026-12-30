@@ -1044,6 +1044,29 @@ def apply_tpu_graph_trainer_model_transforms(
         "compile.scan_forward_weight_prefetch requires "
         "--compile.use-scan-layers and compile.enable_passes"
     )
+  if compile_config.scan_weight_prefetch_min_1d_bytes < 0:
+    raise ValueError(
+        "compile.scan_weight_prefetch_min_1d_bytes must be >= 0, got "
+        f"{compile_config.scan_weight_prefetch_min_1d_bytes}"
+    )
+  if compile_config.scan_weight_prefetch_include_copy_views and not (
+      compile_config.scan_forward_weight_prefetch
+      or compile_config.scan_backward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_weight_prefetch_include_copy_views requires "
+        "compile.scan_forward_weight_prefetch or "
+        "compile.scan_backward_weight_prefetch"
+    )
+  if compile_config.scan_weight_prefetch_min_1d_bytes > 0 and not (
+      compile_config.scan_forward_weight_prefetch
+      or compile_config.scan_backward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_weight_prefetch_min_1d_bytes requires "
+        "compile.scan_forward_weight_prefetch or "
+        "compile.scan_backward_weight_prefetch"
+    )
   if compile_config.scan_backward_drop_pipeline_ties and not (
       compile_config.use_scan_layers and compile_config.enable_passes
   ):

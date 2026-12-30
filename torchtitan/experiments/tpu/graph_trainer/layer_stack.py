@@ -3106,7 +3106,7 @@ class LayerStack:
                         {
                             name: pending_grad(
                                 slices[_mangle(name)],
-                                self.fsdp_plan[_mangle(name)],
+                                body_plan[_mangle(name)],
                                 pending_shapes[name],
                             )
                             for name in deferred
@@ -3257,7 +3257,7 @@ class LayerStack:
                             {
                                 name: pending_grad(
                                     slices[_mangle(name)],
-                                    self.fsdp_plan[_mangle(name)],
+                                    body_plan[_mangle(name)],
                                     pending_shapes[name],
                                 )
                                 for name in deferred

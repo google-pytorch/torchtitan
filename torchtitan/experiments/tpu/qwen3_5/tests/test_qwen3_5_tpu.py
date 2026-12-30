@@ -857,6 +857,61 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           _relative_l2_error(a_t, e_t), 1e-4, msg=f"compiled {name}"
       )
 
+  @parameterized.named_parameters(
+      dict(testcase_name="_2to1", n_k_heads=2, n_v_heads=4),
+      dict(testcase_name="_4to1", n_k_heads=2, n_v_heads=8),
+  )
+  def test_tpu_gated_delta_kernel_bf16_grouped_heads_sum_grads_in_fp32(
+      self, n_k_heads: int, n_v_heads: int
+  ):
+    """Grouped Q/K head expansion happens in fp32 so bf16 grads round once."""
+    torch.manual_seed(0)
+    dev = self.accelerator_device
+    bs, seq_len, d_k, d_v = 2, 16, 16, 16
+    q = torch.randn(bs, seq_len, n_k_heads, d_k, dtype=torch.bfloat16)
+    k = torch.randn(bs, seq_len, n_k_heads, d_k, dtype=torch.bfloat16)
+    v = torch.randn(bs, seq_len, n_v_heads, d_v, dtype=torch.bfloat16)
+    g = -F.softplus(torch.randn(bs, seq_len, n_v_heads)).to(torch.bfloat16)
+    beta = torch.sigmoid(torch.randn(bs, seq_len, n_v_heads)).to(torch.bfloat16)
+    grad_out = torch.randn(bs, seq_len, n_v_heads, d_v, dtype=torch.bfloat16)
+
+    kernel = gated_delta.TpuGatedDeltaKernel.Config(chunk_size=16).build()
+
+    # Single-rounding fp32 reference on the same bf16-quantized inputs.
+    q_ref = q.float().requires_grad_()
+    k_ref = k.float().requires_grad_()
+    v_ref = v.float().requires_grad_()
+    g_ref = g.float().requires_grad_()
+    b_ref = beta.float().requires_grad_()
+    out_ref = kernel(q_ref, k_ref, v_ref, g_ref, b_ref)
+    dq_ref, dk_ref = torch.autograd.grad(
+        out_ref, (q_ref, k_ref), grad_out.float()
+    )
+
+    # bf16 kernel must accumulate repeated-head gradients in fp32 before
+    # rounding once back to bf16 (avoiding per-head bf16 double-rounding).
+    q_dev = q.to(dev).requires_grad_()
+    k_dev = k.to(dev).requires_grad_()
+    v_dev = v.to(dev).requires_grad_()
+    g_dev = g.to(dev).requires_grad_()
+    b_dev = beta.to(dev).requires_grad_()
+    out_dev = kernel(q_dev, k_dev, v_dev, g_dev, b_dev)
+    dq_dev, dk_dev = torch.autograd.grad(
+        out_dev, (q_dev, k_dev), grad_out.to(dev)
+    )
+
+    if self._is_tpu():
+      self.assertLessEqual(_relative_l2_error(dq_dev, dq_ref), 1e-2)
+      self.assertLessEqual(_relative_l2_error(dk_dev, dk_ref), 1e-2)
+    else:
+      # On CPU, fp32 accumulation matches single-rounded reference bit-for-bit.
+      torch.testing.assert_close(
+          dq_dev.cpu(), dq_ref.to(torch.bfloat16), atol=0.0, rtol=0.0
+      )
+      torch.testing.assert_close(
+          dk_dev.cpu(), dk_ref.to(torch.bfloat16), atol=0.0, rtol=0.0
+      )
+
   def test_chunked_gated_delta_checkpoint_changes_no_value(self):
     """Tests that checkpointing the chunk loop changes no bit (CPU).
 

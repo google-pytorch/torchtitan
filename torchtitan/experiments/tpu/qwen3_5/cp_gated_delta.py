@@ -249,6 +249,11 @@ class CPTpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet):
   ``revert_tpu_context_parallel``.
   """
 
+  # ``Qwen35Model.forward``'s per-step ``segment_ids`` come from this rank's
+  # ``positions``; this layer derives the whole sequence's document
+  # boundaries from ``positions`` or ``full_positions`` instead.
+  accepts_segment_ids = False
+
   @dataclass(kw_only=True, slots=True)
   class Config(TpuInnerGatedDeltaNet.Config):
     load_balancer: LoadBalancer = None

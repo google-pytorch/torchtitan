@@ -47,6 +47,7 @@ class TpuQwen35Attention(Qwen35Attention):
       x_TD: torch.Tensor,
       attention_masks: AttentionMasksType | None,
       positions: torch.Tensor | None = None,
+      segment_ids: torch.Tensor | None = None,
       *,
       full_segment_ids: torch.Tensor | None = None,
   ) -> torch.Tensor:
@@ -85,6 +86,9 @@ class TpuQwen35Attention(Qwen35Attention):
     xq_THK = torch.cat([xq_THR, xq_THP], dim=-1)
     xk_THK = torch.cat([xk_THR, xk_THP], dim=-1)
 
+    # `segment_ids` (from `Qwen35Model.forward`, when given) are the ids the
+    # inner attention would derive from `positions`.
+    extra = {} if segment_ids is None else {"segment_ids": segment_ids}
     out_THV = self.inner_attention(
         xq_THK,
         xk_THK,
@@ -94,6 +98,7 @@ class TpuQwen35Attention(Qwen35Attention):
         enable_gqa=self.enable_gqa,
         # TPU: pass `positions`; SDPA / Splash mask packed documents with it.
         positions=positions,
+        **extra,
         # Context parallelism: the whole sequence's segment_ids, computed
         # once per batch by cp_shard, so the CP inner attention neither
         # all-gathers positions nor recomputes them in every layer.
@@ -124,11 +129,27 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
   class Config(Qwen35TransformerBlock.Config):
     pass
 
+  @property
+  def accepts_segment_ids(self) -> bool:
+    """Whether ``Qwen35Model.forward`` passes this block its ``segment_ids``.
+
+    The model computes them once per step from this rank's ``positions``.
+    Full attention takes them (under context parallelism the CP inner
+    attentions replace ids that do not cover the whole sequence). A
+    GatedDeltaNet takes them unless its inner module is the CP one
+    (``cp_gated_delta.CPTpuInnerGatedDeltaNet``), which derives the whole
+    sequence's document boundaries itself.
+    """
+    if self.full_attn:
+      return True
+    return getattr(self.attn, "accepts_segment_ids", False)
+
   def forward(
       self,
       x_TD: torch.Tensor,
       attention_masks: Qwen35AttentionMaskDict | None,
       positions: torch.Tensor | None = None,
+      segment_ids: torch.Tensor | None = None,
       *,
       padding_mask: torch.Tensor | None = None,
       full_positions: torch.Tensor | None = None,
@@ -141,7 +162,8 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
     )
     h_TD = self.attention_norm(x_TD)
     # TPU: both layer types get `positions` (upstream: full attention only),
-    # and their whole-sequence document boundaries under CP only.
+    # the per-step `segment_ids` when the model computed them, and their
+    # whole-sequence document boundaries under CP only.
     if self.full_attn:
       cp_kwargs = {"full_segment_ids": full_segment_ids}
     else:
@@ -151,6 +173,7 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
         layer_mask,
         positions,
         **{k: v for k, v in cp_kwargs.items() if v is not None},
+        **({} if segment_ids is None else {"segment_ids": segment_ids}),
     )
     x_TD = x_TD + h_TD
 

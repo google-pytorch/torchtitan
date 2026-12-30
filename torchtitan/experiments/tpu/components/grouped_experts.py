@@ -559,6 +559,19 @@ class TpuGroupedExperts(GroupedExperts):
             w2_EKN = w2_EKN.transpose(-2, -1)
         return w1_EKN, w2_EKN, w3_EKN
 
+    def expert_hidden_dim(
+        self, experts_params: dict[str, torch.Tensor] | None = None
+    ) -> int:
+        """Returns the expert FFN hidden dimension ``F`` without unsharding."""
+        if experts_params is not None:
+            if "w2_EFD" in experts_params:
+                return int(experts_params["w2_EFD"].shape[1])
+            if "w2_EDF" in experts_params:
+                return int(experts_params["w2_EDF"].shape[2])
+        if self.use_kernel_native_weight_layout:
+            return int(self.w2_EFD.shape[1])
+        return int(self.w2_EDF.shape[2])
+
     def resolve_gmm_v2_weights(
         self,
         *,
@@ -810,10 +823,17 @@ class TpuGroupedExperts(GroupedExperts):
                         "BF16 fused backward gather requires row_scale_R,"
                         " src_rows, and blocks on RoeFusedCombine."
                     )
-                if w2_EKN.shape[1] % 128 != 0:
+                from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (
+                    supports_bf16_bwd_gather,
+                )
+
+                if not supports_bf16_bwd_gather(
+                    x_RD.shape[0], w2_EKN.shape[1], x_RD.shape[1]
+                ):
                     raise ValueError(
-                        "BF16 fused backward gather requires F % 128 == 0,"
-                        f" got w2 shape {tuple(w2_EKN.shape)}."
+                        "BF16 fused backward gather does not support shape"
+                        f" (M={x_RD.shape[0]}, F={w2_EKN.shape[1]},"
+                        f" D={x_RD.shape[1]})."
                     )
                 return gmm_v2_swiglu_combine_mlp(
                     x_RD.bfloat16(),

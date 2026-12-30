@@ -161,6 +161,159 @@ class Bf16DgradTiles:
 
 
 DEFAULT_BF16_DGRAD_TILES = Bf16DgradTiles()
+_VMEM_BUDGET_FRACTION = 0.98
+
+
+def _default_vmem_limit_bytes() -> int | None:
+  try:
+    return int(pltpu.get_tpu_info().vmem_capacity_bytes * _VMEM_BUDGET_FRACTION)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+
+
+def estimate_bf16_dgrad_vmem_bytes(
+    size_f: int,
+    size_d: int,
+    tiles: Bf16DgradTiles,
+) -> int:
+  """Estimates VMEM scratch bytes allocated by ``linear_bwd_dgrad_bf16``."""
+  tile_rows = tiles.tile_rows
+  num_w_bufs = 1 if tiles.stream_w else 2
+  bf16_bytes = 2
+  f32_bytes = 4
+  gbuf = 2 * tile_rows * size_d * bf16_bytes
+  w_buf = num_w_bufs * size_f * size_d * bf16_bytes
+  bank_buf = 2 * tile_rows * (2 * size_f) * bf16_bytes
+  coef_buf = 2 * tile_rows * LANES * f32_bytes
+  ggo_buf = 2 * tile_rows * (2 * size_f) * bf16_bytes
+  gc_buf = 2 * tile_rows * LANES * f32_bytes
+  hidden_buf = 2 * tile_rows * size_f * bf16_bytes
+  x2d_buf = 2 * tile_rows * size_d * bf16_bytes
+  return (
+      gbuf
+      + w_buf
+      + bank_buf
+      + coef_buf
+      + ggo_buf
+      + gc_buf
+      + hidden_buf
+      + x2d_buf
+  )
+
+
+def _is_valid_tile_k(tile_k: int, size_d: int) -> bool:
+  if tile_k <= 0 or tile_k % LANES != 0 or size_d % tile_k != 0:
+    return False
+  tile_d0 = tile_k // LANES
+  rows_per_tok = tile_d0 // 2
+  return (
+      tile_d0 % 2 == 0
+      and (tile_d0 % 8 == 0 or tile_k == size_d)
+      and rows_per_tok > 0
+      and (rows_per_tok % 8 == 0 or 8 % rows_per_tok == 0)
+  )
+
+
+def resolve_bf16_dgrad_tiles(
+    size_m: int,
+    size_f: int,
+    size_d: int,
+    *,
+    tiles: Bf16DgradTiles | None = None,
+    vmem_limit_bytes: int | None = None,
+) -> Bf16DgradTiles | None:
+  """Resolves valid ``Bf16DgradTiles`` for ``(M, F, D)``, or ``None`` if unsupported.
+
+  Single source of truth for ``linear_bwd_dgrad_bf16`` shape, relayout, and
+  VMEM capacity constraints. When ``tiles`` is ``None``, automatically halves
+  ``tile_rows`` down to ``_SUBLANE`` if needed to fit within
+  ``vmem_limit_bytes`` (queried from ``pltpu.get_tpu_info()`` when running on a
+  TPU or abstract TPU mesh).
+  """
+  if (
+      size_m <= 0
+      or size_m % _SUBLANE != 0
+      or size_f <= 0
+      or size_d <= 0
+      or size_d % LANES != 0
+  ):
+    return None
+
+  auto_tiles = tiles is None
+  base = DEFAULT_BF16_DGRAD_TILES if auto_tiles else tiles
+  if base.tile_rows <= 0 or base.bucket_rows <= 0:
+    return None
+
+  tile_rows = min(base.tile_rows, size_m)
+  bucket_rows = math.gcd(tile_rows, base.bucket_rows)
+  if (
+      tile_rows % _SUBLANE != 0
+      or bucket_rows % _SUBLANE != 0
+      or tile_rows % bucket_rows != 0
+  ):
+    return None
+
+  tile_k = min(base.tile_k, size_d)
+  if not _is_valid_tile_k(tile_k, size_d):
+    return None
+
+  tile_n = math.gcd(min(base.tile_n, size_f), size_f)
+  if tile_n <= 0 or size_f % tile_n != 0 or tile_n % LANES != 0:
+    return None
+
+  dot_k = base.dot_k
+  if dot_k != 0 and (dot_k < 0 or size_d % dot_k != 0 or dot_k % LANES != 0):
+    return None
+
+  limit = (
+      vmem_limit_bytes
+      if vmem_limit_bytes is not None
+      else _default_vmem_limit_bytes()
+  )
+  resolved = dataclasses.replace(
+      base,
+      tile_rows=tile_rows,
+      bucket_rows=bucket_rows,
+      tile_n=tile_n,
+      tile_k=tile_k,
+      dot_k=dot_k,
+  )
+  if limit is None:
+    return resolved
+
+  while estimate_bf16_dgrad_vmem_bytes(size_f, size_d, resolved) > limit:
+    if not auto_tiles or resolved.tile_rows <= _SUBLANE:
+      return None
+    next_rows = (resolved.tile_rows // 2 // _SUBLANE) * _SUBLANE
+    if next_rows < _SUBLANE or next_rows >= resolved.tile_rows:
+      return None
+    resolved = dataclasses.replace(
+        resolved,
+        tile_rows=next_rows,
+        bucket_rows=math.gcd(next_rows, resolved.bucket_rows),
+    )
+  return resolved
+
+
+def supports_bf16_bwd_gather(
+    size_m: int,
+    size_f: int,
+    size_d: int,
+    *,
+    tiles: Bf16DgradTiles | None = None,
+    vmem_limit_bytes: int | None = None,
+) -> bool:
+  """Returns whether ``linear_bwd_dgrad_bf16`` supports ``(M, F, D)``."""
+  return (
+      resolve_bf16_dgrad_tiles(
+          size_m,
+          size_f,
+          size_d,
+          tiles=tiles,
+          vmem_limit_bytes=vmem_limit_bytes,
+      )
+      is not None
+  )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -563,10 +716,17 @@ def linear_bwd_dgrad_bf16(
     `(d_gate_up [M, 2F] bf16, d_row_scale [M, 1] f32, hidden [M, F] bf16,
       dy_out [M, D] bf16)`. Rows past `sum(group_sizes)` are undefined.
   """
-  if tiles is None:
-    tiles = DEFAULT_BF16_DGRAD_TILES
   num_experts, size_f, size_d = w2.shape
   size_m = gate_up.shape[0]
+  if tiles is None:
+    resolved_default = resolve_bf16_dgrad_tiles(
+        size_m, size_f, size_d, vmem_limit_bytes=vmem_limit_bytes
+    )
+    tiles = (
+        resolved_default
+        if resolved_default is not None
+        else DEFAULT_BF16_DGRAD_TILES
+    )
   if w2.dtype != jnp.bfloat16:
     raise ValueError(f"w2 must be bfloat16; got {w2.dtype}.")
   if (
@@ -603,14 +763,7 @@ def linear_bwd_dgrad_bf16(
     )
   tile_k = min(tiles.tile_k, size_d)
   tile_d0 = tile_k // LANES
-  rows_per_tok = tile_d0 // 2
-  if (
-      size_d % tile_k
-      or tile_d0 % 2
-      or (tile_d0 % 8 and tile_k != size_d)
-      or rows_per_tok == 0
-      or (rows_per_tok % 8 != 0 and 8 % rows_per_tok != 0)
-  ):
+  if not _is_valid_tile_k(tile_k, size_d):
     raise ValueError(f"Unsupported tile_k {tile_k} for D {size_d}.")
   num_k = size_d // tile_k
   block_d0 = tile_d0
@@ -624,7 +777,24 @@ def linear_bwd_dgrad_bf16(
   max_gm = max_tiles(num_experts, size_m, tile_rows)
   idx_window = _cdiv(tile_rows, _IDX_ALIGN) * _IDX_ALIGN + _IDX_ALIGN
   if vmem_limit_bytes is None:
-    vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98)
+    vmem_limit_bytes = int(
+        pltpu.get_tpu_info().vmem_capacity_bytes * _VMEM_BUDGET_FRACTION
+    )
+  resolved_tiles = dataclasses.replace(
+      tiles,
+      tile_rows=tile_rows,
+      bucket_rows=bucket_rows,
+      tile_n=tile_n,
+      tile_k=tile_k,
+      dot_k=dot_k,
+  )
+  est_vmem = estimate_bf16_dgrad_vmem_bytes(size_f, size_d, resolved_tiles)
+  if est_vmem > vmem_limit_bytes:
+    raise ValueError(
+        f"linear_bwd_dgrad_bf16 scratch VMEM ({est_vmem / 1024**2:.2f} MiB)"
+        f" exceeds limit ({vmem_limit_bytes / 1024**2:.2f} MiB) for"
+        f" F={size_f}, D={size_d}, tiles={resolved_tiles}."
+    )
 
   indices = indices.astype(jnp.int32)
   num_indices = indices.shape[0]
@@ -727,5 +897,8 @@ def linear_bwd_dgrad_bf16(
 __all__ = [
     "Bf16DgradTiles",
     "DEFAULT_BF16_DGRAD_TILES",
+    "estimate_bf16_dgrad_vmem_bytes",
     "linear_bwd_dgrad_bf16",
+    "resolve_bf16_dgrad_tiles",
+    "supports_bf16_bwd_gather",
 ]

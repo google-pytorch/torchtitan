@@ -2551,9 +2551,32 @@ def _routing_bits(t: torch.Tensor) -> torch.Tensor:
     return t.view(torch.int32 if t.element_size() == 4 else torch.int16)
 
 
+def _bf16_float_round_trip(t: torch.Tensor) -> torch.Tensor:
+    """A BF16 -> FP32 -> BF16 trip as a TPU may run it on a BF16 buffer.
+
+    Flushes subnormals to zero and canonicalizes NaNs, which a
+    pure-data-movement path would not.
+    """
+    if t.dtype != torch.bfloat16:
+        return t
+    exponent = (t.view(torch.int16).to(torch.int32) >> 7) & 0xFF
+    out = t.float()
+    out = torch.where(exponent == 0, torch.zeros_like(out), out)
+    out = torch.where(torch.isnan(out), torch.full_like(out, float("nan")), out)
+    return out.bfloat16()
+
+
 @pytest.mark.parametrize("scores_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("row_shape", [(2, 128), (256,)])
-def test_pack_routing_rows_round_trips_bits(scores_dtype, row_shape):
+@pytest.mark.parametrize("float_round_trip", [False, True])
+def test_pack_routing_rows_round_trips_bits(
+    scores_dtype, row_shape, float_round_trip
+):
+    """Bit-exact round trip, also through a flushing BF16 -> FP32 -> BF16 trip.
+
+    Every packed word is a normal BF16 number, so no subnormal, NaN or
+    infinity reaches the buffer even for those score bits and small ids.
+    """
     from torchtitan.experiments.tpu.components import token_dispatcher as td
 
     num_ranks, num_tokens, top_k = 3, 7, 4
@@ -2570,7 +2593,7 @@ def test_pack_routing_rows_round_trips_bits(scores_dtype, row_shape):
     if scores_dtype == torch.float32:
         scores.view(torch.int32).view(-1)[specials.numel()] = 0x7FC12345
     ids = torch.randint(0, 512, (num_ranks * num_tokens, top_k), generator=generator)
-    ids.view(-1)[:3] = torch.tensor([0, 513, 2**15 - 1])
+    ids.view(-1)[:3] = torch.tensor([0, 513, 2**12 - 1])
 
     row_elems = 256
     num_rows = td.roe_routing_pad_rows(num_tokens, row_elems, top_k, scores_dtype)
@@ -2589,6 +2612,12 @@ def test_pack_routing_rows_round_trips_bits(scores_dtype, row_shape):
     )
     assert rows.dtype == torch.bfloat16
     assert rows.shape == (num_ranks, num_rows, *row_shape)
+    words = num_tokens * td.roe_routing_words_per_token(top_k, scores_dtype)
+    used = rows.reshape(num_ranks, -1)[:, :words].float()
+    assert torch.isfinite(used).all()
+    assert ((used.abs() >= 2**-15) & (used.abs() < 2)).all()
+    if float_round_trip:
+        rows = _bf16_float_round_trip(rows)
     got_scores, got_ids = td.unpack_routing_rows(
         rows, num_tokens=num_tokens, top_k=top_k, scores_dtype=scores_dtype
     )
@@ -2601,8 +2630,8 @@ def test_pack_routing_rows_round_trips_bits(scores_dtype, row_shape):
     "num_tokens, row_elems, top_k, scores_dtype, expected",
     [
         # Qwen3.5-397B: 4096 tokens/microbatch, D = 4096, top-10, FP32 scores:
-        # 30 rows of 3 * 10 words per token, rounded up to 4096 + 32 rows.
-        (4096, 4096, 10, torch.float32, 32),
+        # 40 rows of 4 * 10 words per token, rounded up to 4096 + 48 rows.
+        (4096, 4096, 10, torch.float32, 48),
         (4096, 4096, 10, torch.bfloat16, 32),
         (6, 256, 2, torch.float32, 10),
         (16, 128, 8, torch.float32, 16),
@@ -2667,7 +2696,7 @@ def test_fused_routing_all_gather_traces_with_same_width_bitcasts():
     [
         (dict(ep_quantize_token_all_gather=True), "ep_quantize_token_all_gather"),
         (dict(ep_overflow_mode="chunked"), "chunked"),
-        (dict(num_experts=2**15), "int16"),
+        (dict(num_experts=2**12), "12 bits"),
     ],
 )
 def test_fused_routing_token_all_gather_rejects_unsupported(kwargs, match):

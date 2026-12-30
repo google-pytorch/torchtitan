@@ -709,8 +709,29 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
     torch.testing.assert_close(dx, dx_bf16)
 
 
+def _bf16_float_round_trip(t: torch.Tensor) -> torch.Tensor:
+    """A BF16 -> FP32 -> BF16 trip with flush-to-zero and NaN canonicalization.
+
+    Stands in for a TPU that handles a gathered BF16 buffer as floats rather
+    than moving its bits.
+    """
+    if t.dtype != torch.bfloat16:
+        return t
+    exponent = (t.view(torch.int16).to(torch.int32) >> 7) & 0xFF
+    out = t.float()
+    out = torch.where(exponent == 0, torch.zeros_like(out), out)
+    out = torch.where(torch.isnan(out), torch.full_like(out, float("nan")), out)
+    return out.bfloat16()
+
+
 def _run_roe_fused_routing_token_ag(
-    device, rank, world_size, roe_3d_tokens, scores_dtype, scale_before_down_proj
+    device,
+    rank,
+    world_size,
+    roe_3d_tokens,
+    scores_dtype,
+    scale_before_down_proj,
+    float_round_trip=False,
 ):
     """``roe_fuse_routing_into_token_ag``: one all-gather, bit-identical results.
 
@@ -763,7 +784,11 @@ def _run_roe_fused_routing_token_ag(
 
         def recording_all_gather(t, *args):
             gathered.append((t.dtype, tuple(t.shape)))
-            return ep_all_gather(t, *args)
+            out = ep_all_gather(t, *args)
+            # With `float_round_trip`, every gathered BF16 buffer (the tokens
+            # in both runs, plus the routing rows when fused) takes a
+            # flushing float trip.
+            return _bf16_float_round_trip(out) if float_round_trip else out
 
         def recording_reduce_scatter(t, *args):
             scattered.append((t.dtype, tuple(t.shape)))
@@ -826,6 +851,102 @@ def _run_roe_fused_routing_token_ag(
     torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
     torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
     torch.testing.assert_close(dscores, ref_dscores, rtol=0, atol=0)
+
+
+def _run_roe_fused_routing_round_robin_recompute(
+    device, rank, world_size, float_round_trip
+):
+    """Round-robin router, routing recomputed in backward: same values and grads.
+
+    The balanced recipe's ``TpuRoundRobinTokenChoiceTopKRouter`` gives every
+    rank the same input-independent ids (``arange % E``, small ids included),
+    and it saves neither ``moe.routing`` nor ``moe.roe_routing``, so backward
+    recomputes the router, the (fused) all-gather and the routing tables.
+    ``torch.utils.checkpoint`` recomputes the router, dispatch and combine
+    here the same way. The fused all-gather must give bit-identical outputs
+    and token and router-gate gradients, also when the gathered BF16 buffer
+    takes a flushing float trip (``float_round_trip``).
+    """
+    from torchtitan.experiments.tpu.components import token_dispatcher as td
+    from torchtitan.experiments.tpu.components.router import (
+        TpuRoundRobinTokenChoiceTopKRouter,
+    )
+    from torchtitan.models.common.activation import Softmax
+    from torchtitan.models.common.linear import RouterGateLinear
+    import torch.utils.checkpoint
+
+    num_experts, top_k, tokens_per_rank, dim = 8, 2, 6, 2048
+    torch.manual_seed(23)
+    global_x = torch.randn(tokens_per_rank * world_size, dim, device=device)
+    global_x = global_x.to(torch.bfloat16)
+    gate_w = 0.05 * torch.randn(num_experts, dim, device=device)
+    s = rank * tokens_per_rank
+    e = s + tokens_per_rank
+    torch.manual_seed(900 + rank)
+    local_grad = torch.randn(tokens_per_rank, dim, device=device).to(torch.bfloat16)
+
+    def run(fuse):
+        router = TpuRoundRobinTokenChoiceTopKRouter.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            gate=RouterGateLinear.Config(
+                in_features=dim,
+                out_features=num_experts,
+                bias=False,
+                param_init={"weight": torch.nn.init.zeros_},
+            ),
+            score_func=Softmax.Config(),
+        ).build()
+        router.eval()  # No load-balancing counters needed here.
+        with torch.no_grad():
+            router.gate.weight.copy_(gate_w)
+        dispatcher = _CpuRoETokenDispatcher.Config(
+            num_experts=num_experts,
+            top_k=top_k,
+            ep_transport="ring_of_experts",
+            roe_3d_tokens=True,
+            roe_fuse_routing_into_token_ag=fuse,
+        ).build()
+        dispatcher.enable_row_scale_dispatch()
+        dispatcher.ep_mesh = init_device_mesh(
+            device.type, (world_size,), mesh_dim_names=("ep",)
+        )
+        holder = _RankHolder(rank, device)
+        dispatcher.bind_ep_rank_holder(holder)
+        ep_all_gather = td._ep_all_gather_impl
+
+        def maybe_flushing_all_gather(t, *args):
+            out = ep_all_gather(t, *args)
+            return _bf16_float_round_trip(out) if float_round_trip else out
+
+        def moe(x):
+            scores, ids, _ = router(x.float())
+            assert torch.equal(
+                ids, torch.arange(ids.numel()).reshape(ids.shape) % num_experts
+            )
+            counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+            routed, _, metadata = dispatcher.dispatch(x, scores, ids, counts)
+            routed = routed * 1.5 * metadata.row_scale_R.unsqueeze(-1).to(
+                routed.dtype
+            )
+            metadata = replace(metadata, row_scale_applied=True)
+            return dispatcher.combine(routed, metadata, x)
+
+        x = global_x[s:e].clone().requires_grad_()
+        with (
+            mock.patch.dict(sys.modules, {_RAGGED_GATHER_TC: _fake_roe_kernels([])}),
+            mock.patch.object(td, "_ep_all_gather_impl", maybe_flushing_all_gather),
+        ):
+            out = torch.utils.checkpoint.checkpoint(moe, x, use_reentrant=False)
+            out.backward(local_grad)
+        return out.detach(), x.grad, router.gate.weight.grad
+
+    out, dx, dgate = run(True)
+    ref_out, ref_dx, ref_dgate = run(False)
+    assert dgate is not None and float(dgate.abs().sum()) > 0
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+    torch.testing.assert_close(dgate, ref_dgate, rtol=0, atol=0)
 
 
 class RoeTokenLayoutTest(parameterized.TestCase):
@@ -898,14 +1019,22 @@ class RoeTokenLayoutTest(parameterized.TestCase):
         )
 
     @parameterized.parameters(
-        # (ep_size, roe_3d_tokens, scores dtype, scale_before_down_proj)
-        (2, True, torch.float32, False),
-        (2, False, torch.float32, True),
-        (4, True, torch.float32, True),
-        (2, True, torch.bfloat16, False),
+        # (ep_size, roe_3d_tokens, scores dtype, scale_before_down_proj,
+        #  flushing float trip of the gathered BF16 buffers)
+        (2, True, torch.float32, False, False),
+        (2, False, torch.float32, True, False),
+        (4, True, torch.float32, True, False),
+        (2, True, torch.bfloat16, False, False),
+        (2, True, torch.float32, True, True),
+        (2, False, torch.bfloat16, False, True),
     )
     def test_fused_routing_token_all_gather_matches_separate_gathers(
-        self, ep_size, roe_3d_tokens, scores_dtype, scale_before_down_proj
+        self,
+        ep_size,
+        roe_3d_tokens,
+        scores_dtype,
+        scale_before_down_proj,
+        float_round_trip,
     ):
         distributed.run_distributed(
             ep_size,
@@ -914,6 +1043,18 @@ class RoeTokenLayoutTest(parameterized.TestCase):
             roe_3d_tokens,
             scores_dtype,
             scale_before_down_proj,
+            float_round_trip,
+        )
+
+    @parameterized.parameters((2, False), (2, True), (4, True))
+    def test_fused_routing_round_robin_router_recompute_matches(
+        self, ep_size, float_round_trip
+    ):
+        distributed.run_distributed(
+            ep_size,
+            device_type.AcceleratorDeviceType.CPU,
+            _run_roe_fused_routing_round_robin_recompute,
+            float_round_trip,
         )
 
 

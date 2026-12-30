@@ -569,20 +569,32 @@ class _EpAllGather(torch.autograd.Function):
 # `roe_fuse_routing_into_token_ag`: each rank's tokens plus its routing rows
 # are a multiple of this many rows (the BF16 `(16, 128)` tile of 2D tokens).
 _ROUTING_ROWS_ALIGN = 16
+# Bits of routing data per 16-bit word of the routing rows. Each word is
+# written as a normal BF16 number in +-[2**-15, 2): sign = bit 11, exponent
+# field = 112 + bits 10..7, mantissa = bits 6..0. A word is therefore never a
+# subnormal, zero, infinity or NaN, so it survives anything that treats the
+# BF16 token buffer as floating point (a BF16 -> FP32 -> BF16 round trip,
+# flush-to-zero, NaN canonicalization), not only pure data movement.
+_ROUTING_WORD_BITS = 12
+_ROUTING_WORD_BASE = 0x3800  # Exponent field 112: 2**-15.
 
 
-def roe_routing_words_per_token(top_k: int, scores_dtype: torch.dtype) -> int:
-  """16-bit words per token in the routing rows of ``pack_routing_rows``.
-
-  The bits of the ``top_k`` scores (two words per FP32 score, one per 16-bit
-  score) and one int16 word per expert id.
-  """
+def _routing_score_fields(scores_dtype: torch.dtype) -> int:
+  """12-bit fields per routing score: 3 for 32-bit scores, 2 for 16-bit."""
   itemsize = torch.empty((), dtype=scores_dtype).element_size()
   if itemsize not in (2, 4):
     raise ValueError(
         f"routing rows hold 16-bit or 32-bit scores, got {scores_dtype}"
     )
-  return top_k * (itemsize // 2) + top_k
+  return -(-itemsize * 8 // _ROUTING_WORD_BITS)
+
+
+def roe_routing_words_per_token(top_k: int, scores_dtype: torch.dtype) -> int:
+  """16-bit words per token in the routing rows of ``pack_routing_rows``.
+
+  Per route, the score's 12-bit fields and one word for the expert id.
+  """
+  return top_k * (_routing_score_fields(scores_dtype) + 1)
 
 
 def roe_routing_pad_rows(
@@ -605,39 +617,39 @@ def pack_routing_rows(
     row_shape: tuple[int, ...],
     dtype: torch.dtype,
 ) -> torch.Tensor:
-  """Packs ``[T, K]`` scores and expert ids bit for bit into token-shaped rows.
+  """Packs ``[T, K]`` scores and expert ids exactly into token-shaped rows.
 
-  Returns ``[num_rows, *row_shape]`` rows of the 16-bit token ``dtype``. Row
-  ``r`` word ``j`` (flattened) is word ``r * prod(row_shape) + j`` of the
-  ``[T, C]`` int16 words (``C = roe_routing_words_per_token``): per token the
-  scores' high halves, their low halves (FP32 scores only), then the expert
-  ids, zero-padded at the end. Only same-width bitcasts and integer ops, so
-  ``unpack_routing_rows`` recovers both exactly. Expert ids must fit int16.
+  Returns ``[num_rows, *row_shape]`` rows of the 16-bit token ``dtype``. The
+  flattened rows hold, per token and route, the 12-bit fields of the score's
+  bits (low to high) and the expert id, each as one normal BF16 word (see
+  ``_ROUTING_WORD_BITS``), zero-padded at the end. Integer ops and
+  same-width bitcasts only; ``unpack_routing_rows`` recovers both bit for
+  bit. Expert ids must be below ``2**12``.
   """
   if torch.empty((), dtype=dtype).element_size() != 2:
     raise ValueError(f"routing rows need a 16-bit token dtype, got {dtype}")
   scores_TK = scores_TK.contiguous()
   if scores_TK.element_size() == 4:
     bits = scores_TK.view(torch.int32)
-    hi = bits >> 16  # Arithmetic shift: in [-2**15, 2**15).
-    lo = bits & 0xFFFF
-    lo = torch.where(lo >= 0x8000, lo - 0x10000, lo)  # Two's complement.
-    score_words = torch.cat([hi, lo], dim=-1).to(torch.int16)
+    fields = [bits & 0xFFF, (bits >> 12) & 0xFFF, (bits >> 24) & 0xFF]
   elif scores_TK.element_size() == 2:
-    score_words = scores_TK.view(torch.int16)
+    bits = scores_TK.view(torch.int16).to(torch.int32) & 0xFFFF
+    fields = [bits & 0xFFF, bits >> 12]
   else:
     raise ValueError(
         f"routing rows hold 16-bit or 32-bit scores, got {scores_TK.dtype}"
     )
-  words = torch.cat([score_words, ids_TK.to(torch.int16)], dim=-1).reshape(-1)
-  row_elems = math.prod(row_shape)
-  num_pad = num_rows * row_elems - words.numel()
+  v = torch.stack([*fields, ids_TK.to(torch.int32)], dim=-1)
+  # 12-bit value -> int16 bits of a normal BF16 (two's complement for bit 11).
+  words = ((v & 0x7FF) | _ROUTING_WORD_BASE) - (v & 0x800) * 16
+  words = words.to(torch.int16).reshape(-1)
+  num_pad = num_rows * math.prod(row_shape) - words.numel()
   if num_pad < 0:
     raise ValueError(
         f"{words.numel()} routing words do not fit {num_rows} rows of"
-        f" {row_elems} elements"
+        f" {math.prod(row_shape)} elements"
     )
-  words = torch.cat([words, words.new_zeros((num_pad,))])
+  words = F.pad(words, (0, num_pad))
   return words.view(dtype).reshape(num_rows, *row_shape)
 
 
@@ -657,18 +669,24 @@ def unpack_routing_rows(
   all-gather they replace.
   """
   ep_size = rows.shape[0]
-  c = roe_routing_words_per_token(top_k, scores_dtype)
-  words = rows.reshape(ep_size, -1).view(torch.int16)
-  words = words[:, : num_tokens * c].reshape(ep_size * num_tokens, c)
-  if torch.empty((), dtype=scores_dtype).element_size() == 4:
-    hi = words[:, :top_k].to(torch.int32)
-    lo = words[:, top_k : 2 * top_k].to(torch.int32) & 0xFFFF
-    # Exact in int32: hi * 2**16 is in [-2**31, 2**31 - 2**16].
-    scores = (hi * 0x10000 + lo).view(scores_dtype)
+  num_fields = _routing_score_fields(scores_dtype) + 1
+  words = rows.view(torch.int16).reshape(ep_size, -1)
+  words = words[:, : num_tokens * top_k * num_fields]
+  u = words.reshape(ep_size * num_tokens, top_k, num_fields).to(torch.int32)
+  # Bits 10..0 are the low bits; the BF16 sign (bit 15) is bit 11.
+  v = (u & 0x7FF) | ((u >> 4) & 0x800)
+  if num_fields == 4:
+    # The top field is the score's sign and exponent byte; as a signed byte,
+    # the sum below stays inside int32.
+    top = v[..., 2] - ((v[..., 2] & 0x80) << 1)
+    bits = v[..., 0] + v[..., 1] * 0x1000 + top * 0x1000000
+    scores = bits.view(scores_dtype)
   else:
-    scores = words[:, :top_k].contiguous().view(scores_dtype)
+    top = v[..., 1] - ((v[..., 1] & 0x8) << 1)
+    bits = v[..., 0] + top * 0x1000
+    scores = bits.to(torch.int16).view(scores_dtype)
   with annotate_region(MOE_ROUTING):
-    ids = words[:, c - top_k :].to(torch.int32)
+    ids = v[..., num_fields - 1].contiguous()
   return scores, ids
 
 
@@ -1517,19 +1535,23 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     # "ring_of_experts" only: send each token's top-k routing scores and expert
     # ids in the token all-gather instead of two separate EP all-gathers. The
     # dispatch appends `roe_routing_pad_rows` token-shaped rows to the rank's
-    # 16-bit tokens that hold the scores' and ids' bits
-    # (`pack_routing_rows`), all-gathers them in one collective, and unpacks
-    # the scores and ids from the gathered buffer: same bits, same gradients.
+    # 16-bit tokens that hold the scores' and ids' bits, 12 bits per word, each
+    # word a normal BF16 number (`pack_routing_rows`), all-gathers them in one
+    # collective, and unpacks the scores and ids from the gathered buffer:
+    # same bits, same gradients, even if XLA handles the buffer as floats.
     # The routing tables index the gathered buffer's token rows around the
     # routing rows (`roe_compute_routing(rank_pad_rows=...)`), so neither the
     # gathered tokens nor the combine output are copied; the combine
     # reduce-scatter moves the routing rows as zeros and drops them. About
-    # 3 * top_k * 2 bytes more per token (FP32 scores), e.g. 32 rows per 4096
-    # tokens at D = 4096 (+0.8%). The small routing all-gathers are not
-    # SparseCore-offloaded by the dual-SparseCore pass (FP32 / int32, under
-    # `min_bytes`) and wait synchronously on the TensorCore; this moves them
-    # into the token all-gather. Needs 16-bit tokens and expert ids below
-    # 2**15; FP8 token all-gathers (`ep_quantize_token_all_gather`) and
+    # 4 * top_k * 2 bytes more per token (FP32 scores), e.g. 48 rows per 4096
+    # tokens at D = 4096 and top_k = 10 (+1.2%). The small routing all-gathers
+    # are not SparseCore-offloaded by the dual-SparseCore pass (FP32 / int32,
+    # under `min_bytes`) and wait synchronously on the TensorCore; this moves
+    # them into the token all-gather. The routing then waits for the token
+    # all-gather, so it does not pay off for routers whose ids do not depend
+    # on the input (e.g. the round-robin router): keep it off for them. Needs
+    # 16-bit tokens and expert ids below 2**12;
+    # FP8 token all-gathers (`ep_quantize_token_all_gather`) and
     # `ep_overflow_mode="chunked"` are not supported. Dispatches with
     # pre-gathered routing (`TpuRoutedExperts.pack_routing_all_gather`) and
     # other token dtypes keep the separate all-gathers. Off by default.
@@ -1645,10 +1667,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             "roe_fuse_routing_into_token_ag does not support"
             " ep_overflow_mode='chunked'"
         )
-      # Expert ids, and the padding-route id `num_experts + 1`, fit int16.
-      if config.num_experts + 1 >= 2**15:
+      # Expert ids, and the padding-route id `num_experts + 1`, fit 12 bits.
+      if config.num_experts + 1 >= 2**12:
         raise ValueError(
-            "roe_fuse_routing_into_token_ag packs expert ids as int16; got"
+            "roe_fuse_routing_into_token_ag packs expert ids in 12 bits; got"
             f" num_experts={config.num_experts}"
         )
     self.reuse_inverse_perm = config.reuse_inverse_perm

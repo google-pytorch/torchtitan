@@ -392,6 +392,7 @@ def _maybe_dual_sc_mlir_rewrite(
                     + stats["sc0_rs"]
                     + stats["sc1_ag"]
                     + stats["sc1_rs"]
+                    + stats.get("sc01_ag", 0)
                     + stats.get("sc_small_ep_rs", 0)
                 )
                 t_rw = time.time() - t0

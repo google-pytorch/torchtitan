@@ -64,6 +64,10 @@ def indexer_attention(
     use_pallas_mask_bits_indexer: bool = False,
     save_output_fp8: bool = False,
     fused_output_quant: bool = False,
+    sparse_mla_qb: int | None = None,
+    sparse_mla_seg: int | None = None,
+    cp_reduce_dtype: str = "float32",
+    index_share_block_size: int = 1,
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
 
@@ -102,10 +106,16 @@ def indexer_attention(
       threshold_search=threshold_search,
   )
   inner_attention = attention.inner_attention
-  if type(inner_attention) is ScaledDotProductInnerAttention.Config:
+  if (
+      sparse_attention != "absorbed"
+      and type(inner_attention) is ScaledDotProductInnerAttention.Config
+  ):
     # Plain ScaledDotProductInnerAttention ignores positions/segment_ids on the
     # short-sequence (S <= topk) reference fallback; swap for the packed-document-
     # aware subclass (window_size=None), which Splash/Tokamax patches still match.
+    # Absorbed mode handles packed masks inside _absorbed_sparse_mla and leaves
+    # ScaledDotProductInnerAttention.Config intact so ContextParallelTransform
+    # can convert it to KVAllGatherCPScaledDotProductInnerAttention.Config.
     inner_attention = derive(
         inner_attention, SlidingWindowScaledDotProductInnerAttention.Config
     )
@@ -117,6 +127,10 @@ def indexer_attention(
       use_pallas_mask_bits_indexer=use_pallas_mask_bits_indexer,
       save_output_fp8=save_output_fp8,
       fused_output_quant=fused_output_quant,
+      sparse_mla_qb=sparse_mla_qb,
+      sparse_mla_seg=sparse_mla_seg,
+      cp_reduce_dtype=cp_reduce_dtype,
+      index_share_block_size=index_share_block_size,
   )
 
 

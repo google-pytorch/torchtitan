@@ -183,7 +183,8 @@ ROUTING_REGION = SaveRegion(name=MOE_ROUTING, select=select_routing)
 # ``pallas::mla_splash_attn_fwd_fp8_output`` when o is kept in e4m3.
 _SPLASH_FORWARD_OP_NAME = re.compile(
     r"pallas::(?:splash_attn_fwd_[0-9a-f]{16}|tokamax_splash_attn_fwd"
-    r"|mla_splash_attn_fwd(?:_fp8_output)?|mla_sparse_expanded_joint_fwd)"
+    r"|mla_splash_attn_fwd(?:_fp8_output)?|mla_sparse_expanded_joint_fwd"
+    r"|sparse_mla_(?:absorbed|block_shared)_(?:wuv_fwd_fp8|(?:joint_)?fwd))"
 )
 
 
@@ -199,26 +200,35 @@ def _is_splash_forward_op(target: object) -> bool:
 
 
 def _is_fp8_output_splash_output(value: object) -> bool:
-    """Whether ``value`` is the MLA kernel's (e4m3 o, scales, LSE) triple.
+    """Whether ``value`` is the MLA/SparseMLA (e4m3 o, scales, LSE) triple.
 
     ``kernels/mla_attention.py``: o ``[B, S, H * 128]`` as int8 bits, FP32
     scales ``[B, S, H, 1]`` and FP32 LSE ``[B, H, 1, S]``.
+    ``kernels/sparse_mla_pallas.py``: same ``o`` and ``o_scale``, and FP32
+    LSE ``[B, S, H]``.
     """
     if not (isinstance(value, (tuple, list)) and len(value) == 3):
         return False
     if not all(isinstance(v, torch.Tensor) for v in value):
         return False
     o_q, o_scale, lse = value
-    if not (o_q.ndim == 3 and o_scale.ndim == 4 and lse.ndim == 4):
+    if not (o_q.ndim == 3 and o_scale.ndim == 4):
         return False
     batch, seq, width = o_q.shape
-    heads = lse.shape[1]
+    if lse.ndim == 4:
+        heads = lse.shape[1]
+        lse_ok = tuple(lse.shape) == (batch, heads, 1, seq)
+    elif lse.ndim == 3:
+        heads = lse.shape[2]
+        lse_ok = tuple(lse.shape) == (batch, seq, heads)
+    else:
+        return False
     return (
         o_q.dtype == torch.int8
         and o_scale.dtype == torch.float32
         and lse.dtype == torch.float32
         and tuple(o_scale.shape) == (batch, seq, heads, 1)
-        and tuple(lse.shape) == (batch, heads, 1, seq)
+        and lse_ok
         and width == heads * 128
     )
 

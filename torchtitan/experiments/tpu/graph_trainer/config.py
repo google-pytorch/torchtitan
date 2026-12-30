@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
-DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs", "fsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
@@ -102,6 +102,16 @@ class DualSparseCoreConfig:
   fsdp_group_sizes_auto: bool = False
   # Minimum tensor byte size (max of input/output) eligible for SC0/SC1 pinning.
   min_bytes: int = 256 * 1024
+  # Minimum tensor byte size for ``"fsdp_rs"`` dense FSDP reduce-scatter pinning
+  # (default 48 MiB pins deferred dWo/wq_b/wkv_b/shared.w13/shared.w2 >= 56 MiB
+  # while keeping <= 42 MiB wq_a/wkv_a/router.gate coalesced in all-reduce).
+  fsdp_rs_min_bytes: int = 48 * 1024**2
+  # When > 0, ``"fsdp_rs"`` reduce-scatters in ``[fsdp_rs_min_bytes, fsdp_rs_sc0_max_bytes)``
+  # are pinned to ``SC0`` (``core_ids: [0]``) so they serialize cleanly with EP
+  # traffic on ``SC0`` without shared Y-axis ICI contention against ``SC1``,
+  # while ``>= fsdp_rs_sc0_max_bytes`` stay pinned to ``SC1`` (``core_ids: [1]``).
+  # 0 keeps all ``"fsdp_rs"`` reduce-scatters on ``SC1``.
+  fsdp_rs_sc0_max_bytes: int = 0
   # Pin only ``bf16`` collectives, leaving small/unaligned ``f32``/``s32``
   # collectives untouched (unless ``offload_small_ep_rs`` is enabled).
   only_bf16: bool = True
@@ -539,7 +549,7 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
         "compile.dual_sc_collectives.min_bytes must be >= 0, got "
         f"{dual_sc.min_bytes}"
     )
-  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs"}
+  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs", "fsdp_rs"}
   invalid_ops = [op for op in dual_sc.pin_ops if op not in valid_ops]
   if invalid_ops:
     raise ValueError(
@@ -556,6 +566,16 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "Unknown compile.dual_sc_collectives.layout_pin "
         f"{dual_sc.layout_pin!r}; expected one of {list(valid_layout_pins)}"
+    )
+  if dual_sc.fsdp_rs_min_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.fsdp_rs_min_bytes must be >= 0, got "
+        f"{dual_sc.fsdp_rs_min_bytes}"
+    )
+  if dual_sc.fsdp_rs_sc0_max_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.fsdp_rs_sc0_max_bytes must be >= 0, got "
+        f"{dual_sc.fsdp_rs_sc0_max_bytes}"
     )
   if dual_sc.layout_pin_min_bytes < 0:
     raise ValueError(

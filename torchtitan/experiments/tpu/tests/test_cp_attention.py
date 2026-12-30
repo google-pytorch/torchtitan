@@ -428,6 +428,81 @@ class CPShardTest(parameterized.TestCase):
         lb._generate_indices().reshape(-1).tolist(),
     )
 
+  @parameterized.parameters(
+      (32, 2, 2), (64, 4, 2), (64, 4, 4), (128, 8, 4),
+  )
+  def test_striped_headtail_bijection_roundtrip_and_cp_shard(
+      self, seq_len, cp, stripes
+  ):
+    """Multi-stripe head-tail is a balanced bijection with exact round-trip."""
+    from torchtitan.experiments.tpu.distributed.headtail import (  # pylint: disable=g-import-not-at-top
+        headtail_chunk_order,
+    )
+
+    order = headtail_chunk_order(cp, stripes)
+    self.assertEqual(sorted(order), list(range(2 * cp * stripes)))
+
+    pos = headtail_positions(seq_len, cp, stripes)
+    self.assertEqual(sorted(pos.tolist()), list(range(seq_len)))
+    per_rank = pos.reshape(cp, seq_len // cp)
+    rank_means = per_rank.mean(axis=1)
+    for m in rank_means:
+      self.assertAlmostEqual(float(m), (seq_len - 1) / 2.0, places=5)
+
+    x = torch.arange(2 * seq_len * 3, dtype=torch.float32).reshape(2, seq_len, 3)
+    reord = cp_attention.reorder_sequence(
+        x, cp_size=cp, seq_dim=1, to_contiguous=False, stripe_factor=stripes
+    )
+    restored = cp_attention.reorder_sequence(
+        reord, cp_size=cp, seq_dim=1, to_contiguous=True, stripe_factor=stripes
+    )
+    torch.testing.assert_close(restored, x)
+
+    # cp_shard with set_cp_headtail_stripes(stripes) shards B=1 via reorder_sequence.
+    raw = torch.arange(seq_len, dtype=torch.long)
+
+    def prepare(input_dict, input_shardings, cp_mesh, lb_type, ptrr_key):
+      del input_shardings, cp_mesh, ptrr_key
+      self.assertIsNone(lb_type)
+      for key in ("input", "positions"):
+        if key in input_dict:
+          input_dict[key] = input_dict[key].chunk(cp)[1]
+      return input_dict
+
+    cp_mesh = SimpleNamespace(
+        device_type="cpu", get_local_rank=lambda: 1, size=lambda dim=0: cp
+    )
+    with set_unflatten_seq_len(seq_len), cp_attention.set_cp_headtail_stripes(
+        stripes
+    ), mock.patch.object(
+        cp_attention, "prepare_context_parallel_input", prepare
+    ):
+      out = KVAllGatherCPInnerAttention.cp_shard(
+          {"input": raw.clone(), "positions": raw.clone()},
+          None,
+          cp_mesh,
+          "headtail",
+          None,
+      )
+    self.assertEqual(out["positions"].tolist(), per_rank[1].tolist())
+    self.assertEqual(cp_attention.get_cp_headtail_stripes(), 1)
+
+  def test_striped_headtail_rejects_splash_forward_and_mixed_config(self):
+    """Splash/SDPA forward fails closed when headtail_stripes > 1."""
+    cfg = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=4)
+    attn = cfg.build()
+    q = torch.randn(8, 2, 4)
+    with self.assertRaisesRegex(NotImplementedError, "headtail_stripes=1"):
+      attn(q, q, q)
+
+    c1 = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=2)
+    c2 = KVAllGatherCPScaledDotProductInnerAttention.Config(headtail_stripes=4)
+    fake_model = SimpleNamespace(
+        traverse=lambda cls: [("a", c1, None, None), ("b", c2, None, None)]
+    )
+    with self.assertRaisesRegex(ValueError, "Inconsistent headtail_stripes"):
+      cp_attention.get_model_cp_headtail_stripes(fake_model)
+
 
 @unittest.skipUnless(dist.is_available(), "torch.distributed is unavailable")
 class CompiledCPCollectivesTest(parameterized.TestCase):
@@ -636,6 +711,50 @@ class CPValidationTest(parameterized.TestCase):
       config.training.max_context_length = 128
       config.training.num_tokens_per_microbatch_per_dp_rank = 256
       config.__post_init__()
+
+  def test_validate_sequence_lengths_accounts_for_headtail_stripes(self):
+    """KV all-gather CP validation includes headtail_stripes in 2 * cp * stripes."""
+
+    def _striped_config(cp, stripes, seq_len, num_tokens):
+      config = self._config("all_gather", cp=cp)
+      for layer in config.model.layers:
+        layer.attention.inner_attention.headtail_stripes = stripes
+      config.training.max_context_length = seq_len
+      config.training.num_tokens_per_microbatch_per_dp_rank = num_tokens
+      return config
+
+    # seq_len=16 is divisible by 2 * cp = 8, but NOT by 2 * cp * stripes = 32.
+    bad_seq = _striped_config(cp=4, stripes=4, seq_len=16, num_tokens=16)
+    with self.assertRaisesRegex(
+        ValueError, "2 \\* cp \\* headtail_stripes.*divisible by 32"
+    ):
+      bad_seq.__post_init__()
+
+    # Short streams (< seq_len) with stripes > 1 fail immediately with the
+    # full-sequence multiple requirement (matching cp_shard).
+    for short_tokens in (16, 32):
+      bad_short = _striped_config(
+          cp=4, stripes=4, seq_len=64, num_tokens=short_tokens
+      )
+      with self.assertRaisesRegex(ValueError, "multiple of 64"):
+        bad_short.__post_init__()
+
+    # Exact multiples of 2 * cp * stripes (and full-sequence batches) pass.
+    for seq_len, num_tokens in ((32, 32), (32, 64), (64, 128)):
+      good = _striped_config(
+          cp=4, stripes=4, seq_len=seq_len, num_tokens=num_tokens
+      )
+      good.__post_init__()
+
+    # Invalid (< 1) and mixed headtail_stripes fail even without training=.
+    bad_zero = _striped_config(cp=4, stripes=0, seq_len=32, num_tokens=32)
+    with self.assertRaisesRegex(ValueError, "headtail_stripes must be >= 1"):
+      validate_tpu_context_parallel(bad_zero.model, bad_zero.parallelism)
+
+    mixed = _striped_config(cp=4, stripes=4, seq_len=32, num_tokens=32)
+    mixed.model.layers[0].attention.inner_attention.headtail_stripes = 2
+    with self.assertRaisesRegex(ValueError, "Inconsistent headtail_stripes"):
+      validate_tpu_context_parallel(mixed.model, mixed.parallelism)
 
   @parameterized.named_parameters(
       ("q_block", dict(sa_block_q=384), "sa_block_q"),

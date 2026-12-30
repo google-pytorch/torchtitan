@@ -171,8 +171,15 @@ class TpuTrainingEngine(TrainingEngine):
       global_valid_tokens: int | torch.Tensor,
   ):
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.distributed.cp_attention import (  # pylint: disable=g-import-not-at-top
+        get_model_cp_headtail_stripes,
+        set_cp_headtail_stripes,
+    )
 
-    with set_unflatten_seq_len(self.config.training.max_context_length):
+    with (
+        set_unflatten_seq_len(self.config.training.max_context_length),
+        set_cp_headtail_stripes(get_model_cp_headtail_stripes(self.config.model)),
+    ):
       return super().forward_backward(
           microbatch_groups=microbatch_groups,
           global_valid_tokens=global_valid_tokens,
@@ -495,9 +502,18 @@ def start_trainer(
         )
       # TT-UNFLATTEN-SHIM:
       from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
+      from torchtitan.experiments.tpu.distributed.cp_attention import (
+          get_model_cp_headtail_stripes,
+          set_cp_headtail_stripes,
+      )
       # Upstream d771abb0 renamed training.seq_len ->
       # training.max_context_length.
-      with set_unflatten_seq_len(train_config.training.max_context_length):
+      with (
+          set_unflatten_seq_len(train_config.training.max_context_length),
+          set_cp_headtail_stripes(
+              get_model_cp_headtail_stripes(train_config.model)
+          ),
+      ):
         trainer.train()
       # Only a run that finished training ends the goodput job; a crash or
       # preemption leaves it open so a restart resumes the same job.

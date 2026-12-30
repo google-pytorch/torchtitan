@@ -104,17 +104,18 @@ python scripts/download_hf_assets.py --repo_id deepseek-ai/DeepSeek-V3 --assets 
 md5sum assets/hf/DeepSeek-V3/tokenizer.json  # a3acd066a7f206efd5d5dd020e847f1f
 
 # First 150,000 documents of allenai/c4 en train shard 00000, text field only
-mkdir -p c4_150k
+mkdir -p assets/c4_150k
 curl -L -o c4-train.00000.json.gz \
   https://huggingface.co/datasets/allenai/c4/resolve/main/en/c4-train.00000-of-01024.json.gz
 zcat c4-train.00000.json.gz | head -n 150000 \
   | python -c 'import sys, json; [print(json.dumps({"text": json.loads(l)["text"]})) for l in sys.stdin]' \
-  > c4_150k/data.json
-md5sum c4_150k/data.json  # 60581e7a5c3377ca1722368dfd82bb40
+  > assets/c4_150k/data.json
+md5sum assets/c4_150k/data.json  # 60581e7a5c3377ca1722368dfd82bb40
 ```
 
-Put both directories in the workload image (or a volume mounted on every
-host) and set `TOKENIZER_DIR` and `C4_DIR` below to their paths.
+Run these from the torchtitan repository root before building the Docker
+image: the Dockerfile copies `assets/` into the image, so both land under
+`/torchtitan/assets`, the image's working directory.
 
 ## Training command
 
@@ -126,8 +127,6 @@ export PROJECT_ID=YOUR_PROJECT_ID
 export ZONE=YOUR_ZONE
 export CLUSTER_NAME=YOUR_CLUSTER_NAME
 export WORKLOAD_IMAGE=YOUR_TORCHTITAN_IMAGE
-export TOKENIZER_DIR=/path/in/image/DeepSeek-V3
-export C4_DIR=/path/in/image/c4_150k
 export RECIPE=deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs1024
 export WORKLOAD_NAME="dsv3-671b-ep16-$(date +%H%M%S)"
 
@@ -152,8 +151,8 @@ gcluster job submit \
     -m torchtitan.experiments.tpu.train \
     --module=torchtitan.experiments.tpu.deepseek_v3 \
     --config=$RECIPE \
-    --hf_assets_path=$TOKENIZER_DIR \
+    --hf_assets_path=assets/hf/DeepSeek-V3 \
     --dataloader.dataset=c4_test \
-    --dataloader.dataset_path=$C4_DIR \
+    --dataloader.dataset_path=assets/c4_150k \
     --training.steps=30"
 ```

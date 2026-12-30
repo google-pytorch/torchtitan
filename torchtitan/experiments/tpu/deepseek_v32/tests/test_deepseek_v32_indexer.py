@@ -1000,6 +1000,7 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     )
     from torchtitan.experiments.tpu.components.remat_regions import (  # pylint: disable=g-import-not-at-top
         ATTENTION_INDEXER_MASK,
+        ATTENTION_INNER_ATTENTION,
     )
     from torchtitan.experiments.tpu.deepseek_v3 import config_registry  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.distributed.cp_attention import (  # pylint: disable=g-import-not-at-top
@@ -1020,35 +1021,43 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     ) in (
         (
             config_registry.deepseek_v32_671b_proxy_scan_ep2_32k_cp4_absorbed_bf16,
-            2, 4, 32768, 2, 1, 4, 3, ("layer_input", ATTENTION_INDEXER_MASK),
+            2, 4, 32768, 2, 1, 4, 3,
+            ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK),
         ),
         (
             config_registry.deepseek_v32_671b_proxy_scan_ep2_32k_cp4_bshare4_bf16,
-            2, 4, 32768, 2, 4, 1, 3, ("layer_input",),
+            2, 4, 32768, 2, 4, 1, 3,
+            ("layer_input", ATTENTION_INNER_ATTENTION),
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16_8kt,
-            16, 8, 32768, 2, 1, 8, 3, ("layer_input", ATTENTION_INDEXER_MASK),
+            16, 8, 32768, 2, 1, 8, 3,
+            ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK),
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16,
-            16, 8, 32768, 4, 1, 8, 3, ("layer_input", ATTENTION_INDEXER_MASK),
+            16, 8, 32768, 4, 1, 8, 3,
+            ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK),
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16_8kt,
-            16, 8, 32768, 2, 4, 1, 3, ("layer_input",),
+            16, 8, 32768, 2, 4, 1, 3,
+            ("layer_input", ATTENTION_INNER_ATTENTION),
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16,
-            16, 8, 32768, 4, 4, 1, 3, ("layer_input",),
+            16, 8, 32768, 4, 4, 1, 3,
+            ("layer_input", ATTENTION_INNER_ATTENTION),
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_bf16,
-            16, 8, 131072, 1, 1, 8, 0, ("layer_input", ATTENTION_INDEXER_MASK),
+            16, 8, 131072, 1, 1, 8, 0,
+            ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK),
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_bshare8_bf16,
-            16, 8, 131072, 1, 8, 1, 0, ("layer_input",),
+            16, 8, 131072, 1, 8, 1, 0,
+            ("layer_input", ATTENTION_INNER_ATTENTION),
         ),
     ):
       with self.subTest(recipe=fn.__name__):
@@ -1070,6 +1079,8 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         self.assertEqual(attn.sparse_attention, "absorbed")
         self.assertEqual(attn.index_share_block_size, exp_bs)
         self.assertFalse(attn.save_output_fp8)
+        self.assertTrue(attn.save_output_bf16)
+        self.assertEqual(attn.aligned_split_bwd, exp_bs == 1)
         self.assertFalse(attn.fused_output_quant)
         self.assertEqual(attn.inner_attention.headtail_stripes, exp_stripes)
         self.assertNotIsInstance(attn.wq_b, Float8Linear.Config)
@@ -1081,12 +1092,27 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
           self.assertTrue(experts.use_fused_w13)
         self.assertEqual(cfg.compile.scan_moe_pipeline, exp_pipe)
         self.assertEqual(cfg.compile.scan_fuse_fp32_grad_accum, exp_pipe > 0)
-        self.assertEqual(cfg.compile.save_regions, (ATTENTION_INDEXER_MASK,))
+        self.assertFalse(cfg.compile.scan_forward_weight_prefetch)
+        self.assertFalse(cfg.compile.scan_backward_weight_prefetch)
+        self.assertFalse(cfg.compile.scan_backward_drop_pipeline_ties)
+        self.assertEqual(
+            cfg.parallelism.tpu_topo_mesh_shape,
+            (32, 16) if exp_ep == 16 and exp_cp == 8 else None,
+        )
+        if cfg.compile.dual_sc_collectives.enabled:
+          self.assertEqual(
+              cfg.compile.dual_sc_collectives.pin_ops,
+              ("ag", "ep_rs", "efsdp_rs"),
+          )
+        self.assertEqual(
+            cfg.compile.save_regions,
+            (ATTENTION_INDEXER_MASK, ATTENTION_INNER_ATTENTION),
+        )
         self.assertEqual(cfg.compile.scan_offload, exp_offload)
         self.assertEqual(cfg.compile.scan_offload_min_bytes, 2 * 1024**3)
         self.assertEqual(
             cfg.libtpu_init_flags["xla_tpu_pipeline_memory_host_transfers"],
-            "false",
+            "true",
         )
         validate_tpu_context_parallel(cfg.model, cfg.parallelism)
 
@@ -1618,6 +1644,7 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     from unittest import mock  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.components.remat_regions import (  # pylint: disable=g-import-not-at-top
         ATTENTION_INDEXER_MASK,
+        ATTENTION_INNER_ATTENTION,
     )
     from torchtitan.experiments.tpu.deepseek_v32 import model as v32_model  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels import indexer_pallas  # pylint: disable=g-import-not-at-top
@@ -1838,6 +1865,152 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
             torch.testing.assert_close(
                 y_tpu_sim, y_ref.detach(), atol=1e-4, rtol=1e-4
             )
+
+  def test_save_output_bf16_and_aligned_split_bwd_validation_and_recipes(self):
+    """Validates save_output_bf16 & aligned_split_bwd checks, forwarding, and BF16 recipes."""
+    from unittest import mock  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.deepseek_v32 import model as v32_model  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import indexer_pallas  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.kernels import sparse_mla_pallas  # pylint: disable=g-import-not-at-top
+
+    # 1. FP8 recipes keep save_output_bf16 and aligned_split_bwd off by default.
+    for fn_name in (
+        "deepseek_v32_671b_proxy_scan_ep4_32k_cp4_bshare4_fp8",
+        "deepseek_v32_671b_proxy_scan_ep4_32k_cp4_absorbed_fp8",
+    ):
+      attn_cfg = getattr(config_registry, fn_name)().model.layers[0].attention
+      self.assertFalse(attn_cfg.save_output_bf16, fn_name)
+      self.assertFalse(attn_cfg.aligned_split_bwd, fn_name)
+
+    # 2. Upgraded Pure-BF16 32K/128K recipes wire save_output_bf16=True,
+    #    aligned_split_bwd=(index_share_block_size==1), (32,16) mesh on 512 ranks,
+    #    ep_rs Dual-SC pinning, hostpipe, SC AR, and zero FSDP RS bucketing.
+    bf16_recipes = (
+        ("deepseek_v32_671b_proxy_scan_ep2_32k_cp4_absorbed_bf16", True, False),
+        ("deepseek_v32_671b_proxy_scan_ep2_32k_cp4_bshare4_bf16", False, False),
+        ("deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16_8kt", True, True),
+        ("deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_bf16", True, True),
+        ("deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16_8kt", False, True),
+        ("deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16", False, True),
+        ("deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_bf16", True, True),
+        ("deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_bshare8_bf16", False, True),
+    )
+    for fn_name, expect_aligned, is_4x8x8 in bf16_recipes:
+      with self.subTest(recipe=fn_name):
+        r_cfg = getattr(config_registry, fn_name)()
+        attn_cfg = r_cfg.model.layers[0].attention
+        self.assertTrue(attn_cfg.save_output_bf16)
+        self.assertFalse(attn_cfg.save_output_fp8)
+        self.assertEqual(attn_cfg.aligned_split_bwd, expect_aligned)
+        self.assertEqual(
+            r_cfg.compile.dual_sc_collectives.pin_ops,
+            ("ag", "ep_rs", "efsdp_rs"),
+        )
+        self.assertEqual(
+            r_cfg.libtpu_init_flags["xla_tpu_pipeline_memory_host_transfers"],
+            "true",
+        )
+        self.assertEqual(
+            r_cfg.libtpu_init_flags[
+                "xla_tpu_enable_sparse_core_collective_offload_all_reduce"
+            ],
+            "true",
+        )
+        if is_4x8x8:
+          self.assertEqual(r_cfg.parallelism.tpu_topo_mesh_shape, (32, 16))
+        else:
+          self.assertIsNone(r_cfg.parallelism.tpu_topo_mesh_shape)
+
+    # 3. Validation errors.
+    abs_cfg = self._absorbed_attention_config(topk=16)
+    with self.assertRaisesRegex(ValueError, "save_output_bf16=True requires"):
+      dataclasses.replace(
+          self.attention_config, sparse_attention="mla", save_output_bf16=True
+      ).build()
+    with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+      dataclasses.replace(
+          abs_cfg, save_output_fp8=True, save_output_bf16=True
+      ).build()
+    with self.assertRaisesRegex(
+        ValueError, "aligned_split_bwd=True requires sparse_attention"
+    ):
+      dataclasses.replace(
+          self.attention_config, sparse_attention="mla", aligned_split_bwd=True
+      ).build()
+    with self.assertRaisesRegex(ValueError, "index_share_block_size == 1"):
+      dataclasses.replace(
+          abs_cfg, index_share_block_size=4, aligned_split_bwd=True
+      ).build()
+
+    # 4. Forwarding through remat and zero-remat Pallas entry points.
+    seq_len = 32
+    positions = torch.arange(seq_len)
+
+    def _fake_exact_topk(qi, ki, wi, q_seg, topk, *_args):
+      return (
+          torch.zeros((qi.shape[0], qi.shape[1], topk), dtype=torch.int32),
+          torch.zeros((qi.shape[0], qi.shape[1]), dtype=torch.float32),
+      )
+
+    def _fake_bshare_topk(
+        qi, ki, wi, q_seg, k_seg, q_pos, k_pos, topk, bsz_blk, *_args
+    ):
+      return torch.zeros(
+          (qi.shape[0], qi.shape[1] // bsz_blk, topk), dtype=torch.int32
+      )
+
+    cases = [
+        (1, False, False, "sparse_mla_absorbed_joint", True),
+        (1, True, False, "sparse_mla_absorbed_wuv_fp8", True),
+        (1, False, True, "sparse_mla_absorbed_wuv_fp8", True),
+        (4, False, True, "sparse_mla_block_shared_wuv_fp8", False),
+    ]
+    for block_size, save_fp8, save_bf16, fn_name, has_aligned in cases:
+      with self.subTest(
+          block_size=block_size, save_fp8=save_fp8, save_bf16=save_bf16
+      ):
+        cfg = dataclasses.replace(
+            self._absorbed_attention_config(
+                topk=16, index_share_block_size=block_size
+            ),
+            save_output_fp8=save_fp8,
+            save_output_bf16=save_bf16,
+            aligned_split_bwd=has_aligned,
+        )
+        mod = _build(cfg)
+        x = torch.randn(seq_len, mod.dim)
+        captured: dict[str, object] = {}
+
+        def _fake_call(q_abs, *_args, **kwargs):
+          captured.update(kwargs)
+          if save_fp8 or save_bf16:
+            return torch.zeros(
+                q_abs.shape[0], q_abs.shape[1], mod.n_heads, mod.v_head_dim
+            )
+          return torch.zeros_like(q_abs)
+
+        with (
+            mock.patch.object(
+                v32_model, "_use_tpu_pallas_ops", return_value=True
+            ),
+            mock.patch.object(
+                indexer_pallas, "indexer_topk_detached_op", _fake_exact_topk
+            ),
+            mock.patch.object(
+                indexer_pallas,
+                "indexer_block_shared_topk_op",
+                _fake_bshare_topk,
+            ),
+            mock.patch.object(sparse_mla_pallas, fn_name, _fake_call),
+        ):
+          mod(x, None, positions=positions)
+
+        if save_fp8 or save_bf16:
+          self.assertIs(captured.get("save_bf16"), save_bf16)
+        if has_aligned:
+          self.assertIs(captured.get("aligned_split_bwd"), True)
+        else:
+          self.assertNotIn("aligned_split_bwd", captured)
 
 
 if __name__ == "__main__":

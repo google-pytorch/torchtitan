@@ -239,6 +239,54 @@ class SparseMlaBwdPallasTest(unittest.TestCase):
     self.assertEqual(smp._select_subt_bwd(8, 128, 512), 1)
     self.assertEqual(smp._select_subt_bwd(8, 128, 1024), 2)
 
+  def test_bwd_aligned_split_lossless(self):
+    """Exact aligned_split_bwd=True is lossless (<=7.5e-5 vs BF16 baseline)."""
+    rng = np.random.default_rng(91)
+    t, s, h, d_nope, d_rope, k_top = 16, 64, 16, 128, 64, 16
+    scale = (d_nope + d_rope) ** -0.5
+
+    for b in (1, 2):
+      with self.subTest(b=b):
+        qn = jnp.asarray(
+            rng.standard_normal((b, t, h, d_nope)) * 0.3, dtype=jnp.bfloat16
+        )
+        qr = jnp.asarray(
+            rng.standard_normal((b, t, h, d_rope)) * 0.3, dtype=jnp.bfloat16
+        )
+        ckv = jnp.asarray(
+            rng.standard_normal((b, s, d_nope)) * 0.3, dtype=jnp.bfloat16
+        )
+        kr = jnp.asarray(
+            rng.standard_normal((b, s, d_rope)) * 0.3, dtype=jnp.bfloat16
+        )
+        do = jnp.asarray(
+            rng.standard_normal((b, t, h, d_nope)) * 0.3, dtype=jnp.bfloat16
+        )
+        topk = jnp.asarray(_make_causal_topk(rng, b, t, s, k_top))
+
+        o_p, lse_p = sparse_mla_pallas.sparse_mla_absorbed_fwd_jax(
+            qn, qr, ckv, kr, topk, scale=scale, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+        )
+        base = sparse_mla_pallas.sparse_mla_absorbed_bwd_jax(
+            qn, qr, ckv, kr, topk, o_p, lse_p, do, scale=scale, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+        )
+        aligned = sparse_mla_pallas.sparse_mla_absorbed_bwd_jax(
+            qn, qr, ckv, kr, topk, o_p, lse_p, do, scale=scale, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+            aligned_split_bwd=True,
+        )
+        for name, got, ref in zip(
+            ("dq_nope", "dq_rope", "dc_kv", "dk_rope"), aligned, base, strict=True
+        ):
+          g = np.asarray(got, dtype=np.float32)
+          r = np.asarray(ref, dtype=np.float32)
+          rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+          self.assertLessEqual(
+              rel_l2, 7.5e-5, f"aligned_split {name} drift rel_l2={rel_l2:.4e}"
+          )
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -299,6 +299,34 @@ def packed_row_width(d_nope: int, d_rope: int = 0) -> tuple[int, int]:
   return w_used, w_pad
 
 
+def aligned_split_row_width(
+    d_nope: int, d_rope: int, d_idx: int = 0
+) -> tuple[int, int]:
+  """Returns `(w_used, w_pad)` uint32 widths for aligned split packing.
+
+  Layout places `k_nope[:, :d_nope//2]` + `k_rope` contiguously in the low
+  16-bit halfwords and `k_nope[:, d_nope//2:]` + optional `k_idx` contiguously
+  in the high 16-bit halfwords, eliminating inner-loop VMEM concatenations on
+  128-lane-aligned TPU tiles (for DeepSeek-V3.2 512/64/128: `w_pad = 384`,
+  zero extra HBM or SparseCore gather bytes).
+  """
+  _require(
+      d_nope > 0
+      and d_nope % 2 == 0
+      and d_rope > 0
+      and d_rope % 2 == 0
+      and d_idx >= 0
+      and d_idx % 2 == 0,
+      f"aligned_split_row_width: expected even positive d_nope/d_rope and"
+      f" non-negative even d_idx, got {(d_nope, d_rope, d_idx)}.",
+  )
+  hn = d_nope // 2
+  w_tail = align_up(max(d_rope, d_idx), LANES)
+  w_used = hn + max(d_rope, d_idx)
+  w_pad = align_up(hn + w_tail, LANES)
+  return w_used, w_pad
+
+
 def default_vmem_limit_bytes() -> int:
   """Queries TPU VMEM capacity with 1 MiB headroom, falling back to 63 MiB."""
   try:
@@ -631,6 +659,164 @@ def pack_latent_with_indexer_padded(
 
   return jax.lax.platform_dependent(
       k_nope, k_rope, k_idx, tpu=_pallas_all, default=_xla_pack
+  )
+
+
+def pack_aligned_split_padded(
+    k_nope: jax.Array,
+    k_rope: jax.Array,
+    k_idx: jax.Array | None = None,
+) -> jax.Array:
+  """Packs `[k_nope, k_rope, (k_idx)]` into `[S, W_pad]` u32 on split bounds.
+
+  Word layout (for DeepSeek-V3.2 `D_nope=512, D_rope=64, D_idx=128`, `W_pad=384`):
+    - `lo[:, 0:hn] = k_nope[:, 0:hn]`
+    - `lo[:, hn:hn+d_rope] = k_rope[:, 0:d_rope]` (contiguous, zero concat!)
+    - `lo[:, hn+d_rope:w_pad] = 0`
+    - `hi[:, 0:hn] = k_nope[:, hn:d_nope]`
+    - `hi[:, hn:hn+d_idx] = k_idx[:, 0:d_idx]` (contiguous, 128-aligned!)
+    - `hi[:, hn+d_idx:w_pad] = 0`
+  """
+  _require(
+      k_nope.ndim == 2 and k_rope.ndim == 2,
+      "pack_aligned_split_padded expects 2D k_nope and k_rope.",
+  )
+  s, d_nope = k_nope.shape
+  d_rope = k_rope.shape[1]
+  _require(
+      k_rope.shape[0] == s,
+      f"Sequence length mismatch: k_nope={k_nope.shape}, k_rope={k_rope.shape}.",
+  )
+  if k_idx is not None:
+    _require(
+        k_idx.ndim == 2 and k_idx.shape[0] == s,
+        f"Expected 2D k_idx with S={s}, got {k_idx.shape}.",
+    )
+    d_idx = k_idx.shape[1]
+  else:
+    d_idx = 0
+  hn = d_nope // 2
+  _, w_pad = aligned_split_row_width(d_nope, d_rope, d_idx)
+
+  def _xla_pack(cn_: jax.Array, kr_: jax.Array, ki_: jax.Array | None) -> jax.Array:
+    to_u32 = lambda x: jax.lax.bitcast_convert_type(
+        x.astype(jnp.bfloat16), jnp.uint16
+    ).astype(jnp.uint32)
+    lo_parts = [to_u32(cn_[:, :hn]), to_u32(kr_)]
+    if w_pad > hn + d_rope:
+      lo_parts.append(jnp.zeros((s, w_pad - hn - d_rope), jnp.uint32))
+    lo = jnp.concatenate(lo_parts, axis=1)
+    hi_parts = [to_u32(cn_[:, hn:])]
+    if ki_ is not None:
+      hi_parts.append(to_u32(ki_))
+    if w_pad > hn + d_idx:
+      hi_parts.append(jnp.zeros((s, w_pad - hn - d_idx), jnp.uint32))
+    hi = jnp.concatenate(hi_parts, axis=1)
+    return lo | (hi << jnp.uint32(16))
+
+  row_bytes = (d_nope + d_rope + d_idx) * 2 + w_pad * 4
+  br = next(
+      (
+          b
+          for b in _PACK_BLOCK_ROWS
+          if s % b == 0 and b * row_bytes <= _PACK_TILE_MAX_BYTES
+      ),
+      0,
+  )
+  if (
+      s == 0
+      or br == 0
+      or d_nope % 256 != 0
+      or d_rope % 64 != 0
+      or (k_idx is not None and d_idx % 128 != 0)
+  ):
+    return _xla_pack(k_nope, k_rope, k_idx)
+
+  out_type = jax.ShapeDtypeStruct((s, w_pad), jnp.uint32)
+  out_spec = pl.BlockSpec((br, w_pad), lambda i: (i, 0))
+  n_steps = s // br
+
+  if k_idx is None:
+
+    def _pallas_no_idx(cn_: jax.Array, kr_: jax.Array) -> jax.Array:
+      def _kern(step, c_ref, kpe_ref, out_ref) -> None:
+        del step
+        cu = jax.lax.bitcast_convert_type(c_ref[...], jnp.uint16).astype(
+            jnp.uint32
+        )
+        ku = jax.lax.bitcast_convert_type(kpe_ref[...], jnp.uint16).astype(
+            jnp.uint32
+        )
+        lo_parts = [cu[:, :hn], ku]
+        if w_pad > hn + d_rope:
+          lo_parts.append(jnp.zeros((br, w_pad - hn - d_rope), jnp.uint32))
+        hi_parts = [cu[:, hn:], jnp.zeros((br, w_pad - hn), jnp.uint32)]
+        out_ref[...] = jnp.concatenate(lo_parts, axis=1) | (
+            jnp.concatenate(hi_parts, axis=1) << jnp.uint32(16)
+        )
+
+      return _launch_pack_kernel(
+          _kern,
+          (cn_.astype(jnp.bfloat16), kr_.astype(jnp.bfloat16)),
+          [
+              pl.BlockSpec((br, d_nope), lambda i: (i, 0)),
+              pl.BlockSpec((br, d_rope), lambda i: (i, 0)),
+          ],
+          out_spec,
+          out_type,
+          n_steps,
+      )
+
+    return jax.lax.platform_dependent(
+        k_nope,
+        k_rope,
+        tpu=_pallas_no_idx,
+        default=lambda cn_, kr_: _xla_pack(cn_, kr_, None),
+    )
+
+  def _pallas_with_idx(
+      cn_: jax.Array, kr_: jax.Array, ki_: jax.Array
+  ) -> jax.Array:
+    def _kern(step, c_ref, kpe_ref, kidx_ref, out_ref) -> None:
+      del step
+      cu = jax.lax.bitcast_convert_type(c_ref[...], jnp.uint16).astype(
+          jnp.uint32
+      )
+      ku = jax.lax.bitcast_convert_type(kpe_ref[...], jnp.uint16).astype(
+          jnp.uint32
+      )
+      iu = jax.lax.bitcast_convert_type(kidx_ref[...], jnp.uint16).astype(
+          jnp.uint32
+      )
+      lo_parts = [cu[:, :hn], ku]
+      if w_pad > hn + d_rope:
+        lo_parts.append(jnp.zeros((br, w_pad - hn - d_rope), jnp.uint32))
+      hi_parts = [cu[:, hn:], iu]
+      if w_pad > hn + d_idx:
+        hi_parts.append(jnp.zeros((br, w_pad - hn - d_idx), jnp.uint32))
+      out_ref[...] = jnp.concatenate(lo_parts, axis=1) | (
+          jnp.concatenate(hi_parts, axis=1) << jnp.uint32(16)
+      )
+
+    return _launch_pack_kernel(
+        _kern,
+        (
+            cn_.astype(jnp.bfloat16),
+            kr_.astype(jnp.bfloat16),
+            ki_.astype(jnp.bfloat16),
+        ),
+        [
+            pl.BlockSpec((br, d_nope), lambda i: (i, 0)),
+            pl.BlockSpec((br, d_rope), lambda i: (i, 0)),
+            pl.BlockSpec((br, d_idx), lambda i: (i, 0)),
+        ],
+        out_spec,
+        out_type,
+        n_steps,
+    )
+
+  return jax.lax.platform_dependent(
+      k_nope, k_rope, k_idx, tpu=_pallas_with_idx, default=_xla_pack
   )
 
 
@@ -1421,6 +1607,32 @@ def add_bias(z: jax.Array, bias: jax.Array, heads: int) -> jax.Array:
   m_rows, seg = z.shape
   qb = m_rows // heads
   return (z.reshape(qb, heads, seg) + bias[:, None, :]).reshape(m_rows, seg)
+
+
+def unpack_u32_pair_vmem(
+    w: jax.Array, *, use_unpack_elem: bool = False
+) -> tuple[jax.Array, jax.Array]:
+  """Unpacks `(..., W)` u32 into `(lo_bf16, hi_bf16)` without concatenating.
+
+  Uses Mosaic TPU `pltpu.unpack_elementwise` when `use_unpack_elem=True` on
+  TPU (eliminating shift/mask VPU pressure), and falls back to bit-identical
+  shift/mask in CPU interpret mode.
+  """
+  if use_unpack_elem and hasattr(pltpu, "unpack_elementwise"):
+    lo = pltpu.unpack_elementwise(
+        w, index=0, packed_dtype=jnp.bfloat16, unpacked_dtype=jnp.float32
+    ).astype(jnp.bfloat16)
+    hi = pltpu.unpack_elementwise(
+        w, index=1, packed_dtype=jnp.bfloat16, unpacked_dtype=jnp.float32
+    ).astype(jnp.bfloat16)
+    return lo, hi
+  lo = jax.lax.bitcast_convert_type(
+      jnp.left_shift(w, jnp.uint32(16)), jnp.float32
+  ).astype(jnp.bfloat16)
+  hi = jax.lax.bitcast_convert_type(
+      jnp.bitwise_and(w, jnp.uint32(0xFFFF0000)), jnp.float32
+  ).astype(jnp.bfloat16)
+  return lo, hi
 
 
 def unpack_latent_tile(
@@ -2631,16 +2843,27 @@ def sparse_mla_fwd_single_wuv_fp8(
     o_bshd_c = jnp.einsum(
         "thc,hdc->thd", o_c_3d, w_uv_bf16, preferred_element_type=jnp.float32
     ).astype(jnp.bfloat16)
-    o_q_c, o_scale_c = quantize_fn(o_bshd_c)
     lse_c_2d = lse_c[..., 0].reshape(t_c, h)
-    o_q_chunks.append(o_q_c)
-    o_scale_chunks.append(o_scale_c)
     lse_chunks.append(lse_c_2d)
-    oq_tok = o_scale_c[:1, :1, :1]
+    if quantize_fn is None:
+      o_q_chunks.append(o_bshd_c.reshape(t_c, h * d_v))
+      oq_tok = o_bshd_c[:1, :1, :1]
+    else:
+      o_q_c, o_scale_c = quantize_fn(o_bshd_c)
+      o_q_chunks.append(o_q_c)
+      o_scale_chunks.append(o_scale_c)
+      oq_tok = o_scale_c[:1, :1, :1]
     oq_hist.append(oq_tok)
     if not use_slots and inflight > 0:
       lse_hist.append(oq_tok)
 
+  if quantize_fn is None:
+    if len(o_q_chunks) == 1:
+      return (o_q_chunks[0], jax.lax.stop_gradient(lse_chunks[0]))  # type: ignore[return-value]
+    return (
+        jnp.concatenate(o_q_chunks, axis=0),
+        jax.lax.stop_gradient(jnp.concatenate(lse_chunks, axis=0)),
+    )  # type: ignore[return-value]
   if len(o_q_chunks) == 1:
     return (
         o_q_chunks[0],

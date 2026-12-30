@@ -54,6 +54,7 @@ BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
 DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
+DualScBwdEpAgMode = Literal["sc0", "sc1", "alternate", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
     "eager", "separate_graph", "in_graph"
@@ -124,6 +125,19 @@ class DualSparseCoreConfig:
   layout_pin: DualScLayoutPin = "off"
   # Minimum tensor byte size (max of input/output) for ``layout_pin``.
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  # How to route Expert-Parallelism ``stablehlo.all_gather`` ops inside
+  # backward (reverse) scan ``stablehlo.while`` bodies across TPU v7x's two
+  # SparseCores while keeping forward EP all-gathers pinned to ``SC0``:
+  # - ``"sc0"`` (default): pin all EP all-gathers to SC0 (existing behavior).
+  # - ``"sc1"``: pin backward EP all-gathers to SC1 (EP reduce-scatters stay on
+  #   SC0).
+  # - ``"alternate"``: alternate backward EP all-gathers between SC0 and SC1
+  #   (even -> SC0, odd -> SC1 per backward scan loop), placing paired remat
+  #   and gradient all-gathers on opposite SparseCores.
+  # - ``"both"``: run each backward EP all-gather across both SparseCores
+  #   (``core_ids: [0, 1]``, ``core_id_mutability: false``) for 2x SC
+  #   bandwidth while leaving forward EP all-gathers on SC0.
+  bwd_ep_ag_mode: DualScBwdEpAgMode = "sc0"
 
 
 @dataclass(kw_only=True, slots=True)
@@ -491,6 +505,13 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "compile.dual_sc_collectives.layout_pin_min_bytes must be >= 0, got "
         f"{dual_sc.layout_pin_min_bytes}"
+    )
+  valid_bwd_ep_ag_modes = ("sc0", "sc1", "alternate", "both")
+  if dual_sc.bwd_ep_ag_mode not in valid_bwd_ep_ag_modes:
+    raise ValueError(
+        "Unknown compile.dual_sc_collectives.bwd_ep_ag_mode "
+        f"{dual_sc.bwd_ep_ag_mode!r}; expected one of "
+        f"{list(valid_bwd_ep_ag_modes)}"
     )
   if not dual_sc.enabled:
     return

@@ -54,6 +54,16 @@ passes recognize those frontend attributes and compile each callee as an
 ``OFFLOAD_MANUAL`` program pinned strictly to ``SC0`` (EP) or ``SC1`` (FSDP),
 separating cross-mesh traffic onto independent SparseCores.
 
+Optional backward EP all-gather routing (``bwd_ep_ag_mode``): defaults to
+``"sc0"`` (unchanged). Inside reverse-scan ``stablehlo.while`` bodies
+(identified by the reverse-index ``stablehlo.subtract`` on the scalar loop
+counter emitted by TorchTPU's ``BuildScanShlo``), ``"sc1"`` moves backward EP
+all-gathers to ``SC1``, ``"alternate"`` alternates them between ``SC0`` and
+``SC1`` per backward scan loop (splitting paired remat and gradient all-gathers
+across both SparseCores), and ``"both"`` pins each backward EP all-gather to
+``[0, 1]`` for 2x SC bandwidth. Forward and top-level EP all-gathers, as well
+as EP reduce-scatters, remain pinned to ``SC0``.
+
 Optional layout pinning (``layout_pin``): with ``"outer"``, the operand and
 result of each qualifying ``func.call`` are wrapped in the caller with
 row-major ``stablehlo.custom_call @LayoutConstraint`` ops (the form JAX's
@@ -179,6 +189,8 @@ def register_parallel_meshes(world_mesh, global_meshes, single_axis_meshes) -> N
 
 
 _LAYOUT_PIN_MODES = ("off", "outer", "both")
+_BWD_EP_AG_MODES = ("sc0", "sc1", "alternate", "both")
+_SCALAR_INT_TYPES = frozenset({"i32", "i64", "si32", "si64", "ui32", "ui64"})
 _LAYOUT_SKIP_REASONS = (
     "layout_skip_dtype",
     "layout_skip_rank",
@@ -206,12 +218,18 @@ class DualScPinConfig:
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  bwd_ep_ag_mode: str = "sc0"
 
   def __post_init__(self):
     if self.layout_pin not in _LAYOUT_PIN_MODES:
       raise ValueError(
           f"layout_pin must be one of {_LAYOUT_PIN_MODES}, got "
           f"{self.layout_pin!r}"
+      )
+    if self.bwd_ep_ag_mode not in _BWD_EP_AG_MODES:
+      raise ValueError(
+          f"bwd_ep_ag_mode must be one of {_BWD_EP_AG_MODES}, got "
+          f"{self.bwd_ep_ag_mode!r}"
       )
 
   @classmethod
@@ -230,6 +248,7 @@ class DualScPinConfig:
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
+        bwd_ep_ag_mode=getattr(config, "bwd_ep_ag_mode", "sc0"),
     )
 
 
@@ -916,7 +935,73 @@ def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
   if pin_config.layout_pin != "off":
     stats["layout_pinned"] = 0
     stats.update({reason: 0 for reason in _LAYOUT_SKIP_REASONS})
+  if pin_config.bwd_ep_ag_mode != "sc0":
+    stats["sc01_ag"] = 0
+    stats["bwd_ep_ag_sc0"] = 0
+    stats["bwd_ep_ag_sc1"] = 0
+    stats["bwd_ep_ag_sc01"] = 0
   return stats
+
+
+def _is_reverse_scan_while(ir, while_op) -> bool:
+  """Returns whether ``while_op`` is a TorchTPU reverse (backward) scan loop.
+
+  TorchTPU's ``BuildScanShlo`` lowers forward scans with ``seq_idx = iter``
+  (only incremented via ``stablehlo.add``) and backward/reverse scans with
+  ``seq_idx = (seq_len - 1) - iter`` (a ``stablehlo.subtract`` reading the
+  rank-0 integer loop counter ``body.arguments[0]``).
+  """
+  if while_op.name != "stablehlo.while" or len(while_op.regions) < 2:
+    return False
+  body_blocks = list(while_op.regions[1].blocks)
+  if not body_blocks:
+    return False
+  body_block = body_blocks[0]
+  if not body_block.arguments:
+    return False
+  iter_arg = body_block.arguments[0]
+  if not isinstance(iter_arg.type, ir.RankedTensorType):
+    return False
+  iter_rt = ir.RankedTensorType(iter_arg.type)
+  if len(iter_rt.shape) != 0 or str(iter_rt.element_type) not in _SCALAR_INT_TYPES:
+    return False
+  for child in body_block.operations:
+    child_op = child.operation
+    if child_op.name == "stablehlo.subtract" and iter_arg in list(
+        child_op.operands
+    ):
+      return True
+  return False
+
+
+def _walk_collectives_with_bwd_scan(
+    ir, root_op
+) -> list[tuple[object, int | None]]:
+  """Snapshots collective ops with their enclosing reverse-scan loop id."""
+  targets: list[tuple[object, int | None]] = []
+  next_bwd_loop_id = 0
+
+  def _visit(op, bwd_loop_id: int | None) -> None:
+    nonlocal next_bwd_loop_id
+    operation = op.operation
+    name = operation.name
+    if name in ("stablehlo.all_gather", "stablehlo.reduce_scatter"):
+      targets.append((operation, bwd_loop_id))
+    child_bwd_loop_id = bwd_loop_id
+    if (
+        child_bwd_loop_id is None
+        and name == "stablehlo.while"
+        and _is_reverse_scan_while(ir, operation)
+    ):
+      child_bwd_loop_id = next_bwd_loop_id
+      next_bwd_loop_id += 1
+    for region in operation.regions:
+      for block in region.blocks:
+        for child in list(block.operations):
+          _visit(child, child_bwd_loop_id)
+
+  _visit(root_op, None)
+  return targets
 
 
 def _is_ep_collective(
@@ -1047,11 +1132,7 @@ def _rewrite_dual_sc_collectives_ir(
 
   # Snapshot candidate collectives before appending helper functions to
   # `module.body`, so cloned ops inside helpers are never revisited.
-  targets = [
-      op
-      for op in _walk_ops(module.operation)
-      if op.name in ("stablehlo.all_gather", "stablehlo.reduce_scatter")
-  ]
+  targets = _walk_collectives_with_bwd_scan(ir, module.operation)
 
   efsdp_size = mesh_groups.efsdp_group_size if mesh_groups else None
   if pin_config.pin_efsdp_rs and efsdp_size is None:
@@ -1061,7 +1142,8 @@ def _rewrite_dual_sc_collectives_ir(
         "is pinned by it."
     )
   fn_counter = 0
-  for op in targets:
+  bwd_ep_ag_counts: dict[int, int] = {}
+  for op, bwd_loop_id in targets:
     op_kind = (
         "all_gather" if op.name == "stablehlo.all_gather" else "reduce_scatter"
     )
@@ -1136,20 +1218,37 @@ def _rewrite_dual_sc_collectives_ir(
       if not is_ep and group_size == pin_config.ep_group_size:
         stats["ep_sized_non_ep"] += 1
       if is_ep:
-        core_id = 0
+        if (
+            op_kind == "all_gather"
+            and bwd_loop_id is not None
+            and pin_config.bwd_ep_ag_mode != "sc0"
+        ):
+          mode = pin_config.bwd_ep_ag_mode
+          if mode == "sc1":
+            core_ids = [1]
+          elif mode == "alternate":
+            bwd_idx = bwd_ep_ag_counts.get(bwd_loop_id, 0)
+            bwd_ep_ag_counts[bwd_loop_id] = bwd_idx + 1
+            core_ids = [bwd_idx % 2]
+          else:  # "both"
+            core_ids = [0, 1]
+          core_tag = "".join(str(c) for c in core_ids)
+          stats[f"bwd_ep_ag_sc{core_tag}"] += 1
+        else:
+          core_ids = [0]
       elif is_efsdp_rs or group_size in fsdp_sizes:
-        core_id = 1
+        core_ids = [1]
       else:
         stats["skipped_unmatched_group"] += 1
         continue
 
       efsdp_rs_pinned = is_efsdp_rs
-      core_ids = [core_id]
       core_id_mutability = False
       tag = "ag" if op_kind == "all_gather" else "rs"
-      fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
+      core_tag = "".join(str(c) for c in core_ids)
+      fn_name = f"tt_sc{core_tag}_{tag}_{fn_counter}"
       fn_counter += 1
-      stats[f"sc{core_id}_{tag}"] += 1
+      stats[f"sc{core_tag}_{tag}"] += 1
 
     pin_outer = False
     if pin_config.layout_pin != "off":
@@ -1224,6 +1323,7 @@ def _total_pinned(stats: dict[str, int]) -> int:
       + stats["sc0_rs"]
       + stats["sc1_ag"]
       + stats["sc1_rs"]
+      + stats.get("sc01_ag", 0)
       + stats["sc_small_ep_rs"]
   )
 

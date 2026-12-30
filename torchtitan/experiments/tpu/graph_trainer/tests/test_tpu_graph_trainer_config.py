@@ -174,10 +174,18 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuRoutedExperts,
 )
 from torchtitan.models.common import ComplexRoPE, Linear
+from torchtitan.models.common.activation import Sigmoid
 from torchtitan.models.common.aux_loss import AuxLoss
 from torchtitan.models.common.feed_forward import FeedForward
-from torchtitan.models.common.moe import MoE, MoELoadBalanceAuxLoss
+from torchtitan.models.common.linear import RouterGateLinear
+from torchtitan.models.common.moe import (
+    MoE,
+    MoELoadBalanceAuxLoss,
+    TokenChoiceTopKRouter,
+)
+from torchtitan.models.deepseek_v3.model import DeepSeekV3Model
 from torchtitan.models.llama3 import build_model_config as llama3_model_registry
+from torchtitan.trainer import prepare_model_config
 
 
 def _tpu_graph_recipes():
@@ -920,14 +928,23 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "scan_forward_weight_prefetch"):
       self._qwen3_graph_config(config)
 
-  @parameterized.parameters((False, True), (True, False))
+  @parameterized.parameters(
+      (False, True, 3, 1),
+      (True, False, 3, 1),
+      (True, True, 0, 1),
+      (True, True, 1, 1),
+      (True, True, 2, 1),
+      (True, True, 3, 0),
+  )
   def test_scan_backward_drop_pipeline_ties_rejects(
-      self, use_scan, enable_passes
+      self, use_scan, enable_passes, pipeline, barriers
   ):
     config = qwen3_8b()
     config.compile.use_scan_layers = use_scan
     config.compile.enable_passes = enable_passes
     config.compile.scan_backward_drop_pipeline_ties = True
+    config.compile.scan_moe_pipeline = pipeline
+    config.compile.scan_moe_pipeline_barriers = barriers
 
     with self.assertRaisesRegex(
         ValueError, "scan_backward_drop_pipeline_ties requires"
@@ -1932,6 +1949,78 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     self.assertLen(moes, len(model_config.layers) - num_dense_layers)
     for moe in moes:
       self.assertIsInstance(moe, TpuDiscardedTokenCounterMoE.Config)
+
+  @parameterized.named_parameters(
+      ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
+      ("full_4x4x8", "deepseek_v3_671b_fsdp_scan_4x4x8"),
+      ("full_4x8x8", "deepseek_v3_671b_fsdp_scan_4x8x8"),
+  )
+  def test_deepseek_v3_671b_scan_aux_recipes(self, scan_recipe: str) -> None:
+    """The scan recipe plus DeepSeek-V3's sequence-wise balance loss."""
+    config = getattr(
+        deepseek_v3_config_registry, scan_recipe.replace("_scan", "_scan_aux")
+    )()
+
+    assert config.model is not None
+    # Upstream DeepSeek-V3's aux_loss_coeff 1e-3 and top 8 experts.
+    want = MoELoadBalanceAuxLoss.Config(
+        type="sequence_wise", top_k=8, coeff=1e-3
+    )
+    moes = [moe for _, moe, _, _ in config.model.traverse(MoE.Config)]
+    self.assertTrue(moes)
+    for moe in moes:
+      self.assertEqual(moe.router.aux_loss, want)
+    # The optimizer hooks are DeepSeek-V3's: the MoE load-balancing hook and
+    # the aux-loss zero hook.
+    self.assertIs(
+        config.model._owner._register_optimizer_hooks.__func__,
+        DeepSeekV3Model._register_optimizer_hooks.__func__,
+    )
+
+  def test_deepseek_v3_optimizer_hooks_run_with_the_sequence_aux_loss(
+      self,
+  ) -> None:
+    """The zero hook skips the ``*_scan_aux`` loss, which has no buffer."""
+    aux_loss = MoELoadBalanceAuxLoss(
+        MoELoadBalanceAuxLoss.Config(
+            type="sequence_wise",
+            top_k=8,
+            coeff=1e-3,
+            global_batch_size=2,
+            seq_len=8,
+        )
+    )
+    hooks = []
+    optimizers = SimpleNamespace(register_step_pre_hook=hooks.append)
+    DeepSeekV3Model._register_optimizer_hooks(
+        optimizers, [nn.Sequential(aux_loss)], None
+    )
+    self.assertTrue(hooks)
+    for hook in hooks:
+      hook()
+
+  def test_deepseek_v3_prepare_model_config_sets_the_aux_loss_batch_size(
+      self,
+  ) -> None:
+    """The batch size ``prepare_model_config`` sets reaches every aux loss."""
+    config = deepseek_v3_config_registry.deepseek_v3_671b_proxy_scan_aux()
+    seq_len = config.training.max_context_length
+    # 2 sequences per rank x 4 DP ranks = 8 per microbatch; 32 per step.
+    config.training.num_tokens_per_microbatch_per_dp_rank = 2 * seq_len
+    config.training.num_tokens_per_train_step = 32 * seq_len
+
+    prepare_model_config(config, dp_degree=4)
+
+    aux_losses = [
+        moe.router.aux_loss
+        for _, moe, _, _ in config.model.traverse(MoE.Config)
+    ]
+    self.assertTrue(aux_losses)
+    for aux_loss in aux_losses:
+      self.assertEqual(aux_loss.global_batch_size, 32)
+      self.assertEqual(aux_loss.seq_len, seq_len)
+    # Callers without batch sizes (rl_nc_ray/trainer.py) still work.
+    config.model.update_from_config(config=config)
 
   @parameterized.named_parameters(
       ("proxy_v6e8", "deepseek_v3_671b_proxy_scan"),
@@ -3662,6 +3751,36 @@ class TpuGraphTrainerAuxLossOutputsTest(absltest.TestCase):
     )
 
 
+def _single_trace_engine() -> TpuGraphTrainingEngine:
+  """A bare engine that traces one step, then replays it uncompiled."""
+  trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
+  trainer._traced_step = None
+  trainer._graph_runner = None
+  trainer._trace_cache = {}
+  trainer._collect_moe_routing_metrics = False
+  trainer._ep_drop_stats_enabled = False
+  trainer._ep_load_stats_enabled = False
+  trainer._aux_loss_outputs_enabled = False
+  trainer.parallelism_context = None
+  # No main-loss gradient, so the weight gradient is the aux loss's alone.
+  trainer.loss_fn = (
+      lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
+  )
+  trainer._graph_splitter = SimpleNamespace(enabled=False)
+  trainer._prepare_trace_inputs = None
+  trainer._prepare_trace_call_inputs = None
+  trainer.config = SimpleNamespace(
+      compile=TpuGraphTrainerCompileConfig(
+          enable=False,
+          enable_passes=False,
+          pass_pipeline="none",
+          max_traced_shapes=1,
+      ),
+      debug=SimpleNamespace(spmd_typechecking=False),
+  )
+  return trainer
+
+
 class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
   """The traced step reads each step's aux-loss denominator, not step 1's."""
 
@@ -3679,31 +3798,7 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
 
     model = LinearWithAuxLoss()
     params = tuple(p for p in model.parameters() if p.requires_grad)
-    trainer = object.__new__(tpu_graph_trainer_module.TpuGraphTrainingEngine)
-    trainer._traced_step = None
-    trainer._graph_runner = None
-    trainer._trace_cache = {}
-    trainer._collect_moe_routing_metrics = False
-    trainer._ep_drop_stats_enabled = False
-    trainer._ep_load_stats_enabled = False
-    trainer._aux_loss_outputs_enabled = False
-    trainer.parallelism_context = None
-    # No main-loss gradient, so the weight gradient is the aux loss's alone.
-    trainer.loss_fn = (
-        lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
-    )
-    trainer._graph_splitter = SimpleNamespace(enabled=False)
-    trainer._prepare_trace_inputs = None
-    trainer._prepare_trace_call_inputs = None
-    trainer.config = SimpleNamespace(
-        compile=TpuGraphTrainerCompileConfig(
-            enable=False,
-            enable_passes=False,
-            pass_pipeline="none",
-            max_traced_shapes=1,
-        ),
-        debug=SimpleNamespace(spmd_typechecking=False),
-    )
+    trainer = _single_trace_engine()
     self.addCleanup(AuxLoss.set_step_denominator, None)
     x = torch.randn(4, 4)
     labels = torch.zeros(4, 3)
@@ -3720,6 +3815,69 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
       self.assertIs(AuxLoss._step_denominator, global_valid_tokens)
     self.assertLen(trainer._trace_cache, 1)
     torch.testing.assert_close(grads[1], grads[0] * 4.0)
+
+  def test_cached_step_recomputes_the_sequence_aux_loss(self):
+    """Each cached step's aux gradient comes from its own routing and padding.
+
+    The sequence-wise loss reads its per-sequence expert counts and padding
+    from the step's inputs, so the graph traced at step 1 matches eager at
+    step 2 (the #394/#502 bug class: a step-1 value frozen into the graph).
+    """
+    class RouterScores(nn.Module):
+
+      def __init__(self, router: TokenChoiceTopKRouter) -> None:
+        super().__init__()
+        self.router = router
+
+      def forward(self, x, padding_mask_T):
+        topk_scores_TK, _, _ = self.router(x, padding_mask_T=padding_mask_T)
+        return topk_scores_TK
+
+    batch, seq_len, dim, num_experts, top_k = 2, 4, 4, 8, 2
+    torch.manual_seed(0)
+    router = TokenChoiceTopKRouter.Config(
+        num_experts=num_experts,
+        top_k=top_k,
+        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        score_func=Sigmoid.Config(),
+        aux_loss=MoELoadBalanceAuxLoss.Config(
+            type="sequence_wise",
+            top_k=top_k,
+            coeff=1.0,
+            global_batch_size=batch,
+            seq_len=seq_len,
+        ),
+    ).build()
+    with torch.no_grad():
+      router.gate.weight.normal_()
+    model = RouterScores(router)
+    weight = router.gate.weight
+    trainer = _single_trace_engine()
+    num_tokens = batch * seq_len
+    labels = torch.zeros(num_tokens, top_k)
+    global_valid_tokens = torch.tensor(float(num_tokens))
+    traced_grads = []
+    # Step 1 traces; step 2 runs the cached graph on new tokens and padding
+    # (the end of sequence 1, then of sequence 2).
+    for padded_tokens in (slice(seq_len - 1, seq_len), slice(-3, None)):
+      x = torch.randn(num_tokens, dim)
+      padding_mask_T = torch.zeros(num_tokens, dtype=torch.bool)
+      padding_mask_T[padded_tokens] = True
+      topk_scores_TK = model(x, padding_mask_T)
+      (eager_grad,) = torch.autograd.grad((topk_scores_TK * 0).sum(), weight)
+      weight.grad = None
+      trainer._make_fx_forward_backward_microbatch(
+          model,
+          x,
+          labels,
+          global_valid_tokens,
+          (weight,),
+          {"padding_mask_T": padding_mask_T},
+      )
+      torch.testing.assert_close(weight.grad, eager_grad)
+      traced_grads.append(weight.grad.clone())
+    self.assertLen(trainer._trace_cache, 1)
+    self.assertFalse(torch.allclose(traced_grads[0], traced_grads[1]))
 
 
 class ForeachGradAccumulationTest(absltest.TestCase):

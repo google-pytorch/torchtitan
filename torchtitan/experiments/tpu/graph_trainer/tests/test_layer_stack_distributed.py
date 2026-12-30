@@ -36,6 +36,7 @@ from torchtitan.experiments.graph_trainer.simple_fsdp import (
     MixedPrecisionPolicy,
 )
 from torchtitan.experiments.tpu.testing import base_distributed_device_test
+from torchtitan.experiments.tpu.distributed import accelerator_device_type as device_type
 from torchtitan.experiments.tpu.distributed import distributed
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     LayerStack,
@@ -441,19 +442,26 @@ def deferred_grad_reduce_matches_in_step_across_ranks(device, rank, world_size):
         reduce_dtype="float32",
         device=device,
         world_size=world_size,
+        # The w13 stack is [L, E, 2, F, D]. By default it is sharded on the 2
+        # projections, which SimpleFSDP replicates on more than 2 ranks, and a
+        # replicated stack cannot defer. F divides every mesh this runs on and
+        # keeps w13 off the layer's leading axis.
+        shard_dims={"moe__routed_experts__w13__weight": 3},
     )
     in_step = _build(config=recipe._config(), **kwargs)
     deferred = _build(
         config=recipe._config(), deferred_grad_reduce=routed_experts, **kwargs
     )
-    # At 2 ranks `_build` leaves the routed w13 stack zero, and so every routed
-    # expert gradient: nothing to compare. Give the routed experts the same
-    # random weights on every rank, at the default Linear init std
+    # `_build`'s init gives every rank's shard the same values. At 8 ranks each
+    # rank holds one expert, so every expert has the same router row; the tied
+    # scores send every token to the same experts, and the others get a zero
+    # gradient: nothing to compare. Give the routed experts and the router the
+    # same random weights on every rank, at the default Linear init std
     # (`param_init.py`), and load them into both models.
     torch.manual_seed(0)
     weights = in_step.state_dict()
     for key, value in weights.items():
-        if ".moe.routed_experts." in key:
+        if ".moe.routed_experts." in key or ".moe.router.gate." in key:
             weights[key] = distribute_tensor(
                 0.02 * torch.randn(value.shape, device=device),
                 value.device_mesh,
@@ -482,10 +490,10 @@ def deferred_grad_reduce_matches_in_step_across_ranks(device, rank, world_size):
             for tokens in microbatches:
                 model(tokens).sum().backward()
 
-    # w13 is sharded off its expert axis, so its carry is scattered on dim 1 of
-    # the layer, not dim 0.
+    # w13 is sharded on F, so its carry is scattered on dim 2 of the layer, not
+    # dim 0.
     moe_stack = deferred.layers.stacks[-1]
-    assert moe_stack.fsdp_plan["moe__routed_experts__w13__weight"].gather_dim == 1
+    assert moe_stack.fsdp_plan["moe__routed_experts__w13__weight"].gather_dim == 2
     # The gathered weight's gradient is bf16 in both paths, so a bf16 carry
     # would match bit for bit too; only its dtype says it holds what the f32
     # reduce-scatter gets in-step.
@@ -865,7 +873,17 @@ class TestLayerStackDistributed(
         self._on_devices(an_unevenly_sharded_hybrid_stack_is_refused)
 
     def test_deferred_grad_reduce_matches_in_step_across_ranks(self):
-        self._on_devices(deferred_grad_reduce_matches_in_step_across_ranks)
+        # On CPU ranks, as the other scan tests in this directory run: TorchTPU
+        # runs this scan eagerly, and there its backward does not match the
+        # layer loop (gradients off by 12-51%, deferred or not), and a bf16
+        # cast in the body fails to materialize. The CPU launch hides the TPU
+        # from every later worker through `os.environ`, so restore it.
+        with patch.dict("os.environ"):
+            distributed.run_distributed(
+                self.num_devices,
+                device_type.AcceleratorDeviceType.CPU,
+                deferred_grad_reduce_matches_in_step_across_ranks,
+            )
 
     def test_expert_stacks_checkpoint_roundtrip_with_ep(self):
         self._on_devices(expert_stacks_checkpoint_roundtrip_with_ep)

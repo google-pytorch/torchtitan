@@ -402,7 +402,7 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
   # backward scan body recomputes them (keeps the forward ties and the
   # backward mirror ties), so a recomputed token gather can finish at its
-  # first use. Needs scan_moe_pipeline and scan_moe_pipeline_barriers >= 1.
+  # first use. Needs scan_moe_pipeline=3 and scan_moe_pipeline_barriers >= 1.
   # Scheduling only; values are unchanged.
   scan_backward_drop_pipeline_ties: bool = False
   # With the above: a dropped tie's value that a token all-gather reads (the
@@ -951,6 +951,17 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_backward_drop_pipeline_ties requires "
         "--compile.use-scan-layers and compile.enable_passes"
+    )
+  if compile_config.scan_backward_drop_pipeline_ties and (
+      compile_config.scan_moe_pipeline != 3
+      or compile_config.scan_moe_pipeline_barriers < 1
+  ):
+    raise ValueError(
+        "compile.scan_backward_drop_pipeline_ties requires "
+        "compile.scan_moe_pipeline=3 and "
+        "compile.scan_moe_pipeline_barriers >= 1, got "
+        f"{compile_config.scan_moe_pipeline} and "
+        f"{compile_config.scan_moe_pipeline_barriers}"
     )
   if (
       compile_config.scan_backward_drop_pipeline_ties_fence_gather_inputs

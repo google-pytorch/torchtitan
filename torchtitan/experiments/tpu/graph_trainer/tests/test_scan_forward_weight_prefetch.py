@@ -24,6 +24,7 @@ from absl.testing import absltest
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
+from torch_tpu._internal.compile.scan import SCAN_REVERSE_ANNOTATION
 
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
     minimal_fx_tracer,
@@ -311,6 +312,21 @@ class ScanForwardWeightPrefetchTest(absltest.TestCase):
     self.assertLen(
         body_gm.graph.find_nodes(op="call_function", target=_AG), 3
     )
+
+  def test_skips_a_loop_that_runs_in_reverse(self):
+    # torch_tpu reverses any scan whose body carries the key; the carried
+    # weight would then be another layer's.
+    traced, _, fwd = _trace()
+    body_gm, placeholders = _body(fwd)
+    for node in body_gm.graph.nodes:
+      node.meta.setdefault("custom", {})[SCAN_REVERSE_ANNOTATION] = True
+    n_init = len(fwd.args[1])
+
+    with self.assertRaisesRegex(ValueError, "no forward scan"):
+      apply_scan_forward_weight_prefetch(traced.gm)
+
+    self.assertLen(fwd.args[1], n_init)
+    self.assertEqual(body_gm.graph.find_nodes(op="placeholder"), placeholders)
 
   def test_raises_without_a_weight_gather(self):
     traced, _, _ = _trace(sharded=False)

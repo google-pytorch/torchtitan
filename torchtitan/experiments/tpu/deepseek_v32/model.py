@@ -644,6 +644,14 @@ class DeepSeekV32Attention(Attention):
     """Opt-in pooled-query Block-Shared Top-K group size (1, 2, 4, or 8) for
     ``sparse_attention="absorbed"``. 1 runs exact per-query DeepSeek-V3.2
     top-k."""
+    scatter_key_tile: int | None = None
+    """Optional SparseCore scatter key-tile override (e.g. 1024) for
+    ``sparse_attention="absorbed"`` backward (``None`` keeps the default
+    ``min(2048, align_up(S, 128))``)."""
+    bwd_mxu_fp8: bool = False
+    """Opt-in FP8 (``float8_e4m3fn``) for 512-dim latent backward MXU matmuls
+    with constant ``P * 256.0`` scaling (BF16 ``z``, ``k_rope``, ``KL``) for
+    ``sparse_attention="absorbed"``."""
     aligned_split_bwd: bool = False
     """Opt-in aligned-split KV packing (``[384]`` u32 rows with elementwise
     unpack) for Exact (``index_share_block_size == 1``)
@@ -705,6 +713,20 @@ class DeepSeekV32Attention(Attention):
     if config.index_share_block_size > 1 and config.sparse_attention != "absorbed":
       raise ValueError(
           "index_share_block_size > 1 requires sparse_attention='absorbed'."
+      )
+    if config.scatter_key_tile is not None:
+      if config.sparse_attention != "absorbed":
+        raise ValueError(
+            "scatter_key_tile requires sparse_attention='absorbed'."
+        )
+      if config.scatter_key_tile <= 0 or config.scatter_key_tile % 128 != 0:
+        raise ValueError(
+            "scatter_key_tile must be a positive multiple of 128, got "
+            f"{config.scatter_key_tile}."
+        )
+    if config.bwd_mxu_fp8 and config.sparse_attention != "absorbed":
+      raise ValueError(
+          "bwd_mxu_fp8=True requires sparse_attention='absorbed'."
       )
     if config.aligned_split_bwd:
       if config.sparse_attention != "absorbed":
@@ -770,6 +792,8 @@ class DeepSeekV32Attention(Attention):
     self.sparse_mla_seg = config.sparse_mla_seg
     self.cp_reduce_dtype = TORCH_DTYPE_MAP[config.cp_reduce_dtype]
     self.index_share_block_size = config.index_share_block_size
+    self.scatter_key_tile = config.scatter_key_tile
+    self.bwd_mxu_fp8 = config.bwd_mxu_fp8
     self.aligned_split_bwd = config.aligned_split_bwd
     self.indexer_loss = (
         config.indexer_loss.build() if config.indexer_loss is not None else None
@@ -1254,6 +1278,8 @@ class DeepSeekV32Attention(Attention):
                 seg=self.sparse_mla_seg,
                 q_rope_cos=q_rope_cos,
                 q_rope_sin=q_rope_sin,
+                scatter_key_tile=self.scatter_key_tile,
+                bwd_mxu_fp8=self.bwd_mxu_fp8,
                 save_bf16=self.save_output_bf16,
             )
           return sparse_mla_block_shared_joint(
@@ -1272,6 +1298,8 @@ class DeepSeekV32Attention(Attention):
               block_size=block_size,
               kl_scale=kl_scale,
               seg=self.sparse_mla_seg,
+              scatter_key_tile=self.scatter_key_tile,
+              bwd_mxu_fp8=self.bwd_mxu_fp8,
           )
 
         bq = min(256, q_seq)
@@ -1331,6 +1359,8 @@ class DeepSeekV32Attention(Attention):
               seg=self.sparse_mla_seg,
               q_rope_cos=q_rope_cos,
               q_rope_sin=q_rope_sin,
+              scatter_key_tile=self.scatter_key_tile,
+              bwd_mxu_fp8=self.bwd_mxu_fp8,
               aligned_split_bwd=self.aligned_split_bwd,
               save_bf16=self.save_output_bf16,
           )
@@ -1348,6 +1378,8 @@ class DeepSeekV32Attention(Attention):
             kl_scale=kl_scale,
             qb=self.sparse_mla_qb,
             seg=self.sparse_mla_seg,
+            scatter_key_tile=self.scatter_key_tile,
+            bwd_mxu_fp8=self.bwd_mxu_fp8,
             aligned_split_bwd=self.aligned_split_bwd,
         )
 

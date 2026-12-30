@@ -639,37 +639,133 @@ class BlockSharedSparseMlaPallasTest(unittest.TestCase):
           a, r = np.asarray(gb_in[gi], np.float32), np.asarray(gb_ext[gi], np.float32)
           self.assertLess(np.linalg.norm(a - r) / (np.linalg.norm(r) + 1e-8), 1e-2)
 
-  def test_block_shared_save_bf16_wuv_parity(self):
-    """Pure-BF16 zero-remat wuv path (save_bf16=True, o_scale=None) matches unfused BF16."""
-    rng = np.random.default_rng(702)
-    t, s, h, d_nope, d_rope, d_v, h_idx, d_idx, qb, k_top, seg = (
-        16, 128, 16, 128, 64, 64, 16, 128, 4, 64, 128
+  def test_block_shared_bwd_mxu_fp8_and_scatter_key_tile(self):
+    """Block-Shared bwd_mxu_fp8 and scatter_key_tile=1024 work on remat + zero-remat."""
+    rng = np.random.default_rng(711)
+    h, d_nope, d_rope, d_v, h_idx, d_idx, qb, k_top, seg = (
+        16, 128, 64, 64, 16, 128, 4, 64, 128
     )
     scale = (d_nope + d_rope) ** -0.5
+
     for b in (1, 2):
-      qn = jnp.asarray(rng.standard_normal((b, t, h, d_nope)) * 0.25, jnp.bfloat16)
-      qr = jnp.asarray(rng.standard_normal((b, t, h, d_rope)) * 0.25, jnp.bfloat16)
-      ckv = jnp.asarray(rng.standard_normal((b, s, d_nope)) * 0.25, jnp.bfloat16)
-      kr = jnp.asarray(rng.standard_normal((b, s, d_rope)) * 0.25, jnp.bfloat16)
-      w_uv = jnp.asarray(rng.standard_normal((h, d_v, d_nope)) * 0.15, jnp.bfloat16)
-      qi = jnp.asarray(rng.standard_normal((b, t, h_idx, d_idx)) * 0.2, jnp.bfloat16)
-      ki = jnp.asarray(rng.standard_normal((b, s, d_idx)) * 0.2, jnp.bfloat16)
-      wi = jnp.asarray(rng.uniform(0.1, 0.5, size=(b, t, h_idx)), jnp.float32)
-      do_bshd = jnp.asarray(rng.standard_normal((b, t, h * d_v)) * 0.25, jnp.bfloat16)
+      t, s = 16, 128
+      qn = jnp.asarray(rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=jnp.bfloat16)
+      qr = jnp.asarray(rng.standard_normal((b, t, h, d_rope)) * 0.25, dtype=jnp.bfloat16)
+      ckv = jnp.asarray(rng.standard_normal((b, s, d_nope)) * 0.25, dtype=jnp.bfloat16)
+      kr = jnp.asarray(rng.standard_normal((b, s, d_rope)) * 0.25, dtype=jnp.bfloat16)
+      w_uv = jnp.asarray(rng.standard_normal((h, d_v, d_nope)) * 0.15, dtype=jnp.bfloat16)
+      qi = jnp.asarray(rng.standard_normal((b, t, h_idx, d_idx)) * 0.2, dtype=jnp.bfloat16)
+      ki = jnp.asarray(rng.standard_normal((b, s, d_idx)) * 0.2, dtype=jnp.bfloat16)
+      wi = jnp.asarray(rng.uniform(0.1, 0.5, size=(b, t, h_idx)), dtype=jnp.float32)
+      do_lat = jnp.asarray(rng.standard_normal((b, t, h, d_nope)) * 0.25, dtype=jnp.bfloat16)
+      do_bshd = jnp.asarray(rng.standard_normal((b, t, h * d_v)) * 0.25, dtype=jnp.bfloat16)
+
       q_pos = np.broadcast_to(np.arange(t, dtype=np.int32)[None, :], (b, t)).copy()
       k_pos = np.broadcast_to(np.arange(s, dtype=np.int32)[None, :], (b, s)).copy()
       k_seg = np.zeros((b, s), dtype=np.int32)
       k_seg[:, s // 2 :] = 1
       q_seg = np.take_along_axis(k_seg, q_pos, axis=1)
-      tb_j = jnp.asarray(
-          _make_block_shared_topk(rng, q_pos, q_seg, k_pos, k_seg, qb, k_top)
+      tb_j = jnp.asarray(_make_block_shared_topk(rng, q_pos, q_seg, k_pos, k_seg, qb, k_top))
+      qp_j, qs_j, kp_j, ks_j = (
+          jnp.asarray(q_pos), jnp.asarray(q_seg), jnp.asarray(k_pos), jnp.asarray(k_seg)
       )
-      qp_j, qs_j, ks_j = jnp.asarray(q_pos), jnp.asarray(q_seg), jnp.asarray(k_seg)
 
+      # Remat joint-KL path
+      refs_7 = _ref_block_shared_7grads(
+          qn, qr, ckv, kr, qi, ki, wi, tb_j, qp_j, qs_j, kp_j, ks_j, do_lat,
+          scale=scale, kl_scale=0.25, qb=qb,
+      )
       o_p, lse_p = sparse_mla_pallas.sparse_mla_block_shared_fwd_jax(
           qn, qr, ckv, kr, tb_j, qp_j, qs_j, None, ks_j,
           scale=scale, qb=qb, seg=seg, use_sparse_core=False, interpret=True,
       )
+      base_7 = sparse_mla_pallas.sparse_mla_block_shared_joint_kl_bwd_jax(
+          qn, qr, ckv, kr, qi, ki, wi, tb_j, qp_j, qs_j, None, ks_j,
+          o_p, lse_p, do_lat, scale=scale, kl_scale=0.25, qb=qb, seg=seg,
+          use_sparse_core=False, interpret=True,
+      )
+      kt_7 = sparse_mla_pallas.sparse_mla_block_shared_joint_kl_bwd_jax(
+          qn, qr, ckv, kr, qi, ki, wi, tb_j, qp_j, qs_j, None, ks_j,
+          o_p, lse_p, do_lat, scale=scale, kl_scale=0.25, qb=qb, seg=seg,
+          use_sparse_core=False, interpret=True, scatter_key_tile=1024,
+      )
+      for gi, (g, r) in enumerate(zip(kt_7, base_7, strict=True)):
+        np.testing.assert_allclose(
+            np.asarray(g, np.float32), np.asarray(r, np.float32), atol=1e-5, rtol=1e-5
+        )
+      fp8_7 = sparse_mla_pallas.sparse_mla_block_shared_joint_kl_bwd_jax(
+          qn, qr, ckv, kr, qi, ki, wi, tb_j, qp_j, qs_j, None, ks_j,
+          o_p, lse_p, do_lat, scale=scale, kl_scale=0.25, qb=qb, seg=seg,
+          use_sparse_core=False, interpret=True,
+          scatter_key_tile=1024, bwd_mxu_fp8=True,
+      )
+      for gi, (got, ref) in enumerate(zip(fp8_7, refs_7, strict=True)):
+        g = np.asarray(got, dtype=np.float32)
+        r = np.asarray(ref, dtype=np.float32)
+        self.assertTrue(np.all(np.isfinite(g)), f"b={b} remat fp8 non-finite grad[{gi}]")
+        rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+        # Two-stage e4m3fn scalar-quantized backward (dp -> ds -> dq/dl) has
+        # ~5-6.5% theoretical RMS quantization noise on tiny T=16 shapes while
+        # maintaining >0.995 cosine similarity; KL grads (4..6) stay BF16.
+        tol = 8.0e-2 if gi < 4 else 4.0e-2
+        self.assertLess(rel_l2, tol, f"b={b} remat fp8 grad[{gi}] rel_l2={rel_l2:.4e}")
+        cos = float(
+            np.dot(g.ravel(), r.ravel())
+            / max(float(np.linalg.norm(g) * np.linalg.norm(r)), 1e-12)
+        )
+        self.assertGreater(cos, 0.995, f"b={b} remat fp8 grad[{gi}] cos={cos:.6f}")
+      # Indexer KL stays in BF16 when bwd_mxu_fp8=True -> exact match vs BF16 baseline.
+      for gi in (4, 5, 6):
+        g = np.asarray(fp8_7[gi], dtype=np.float32)
+        r = np.asarray(base_7[gi], dtype=np.float32)
+        rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+        self.assertLess(rel_l2, 1e-5, f"b={b} KL grad[{gi}] drifted under bwd_mxu_fp8")
+
+      # Zero-remat wuv_fp8 path (both with_kl=True and with_kl=False)
+      o_q_i8, o_scale, lse_wuv = sparse_mla_pallas.sparse_mla_block_shared_wuv_fwd_fp8_jax(
+          qn, qr, ckv, kr, w_uv, tb_j, qp_j, qs_j, None, ks_j,
+          scale=scale, qb=qb, seg=seg, use_sparse_core=False, interpret=True,
+      )
+      for kl_sc in (0.25, 0.0):
+        with self.subTest(b=b, kl_sc=kl_sc):
+          base_wuv = sparse_mla_pallas.sparse_mla_block_shared_wuv_bwd_fp8_jax(
+              qn, qr, ckv, kr, w_uv,
+              qi if kl_sc > 0 else None,
+              ki if kl_sc > 0 else None,
+              wi if kl_sc > 0 else None,
+              tb_j, qp_j, qs_j, None, ks_j, o_q_i8, o_scale, lse_wuv, do_bshd,
+              scale=scale, kl_scale=kl_sc, qb=qb, seg=seg,
+              use_sparse_core=False, interpret=True,
+          )
+          fp8_wuv = sparse_mla_pallas.sparse_mla_block_shared_wuv_bwd_fp8_jax(
+              qn, qr, ckv, kr, w_uv,
+              qi if kl_sc > 0 else None,
+              ki if kl_sc > 0 else None,
+              wi if kl_sc > 0 else None,
+              tb_j, qp_j, qs_j, None, ks_j, o_q_i8, o_scale, lse_wuv, do_bshd,
+              scale=scale, kl_scale=kl_sc, qb=qb, seg=seg,
+              use_sparse_core=False, interpret=True,
+              scatter_key_tile=1024, bwd_mxu_fp8=True,
+          )
+          for gi, (got, ref) in enumerate(zip(fp8_wuv, base_wuv, strict=True)):
+            g = np.asarray(got, dtype=np.float32)
+            r = np.asarray(ref, dtype=np.float32)
+            self.assertTrue(np.all(np.isfinite(g)), f"b={b} wuv fp8 non-finite grad[{gi}]")
+            rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+            tol = 1e-5 if gi >= 5 else 8.0e-2
+            self.assertLess(
+                rel_l2, tol, f"b={b} kl={kl_sc} wuv fp8 grad[{gi}] rel_l2={rel_l2:.4e}"
+            )
+            cos = float(
+                np.dot(g.ravel(), r.ravel())
+                / max(float(np.linalg.norm(g) * np.linalg.norm(r)), 1e-12)
+            )
+            self.assertGreater(
+                cos, 0.995, f"b={b} kl={kl_sc} wuv fp8 grad[{gi}] cos={cos:.6f}"
+            )
+
+      # Pure-BF16 zero-remat wuv path (save_bf16=True, o_scale=None):
+      # compare against exact unfused BF16 reference (zero FP8 quantization drift).
       o_bf16, lse_bf16 = sparse_mla_pallas.sparse_mla_block_shared_wuv_fwd_fp8_jax(
           qn, qr, ckv, kr, w_uv, tb_j, qp_j, qs_j, None, ks_j,
           scale=scale, qb=qb, seg=seg, use_sparse_core=False,

@@ -570,11 +570,7 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
           self.assertLess(np.linalg.norm(a - r) / (np.linalg.norm(r) + 1e-8), 1e-2)
 
   def test_pack_aligned_split_padded_roundtrip(self):
-    """Verifies lossless [lo_all | hi_all] aligned-split u32 packing."""
-    from torchtitan.experiments.tpu.kernels._tokamax_sparse_mla import (
-        training_pallas_mosaic_tpu_kernel as fwd_k,
-    )
-
+    """Aligned split packer produces expected u32 widths and bit-exact roundtrip."""
     self.assertEqual(fwd_k.aligned_split_row_width(512, 64, 128), (384, 384))
     self.assertEqual(fwd_k.aligned_split_row_width(512, 64, 0), (320, 384))
     self.assertEqual(fwd_k.aligned_split_row_width(128, 64, 128), (192, 256))
@@ -612,8 +608,8 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
               np.asarray(hi_all[:, hn : hn + d_idx]), np.asarray(ki)
           )
 
-  def test_joint_kl_aligned_split_and_save_bf16_wuv(self):
-    """Exact aligned_split_bwd (lossless) & pure-BF16 save_bf16 zero-remat wuv."""
+  def test_joint_kl_aligned_split_and_bwd_mxu_fp8_remat_and_wuv_fp8(self):
+    """Exact aligned_split (lossless) & bwd_mxu_fp8 work across remat + zero-remat + KL/no-KL."""
     rng = np.random.default_rng(701)
     b, t, s, h, d_nope, d_rope, d_v, h_idx, d_idx, k_top = (
         2, 16, 64, 16, 128, 64, 64, 16, 128, 16
@@ -632,7 +628,10 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
     do_bshd = jnp.asarray(rng.standard_normal((b, t, h * d_v)) * 0.25, dtype=jnp.bfloat16)
     topk, lse_q = _make_causal_topk_and_lse(rng, qi, ki, wi, k_top)
 
-    # 1. Remat path: aligned_split lossless vs BF16 baseline.
+    # 1. Remat path: aligned_split lossless vs BF16 + bwd_mxu_fp8 parity vs fp32 oracle.
+    refs_7 = _ref_joint_7grads(
+        qn, qr, ckv, kr, qi, ki, wi, topk, do_lat, scale, kl_scale
+    )
     o_p, lse_p = sparse_mla_pallas.sparse_mla_absorbed_fwd_jax(
         qn, qr, ckv, kr, topk, scale=scale, qb=4, seg=128,
         use_sparse_core=False, interpret=True,
@@ -646,7 +645,7 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
         qn, qr, ckv, kr, qi, ki, wi, topk, lse_q, o_p, lse_p, do_lat,
         scale=scale, kl_scale=kl_scale, qb=4, seg=128,
         use_sparse_core=False, interpret=True,
-        aligned_split_bwd=True,
+        aligned_split_bwd=True, scatter_key_tile=1024,
     )
     names_7 = ("dq_nope", "dq_rope", "dc_kv", "dk_rope", "dq_idx", "dk_idx", "dw_idx")
     for name, got, ref in zip(names_7, aligned_7, base_7, strict=True):
@@ -655,7 +654,79 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
       rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
       self.assertLessEqual(rel_l2, 7.5e-5, f"remat aligned {name} rel_l2={rel_l2:.4e}")
 
-    # 2. Pure-BF16 zero-remat wuv path (save_bf16=True, o_scale=None):
+    for aligned_flag in (False, True):
+      fp8_7 = sparse_mla_pallas.sparse_mla_absorbed_joint_kl_bwd_jax(
+          qn, qr, ckv, kr, qi, ki, wi, topk, lse_q, o_p, lse_p, do_lat,
+          scale=scale, kl_scale=kl_scale, qb=4, seg=128,
+          use_sparse_core=False, interpret=True,
+          bwd_mxu_fp8=True, aligned_split_bwd=aligned_flag,
+          scatter_key_tile=1024,
+      )
+      for name, got, ref in zip(names_7, fp8_7, refs_7, strict=True):
+        g = np.asarray(got, dtype=np.float32)
+        r = np.asarray(ref, dtype=np.float32)
+        self.assertTrue(np.all(np.isfinite(g)), f"non-finite {name}")
+        rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+        self.assertLess(
+            rel_l2, 6.0e-2, f"remat fp8 aligned={aligned_flag} {name} rel_l2={rel_l2:.4e}"
+        )
+
+    # 2. Zero-remat wuv_fp8 path (packed + unpacked lax.scan, with_kl + no_kl).
+    o_q_i8, o_scale, lse_wuv = sparse_mla_pallas.sparse_mla_absorbed_wuv_fwd_fp8_jax(
+        qn, qr, ckv, kr, w_uv, topk, scale=scale, qb=4, seg=128,
+        use_sparse_core=False, interpret=True,
+    )
+    for kl_sc, force_unp in ((0.25, False), (0.25, True), (0.0, False)):
+      with self.subTest(kl_sc=kl_sc, force_unp=force_unp):
+        base_wuv = sparse_mla_pallas.sparse_mla_absorbed_wuv_bwd_fp8_jax(
+            qn, qr, ckv, kr, w_uv,
+            qi if kl_sc > 0 else None,
+            ki if kl_sc > 0 else None,
+            wi if kl_sc > 0 else None,
+            topk, lse_q if kl_sc > 0 else None,
+            o_q_i8, o_scale, lse_wuv, do_bshd,
+            scale=scale, kl_scale=kl_sc, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+            _force_unpacked_bwd=force_unp,
+        )
+        aligned_wuv = sparse_mla_pallas.sparse_mla_absorbed_wuv_bwd_fp8_jax(
+            qn, qr, ckv, kr, w_uv,
+            qi if kl_sc > 0 else None,
+            ki if kl_sc > 0 else None,
+            wi if kl_sc > 0 else None,
+            topk, lse_q if kl_sc > 0 else None,
+            o_q_i8, o_scale, lse_wuv, do_bshd,
+            scale=scale, kl_scale=kl_sc, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+            _force_unpacked_bwd=force_unp,
+            aligned_split_bwd=True, scatter_key_tile=1024,
+        )
+        for gi, (got, ref) in enumerate(zip(aligned_wuv, base_wuv, strict=True)):
+          g = np.asarray(got, dtype=np.float32)
+          r = np.asarray(ref, dtype=np.float32)
+          rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+          self.assertLessEqual(rel_l2, 7.5e-5, f"wuv aligned grad[{gi}] rel_l2={rel_l2:.4e}")
+
+        fp8_wuv = sparse_mla_pallas.sparse_mla_absorbed_wuv_bwd_fp8_jax(
+            qn, qr, ckv, kr, w_uv,
+            qi if kl_sc > 0 else None,
+            ki if kl_sc > 0 else None,
+            wi if kl_sc > 0 else None,
+            topk, lse_q if kl_sc > 0 else None,
+            o_q_i8, o_scale, lse_wuv, do_bshd,
+            scale=scale, kl_scale=kl_sc, qb=4, seg=128,
+            use_sparse_core=False, interpret=True,
+            _force_unpacked_bwd=force_unp,
+            aligned_split_bwd=True, bwd_mxu_fp8=True, scatter_key_tile=1024,
+        )
+        for gi, (got, ref) in enumerate(zip(fp8_wuv, base_wuv, strict=True)):
+          g = np.asarray(got, dtype=np.float32)
+          r = np.asarray(ref, dtype=np.float32)
+          self.assertTrue(np.all(np.isfinite(g)), f"wuv fp8 non-finite grad[{gi}]")
+          rel_l2 = float(np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6))
+          self.assertLess(rel_l2, 6.0e-2, f"wuv fp8 grad[{gi}] rel_l2={rel_l2:.4e}")
+
+    # 3. Pure-BF16 zero-remat wuv path (save_bf16=True, o_scale=None):
     # exact BF16 match vs unfused reference with zero FP8 quantization error.
     o_bf16, lse_bf16 = sparse_mla_pallas.sparse_mla_absorbed_wuv_fwd_fp8_jax(
         qn, qr, ckv, kr, w_uv, topk, scale=scale, qb=4, seg=128,
@@ -663,9 +734,13 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
     )
     self.assertEqual(o_bf16.dtype, jnp.bfloat16)
     self.assertEqual(o_bf16.shape, do_bshd.shape)
+    o_ref_lat = sparse_mla_pallas.sparse_mla_absorbed_fwd_jax(
+        qn, qr, ckv, kr, topk, scale=scale, qb=4, seg=128,
+        use_sparse_core=False, interpret=True,
+    )[0]
     o_ref_bshd = jnp.einsum(
         "bthc,hdc->bthd",
-        o_p.astype(jnp.float32),
+        o_ref_lat.astype(jnp.float32),
         w_uv.astype(jnp.float32),
     ).astype(jnp.bfloat16).reshape(o_bf16.shape)
     np.testing.assert_allclose(
@@ -673,6 +748,8 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
         np.asarray(o_ref_bshd, dtype=np.float32),
         rtol=1e-2, atol=2e-2,
     )
+    # Compare pure-BF16 wuv_bwd against the exact unfused BF16 joint-KL reference
+    # (not FP8 o_q_i8, which adds ~2.6% e4m3 quantization error to delta).
     do_lat_ref = jnp.einsum(
         "bthd,hdc->bthc",
         do_bshd.reshape(b, t, h, d_v).astype(jnp.float32),
@@ -681,7 +758,7 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
     dw_uv_ref = jnp.einsum(
         "bthd,bthc->hdc",
         do_bshd.reshape(b, t, h, d_v).astype(jnp.float32),
-        o_p.astype(jnp.float32),
+        o_ref_lat.astype(jnp.float32),
     ).astype(w_uv.dtype)
     for kl_sc, force_unp in ((0.25, False), (0.25, True), (0.0, False)):
       with self.subTest(save_bf16=True, kl_sc=kl_sc, force_unp=force_unp):
@@ -699,14 +776,14 @@ class SparseMlaJointKlPallasTest(unittest.TestCase):
         if kl_sc > 0:
           ref_unfused = sparse_mla_pallas.sparse_mla_absorbed_joint_kl_bwd_jax(
               qn, qr, ckv, kr, qi, ki, wi, topk, lse_q,
-              o_p, lse_bf16, do_lat_ref,
+              o_ref_lat, lse_bf16, do_lat_ref,
               scale=scale, kl_scale=kl_sc, qb=4, seg=128,
               use_sparse_core=False, interpret=True,
           )
           ref_tuple = (*ref_unfused[:4], dw_uv_ref, *ref_unfused[4:])
         else:
           ref_unfused = sparse_mla_pallas.sparse_mla_absorbed_bwd_jax(
-              qn, qr, ckv, kr, topk, o_p, lse_bf16, do_lat_ref,
+              qn, qr, ckv, kr, topk, o_ref_lat, lse_bf16, do_lat_ref,
               scale=scale, qb=4, seg=128,
               use_sparse_core=False, interpret=True,
           )

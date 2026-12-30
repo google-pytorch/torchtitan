@@ -54,6 +54,22 @@ BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
 DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
+ScanBackwardWeightPrefetchMode = Literal[
+    "all",
+    "bucketed",
+    "plast",
+    "plast_dense",
+    "plast_experts",
+    "plast_w13",
+]
+_SCAN_BACKWARD_WEIGHT_PREFETCH_MODES = (
+    "all",
+    "bucketed",
+    "plast",
+    "plast_dense",
+    "plast_experts",
+    "plast_w13",
+)
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
     "eager", "separate_graph", "in_graph"
@@ -393,6 +409,14 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # backward instead of stalling the start of the body. Costs one more layer
   # of gathered weights in HBM.
   scan_backward_weight_prefetch: bool = False
+  # With the above: which backward scan weight gathers to prefetch.
+  # "all" carries every eligible weight gather (default). "bucketed" carries
+  # only bucketed small-weight gathers from bucket_all_gathers. "plast",
+  # "plast_dense", "plast_experts", and "plast_w13" restrict prefetching to
+  # the first sublayer executed in backward (period position P - 1): all its
+  # gathers, its dense (<= 2-D) + bucketed gathers, its 3-D expert gathers
+  # (w13, w2), or only its fused w13 expert gather.
+  scan_backward_weight_prefetch_mode: ScanBackwardWeightPrefetchMode = "all"
   # Drop the 2-microbatch MoE pipeline's forward tie barriers where the
   # backward scan body recomputes them (keeps the forward ties and the
   # backward mirror ties), so a recomputed token gather can finish at its
@@ -944,6 +968,31 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_expert_all_gathers_under_attn_bwd requires "
         "compile.scan_expert_all_gathers_under_attn"
+    )
+  if (
+      compile_config.scan_backward_weight_prefetch_mode
+      not in _SCAN_BACKWARD_WEIGHT_PREFETCH_MODES
+  ):
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch_mode must be one of "
+        f"{_SCAN_BACKWARD_WEIGHT_PREFETCH_MODES}, got "
+        f"{compile_config.scan_backward_weight_prefetch_mode!r}"
+    )
+  if (
+      compile_config.scan_backward_weight_prefetch_mode != "all"
+      and not compile_config.scan_backward_weight_prefetch
+  ):
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch_mode != 'all' requires "
+        "compile.scan_backward_weight_prefetch"
+    )
+  if (
+      compile_config.scan_backward_weight_prefetch_mode == "bucketed"
+      and compile_config.scan_bucket_all_gather_max_output_bytes <= 0
+  ):
+    raise ValueError(
+        "compile.scan_backward_weight_prefetch_mode='bucketed' requires "
+        "compile.scan_bucket_all_gather_max_output_bytes > 0"
     )
   if compile_config.scan_backward_weight_prefetch and not (
       compile_config.use_scan_layers and compile_config.enable_passes

@@ -903,6 +903,58 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     ):
       self._qwen3_graph_config(config)
 
+  @parameterized.parameters(
+      "all",
+      "bucketed",
+      "plast",
+      "plast_dense",
+      "plast_experts",
+      "plast_w13",
+  )
+  def test_scan_backward_weight_prefetch_mode_accepts_valid(self, mode):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_weight_prefetch = True
+    config.compile.scan_backward_weight_prefetch_mode = mode
+    if mode == "bucketed":
+      config.compile.scan_bucket_all_gather_max_output_bytes = 16 * 1024**2
+    self._qwen3_graph_config(config)
+
+  def test_scan_backward_weight_prefetch_mode_rejects_invalid(self):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_weight_prefetch = True
+    config.compile.scan_backward_weight_prefetch_mode = "bogus"
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_weight_prefetch_mode"
+    ):
+      self._qwen3_graph_config(config)
+
+  def test_scan_backward_weight_prefetch_mode_requires_prefetch(self):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_weight_prefetch = False
+    config.compile.scan_backward_weight_prefetch_mode = "plast_w13"
+    with self.assertRaisesRegex(
+        ValueError, "scan_backward_weight_prefetch_mode"
+    ):
+      self._qwen3_graph_config(config)
+
+  def test_scan_backward_weight_prefetch_mode_bucketed_requires_bucketing(self):
+    config = qwen3_8b()
+    config.compile.use_scan_layers = True
+    config.compile.enable_passes = True
+    config.compile.scan_backward_weight_prefetch = True
+    config.compile.scan_backward_weight_prefetch_mode = "bucketed"
+    config.compile.scan_bucket_all_gather_max_output_bytes = 0
+    with self.assertRaisesRegex(
+        ValueError, "scan_bucket_all_gather_max_output_bytes"
+    ):
+      self._qwen3_graph_config(config)
+
   @parameterized.parameters((False, True), (True, False))
   def test_scan_backward_drop_pipeline_ties_rejects(
       self, use_scan, enable_passes

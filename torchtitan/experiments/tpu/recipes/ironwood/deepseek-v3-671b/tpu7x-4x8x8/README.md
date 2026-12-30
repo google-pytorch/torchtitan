@@ -52,18 +52,18 @@ The recipes are `_with_bf16_levers` applied to
 
 ## Measured numbers
 
-Measured on TPU7x 4x8x8 (256 chips, 512 cores) at main `fa87359e9`, with the
+Measured on TPU7x 4x8x8 (256 chips, 512 cores) at main `868790938`, with the
 training command below and the data from [Data](#data); median of steps
 10-30. Tokens/s/chip = global batch x 4,096 / 256 / step time.
 
 | Recipe | Sequences per core | Global batch | Step time | Tokens/s/chip | MFU | Peak HBM per core |
 |---|--:|--:|--:|--:|--:|--:|
-| `deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs1024` | 2 | 1,024 | 5.080 s | 3,225 | 39.3% | 74.8 GiB |
-| `deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs2048` | 4 | 2,048 | 9.370 s | 3,497 | 42.6% | 93.3 GiB |
+| `deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs1024` | 2 | 1,024 | 5.080 s | 3,225 | 39.3% | 74.5 GiB |
+| `deepseek_v3_671b_fsdp_scan_ep16_4x8x8_bf16_levers_gbs2048` | 4 | 2,048 | 9.380 s | 3,493 | 42.6% | 93.2 GiB |
 
 The 4/core recipe uses 97% of the 96 GiB HBM per core.
 
-Software: torch 2.16.0.dev20261120, torch_tpu 0.3.0.dev20261123010716,
+Software: torch 2.17.0.dev20261230, torch_tpu 0.3.0 (main 7ef47f0e),
 libtpu 0.0.55, jax/jaxlib 0.12.0.1, tokamax 0.0.19.dev20261209,
 spmd_types 0.3.2. Build the image with the PyTorch nightly and TorchTPU from
 source (Option B in the TPU [README](../../../../README.md)): the recipe saves

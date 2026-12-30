@@ -24,6 +24,7 @@ rematerialization XLA dead-code-eliminates the replayed forward MLP.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from typing import Any
 
@@ -477,6 +478,16 @@ def _fit_tgmm_tile_to_vmem(
           break
         cur_k = nxt
 
+  if not _fits(cur_k, cur_n):
+    logging.getLogger(__name__).warning(
+        "tgmm_v2 tile %s exceeds %.1f MiB VMEM budget after shrinking"
+        " (k=%d, n=%d); falling back to Tokamax auto-tiling.",
+        tile,
+        budget / 1024**2,
+        cur_k,
+        cur_n,
+    )
+    return None
   if cur_k == tile.tile_k and cur_n == tile.tile_n:
     return tile
   return dataclasses.replace(tile, tile_k=cur_k, tile_n=cur_n)
@@ -511,7 +522,9 @@ def _cap_partial_sum_tgmm_tiles(
       size_n=d_model,
       out_dtype=w2_out_dtype,
       has_partial_sum=has_dw2_ps,
-      lhs_fused_swiglu=w2_lhs_fused_swiglu,
+      # tgmm_v2_fusible does not support partial_sum; overflow windows always
+      # run plain tgmm_v2 on unfused [tm, tk] hidden.
+      lhs_fused_swiglu=w2_lhs_fused_swiglu and not has_dw2_ps,
       vmem_capacity_bytes=vmem_capacity_bytes,
   )
   return tgmm_w13, tgmm_w2
@@ -636,6 +649,14 @@ def _gmm_v2_swiglu_bwd_impl(
   )
   w13_out_dtype = w13.dtype if dw_dtype is None else dw_dtype
   w2_out_dtype = w2.dtype if dw_dtype is None else dw_dtype
+  fuse_dgrad, num_lanes = _can_fuse_dgrad_w2_swiglu(
+      size_m, f_dim, dout.dtype, w2_dgrad, has_row_scale=row_scale is not None
+  )
+  w2_lhs_fused = (
+      dw2_partial_sum is None
+      and fuse_dgrad
+      and _can_fuse_dw2_prologue(size_m, f_dim, x.dtype, tgmm_w2)
+  )
   tgmm_w13, tgmm_w2 = _cap_partial_sum_tgmm_tiles(
       tgmm_w13,
       tgmm_w2,
@@ -645,7 +666,7 @@ def _gmm_v2_swiglu_bwd_impl(
       has_dw2_ps=dw2_partial_sum is not None,
       d_model=d_model,
       f_dim=f_dim,
-      w2_lhs_fused_swiglu=_HAS_GMM_FUSER,
+      w2_lhs_fused_swiglu=w2_lhs_fused,
   )
 
   # 1. Recompute w13 pre-activation [gate | up] (no w2 forward replay).
@@ -658,10 +679,9 @@ def _gmm_v2_swiglu_bwd_impl(
   )
 
   # 2. dgrad_w2 + FP32 SwiGLU backward (+ optional row_scale grad).
-  fuse_dgrad, num_lanes = _can_fuse_dgrad_w2_swiglu(
-      size_m, f_dim, dout.dtype, w2_dgrad, has_row_scale=row_scale is not None
+  fuse_dw2 = w2_lhs_fused and _can_fuse_dw2_prologue(
+      size_m, f_dim, x.dtype, tgmm_w2
   )
-  fuse_dw2 = _can_fuse_dw2_prologue(size_m, f_dim, x.dtype, tgmm_w2)
   scale_m1 = (
       row_scale.astype(jnp.float32).reshape(size_m, 1)
       if row_scale is not None

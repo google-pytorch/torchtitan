@@ -514,7 +514,8 @@ class ResolveTilesTest(parameterized.TestCase):
     )
     self.assertEqual(_tiles(w2_q35_ps), (768, 1024, 1024))
 
-    # Larger VMEM capacity (128 MiB) keeps wider FP32 ps tiles (2048 / 1792).
+    # Larger VMEM capacity (128 MiB) keeps wider FP32 ps tiles (w13 2048,
+    # unfused w2 3584 since partial_sum never uses the fused SwiGLU prologue).
     w13_big, w2_big = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
         wide_w13,
         wide_w2,
@@ -528,7 +529,52 @@ class ResolveTilesTest(parameterized.TestCase):
         vmem_capacity_bytes=vmem_128m,
     )
     self.assertEqual(_tiles(w13_big), (768, 1024, 2048))
-    self.assertEqual(_tiles(w2_big), (768, 1024, 1792))
+    self.assertEqual(_tiles(w2_big), (768, 1024, 3584))
+
+    # partial_sum never runs fused SwiGLU LHS prologue: D=6144, F=1024, fp32 +
+    # partial_sum needs ~42.75 MiB unfused (<= 48 MiB) vs ~49.5 MiB fused, so
+    # (768, 1024, 1536) must stay intact even if w2_lhs_fused_swiglu=True.
+    d6144_w2 = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=768, tile_k=1024, tile_n=1536, bucket_base=256
+    )
+    _, w2_d6144_ps = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+        None,
+        d6144_w2,
+        w13_out_dtype=jnp.float32,
+        w2_out_dtype=jnp.float32,
+        has_dw13_ps=False,
+        has_dw2_ps=True,
+        d_model=6144,
+        f_dim=1024,
+        w2_lhs_fused_swiglu=True,
+        vmem_capacity_bytes=vmem_64m,
+    )
+    self.assertEqual(_tiles(w2_d6144_ps), (768, 1024, 1536))
+
+    # Unfittable explicit tile (huge tile_m=32768 whose inputs need ~80.6 MiB
+    # > 48 MiB even at floor tile_k=128, tile_n=256) warns and returns None.
+    huge_m_tile = gmm_v2_swiglu._make_tile_sizes(
+        tile_m=32768, tile_k=128, tile_n=256, bucket_base=256
+    )
+    with self.assertLogs(
+        "torchtitan.experiments.tpu.kernels.gmm_v2_swiglu",
+        level="WARNING",
+    ) as cm:
+      _, w2_fallback = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(
+          None,
+          huge_m_tile,
+          w13_out_dtype=jnp.float32,
+          w2_out_dtype=jnp.float32,
+          has_dw13_ps=False,
+          has_dw2_ps=True,
+          d_model=1024,
+          f_dim=512,
+          w2_lhs_fused_swiglu=False,
+          vmem_capacity_bytes=vmem_64m,
+      )
+    self.assertIsNone(w2_fallback)
+    self.assertLen(cm.output, 1)
+    self.assertIn("falling back to Tokamax auto-tiling", cm.output[0])
 
     # Non-128-aligned d_model shrinks to a 128-aligned tile without crashing.
     _, w2_odd_d = gmm_v2_swiglu._cap_partial_sum_tgmm_tiles(

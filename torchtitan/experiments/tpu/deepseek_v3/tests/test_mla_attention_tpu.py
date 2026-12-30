@@ -19,7 +19,7 @@ from torchtitan.experiments.tpu.distributed import accelerator_device_type as de
 from torchtitan.experiments.tpu.kernels import mla_attention as mla_kernels
 from torchtitan.experiments.tpu.testing import base_device_test
 from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
-from torchtitan.models.common.rope import ComplexRoPE
+from torchtitan.models.common.rope import ComplexRoPE, YaRNScalingConfig
 from torchtitan.models.deepseek_v3.flavors import make_mla_attention_config
 
 # std 0.1, not DeepSeek's 0.02, so the softmax is far from uniform and an
@@ -71,6 +71,7 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
         v_head_dim=128,
         mscale=0.70,
         attn_backend="sdpa",
+        enable_sp=False,
         linear_init=_LINEAR_INIT,
         norm_init={"weight": nn.init.ones_},
         depth_init=lambda layer_id: _LINEAR_INIT,
@@ -78,11 +79,7 @@ class TpuMLAAttentionTest(base_device_test.BaseAcceleratorDeviceTest):
             dim=64,
             max_context_length=seq_len,
             theta=10000.0,
-            scaling="yarn",
-            rope_factor=40.0,
-            beta_fast=32.0,
-            beta_slow=1.0,
-            original_seq_len=4096,
+            scaling=YaRNScalingConfig(factor=40.0),
         ),
     )
     attention_cpu = config.build()

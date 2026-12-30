@@ -76,9 +76,12 @@ class PackedDocumentSdpaTest(parameterized.TestCase):
     x_doc0_perturbed[:3] += 10.0
 
     with torch.no_grad():
-      out = attention(x, None, positions=positions)
+      attn_meta = model_config.layers[
+          0
+      ].attention.inner_attention.build_attention_metadata(positions)
+      out = attention(x, attn_meta, positions=positions)
       out_doc0_perturbed = attention(
-          x_doc0_perturbed, None, positions=positions
+          x_doc0_perturbed, attn_meta, positions=positions
       )
 
     torch.testing.assert_close(out_doc0_perturbed[3:], out[3:])

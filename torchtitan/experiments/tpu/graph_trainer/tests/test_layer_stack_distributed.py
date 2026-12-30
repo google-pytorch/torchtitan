@@ -28,6 +28,7 @@ from torch.distributed.tensor import (
 )
 
 from torchtitan.config.configs import PrecisionConfig
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
@@ -57,6 +58,7 @@ from torchtitan.experiments.tpu.graph_trainer.tests.test_layer_stack import (
     SEQ_LEN,
     TOKENS,
 )
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.deepseek_v3 import build_model_config as deepseek_v3_registry
 
 
@@ -446,7 +448,7 @@ def deferred_grad_reduce_matches_in_step_across_ranks(device, rank, world_size):
         # projections, which SimpleFSDP replicates on more than 2 ranks, and a
         # replicated stack cannot defer. F divides every mesh this runs on and
         # keeps w13 off the layer's leading axis.
-        shard_dims={"moe__routed_experts__w13__weight": 3},
+        shard_dims={"feed_forward__routed_experts__w13__weight": 3},
     )
     in_step = _build(config=recipe._config(), **kwargs)
     deferred = _build(
@@ -461,7 +463,10 @@ def deferred_grad_reduce_matches_in_step_across_ranks(device, rank, world_size):
     torch.manual_seed(0)
     weights = in_step.state_dict()
     for key, value in weights.items():
-        if ".moe.routed_experts." in key or ".moe.router.gate." in key:
+        if (
+            ".feed_forward.routed_experts." in key
+            or ".feed_forward.router.gate." in key
+        ):
             weights[key] = distribute_tensor(
                 0.02 * torch.randn(value.shape, device=device),
                 value.device_mesh,
@@ -493,7 +498,7 @@ def deferred_grad_reduce_matches_in_step_across_ranks(device, rank, world_size):
     # w13 is sharded on F, so its carry is scattered on dim 2 of the layer, not
     # dim 0.
     moe_stack = deferred.layers.stacks[-1]
-    assert moe_stack.fsdp_plan["moe__routed_experts__w13__weight"].gather_dim == 2
+    assert moe_stack.fsdp_plan["feed_forward__routed_experts__w13__weight"].gather_dim == 2
     # The gathered weight's gradient is bf16 in both paths, so a bf16 carry
     # would match bit for bit too; only its dtype says it holds what the f32
     # reduce-scatter gets in-step.
@@ -552,17 +557,24 @@ def expert_stacks_checkpoint_roundtrip_with_ep(
         param_dtype="float32", reduce_dtype="float32"
     )
     if dense_then_moe:
-        cfg = deepseek_v3_registry("debugmodel", attn_backend="sdpa")
+        cfg = deepseek_v3_registry(
+            "debugmodel", attn_backend="sdpa", parallelism=ParallelismConfig()
+        )
         for layer in cfg.layers:
-            if layer.moe is not None:
-                layer.moe.load_balance_coeff = None  # Stacking refuses it.
-        num_dense = sum(layer.moe is None for layer in cfg.layers)
+            if isinstance(layer.feed_forward, MoE.Config):
+                layer.feed_forward.load_balance_coeff = None  # Stacking refuses it.
+        num_dense = sum(
+            not isinstance(layer.feed_forward, MoE.Config) for layer in cfg.layers
+        )
         segment_lengths = (num_dense, len(cfg.layers) - num_dense)
     else:
         cfg = _moe_config(num_experts=world_size)
         num_dense = 0
         segment_lengths = ()
 
+    from torchtitan.experiments.graph_trainer.common_utils import disable_inplace_wgrad_accum  # pylint: disable=g-import-not-at-top
+
+    disable_inplace_wgrad_accum(cfg)
     # Unrolled reference with deterministic per-tensor values so any layer or
     # expert load-mapping slip shows up immediately.
     with torch.device(device):
@@ -705,6 +717,9 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
         ep_capacity_factor=None,
     )
 
+    from torchtitan.experiments.graph_trainer.common_utils import disable_inplace_wgrad_accum  # pylint: disable=g-import-not-at-top
+
+    disable_inplace_wgrad_accum(cfg)
     with torch.device("meta"):
         model = with_tpu_stacked_layers(cfg, use_scan=False).build()
     assert shard_expert_stacks(
@@ -729,7 +744,7 @@ def periodic_moe_pipeline_matches_unpipelined(device, rank, world_size):
     )
 
     stack = model.layers.stacks[0]
-    template0_routed = next(iter(stack.layers.values())).moe.routed_experts
+    template0_routed = next(iter(stack.layers.values())).feed_forward.routed_experts
     stage_hits = {"dispatch": 0, "dispatch_ag": 0}
     orig_dispatch = template0_routed.ep_dispatch_stage
     orig_dispatch_ag = template0_routed.ep_dispatch_ag_stage

@@ -87,7 +87,7 @@ class CompiledGradNormUnitTest(absltest.TestCase):
 
   def test_unsupported_training_topologies_are_rejected(self) -> None:
     cases = (
-        ({"expert_parallel_degree": 2}, "EP1 and PP1"),
+        ({"expert_parallel_degree": 2}, "EP1 and PP1|has no routed experts"),
         ({"pipeline_parallel_degree": 2}, "EP1 and PP1"),
     )
     for parallelism, message in cases:

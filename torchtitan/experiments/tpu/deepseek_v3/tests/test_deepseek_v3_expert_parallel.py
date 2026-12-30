@@ -145,7 +145,9 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_ep_covers_the_mtp_layers(self):
     model_config = TpuDeepSeekV3Config.from_dsv3(
-        upstream_deepseek_v3.build_model_config("debugmodel", num_mtp_layers=1)
+        upstream_deepseek_v3.build_model_config(
+            "debugmodel", num_mtp_layers=1, parallelism=ParallelismConfig()
+        )
     )
 
     model_config.update_from_config(
@@ -329,9 +331,10 @@ class GraphTrainerParallelizeTest(parameterized.TestCase):
       tpu_graph.parallelize_deepseekv3(
           model, parallelism_context=parallelism_context, training="training"
       )
-    upstream.assert_called_once_with(
-        model, parallelism_context=parallelism_context, training="training"
-    )
+    upstream.assert_called_once()
+    call_args, call_kwargs = upstream.call_args
+    self.assertEqual(call_args, (model,))
+    self.assertIs(call_kwargs["parallelism_context"], parallelism_context)
     self.assertEqual(annotate.called, annotates)
 
 

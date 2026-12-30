@@ -90,7 +90,14 @@ def _run_model_distributed(
   if tpu_fn is not None:
     model = tpu_fn(model, **parallelize_kwargs)
   else:
-    model = model.parallelize(**parallelize_kwargs)
+    model = model.parallelize(
+        parallelism_context=parallelism_context,
+        precision=train_config.precision,
+        parallelism=train_config.parallelism,
+        local_compile=model_args.local_compile,
+        activation_remat=train_config.activation_remat,
+        dump_folder=train_config.dump_folder,
+    )
   logging.info("Calling model.to_empty()")
   model.to_empty(device=device)
   with torch.no_grad():
@@ -304,13 +311,15 @@ class Qwen3DTensorParallelizeTest(base_distributed_device_test.BaseDistributedDe
         f"--module={module}",
         f"--config={config}",
         "--hf_assets_path=tests/assets/tokenizer",
-        f"--dataloader.dataset_path={dataset_path}",
-        f"--dataloader.dataset={dataset}",
         "--model.max_context_length=32",
         "--training.steps=3",
     ]
     if module != "torchtitan.experiments.tpu.flux":
-      args.append("--optimizer.foreach=true")
+      args.extend([
+          f"--dataloader.dataset_path={dataset_path}",
+          f"--dataloader.dataset={dataset}",
+          "--optimizer.implementation=foreach",
+      ])
     self._test_train_distributed(
         args,
         data_parallel_shard_degree,

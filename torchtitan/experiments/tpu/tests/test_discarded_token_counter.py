@@ -145,7 +145,13 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     overridden.load_state_dict(base.state_dict())
 
     x = torch.randn(_TOKENS, _DIM)
-    torch.testing.assert_close(overridden(x), base(x), rtol=0, atol=0)
+    denom = torch.tensor(_TOKENS, dtype=torch.float32)
+    torch.testing.assert_close(
+        overridden(x, aux_loss_denominator=denom),
+        base(x, aux_loss_denominator=denom),
+        rtol=0,
+        atol=0,
+    )
     # Read the buffer itself: the attribute hands out a throwaway.
     counter = overridden.router._buffers["tokens_per_expert_E"]  # pylint: disable=protected-access
     self.assertEqual(counter.sum().item(), 0)
@@ -183,9 +189,10 @@ class TpuDiscardedTokenCounterMoETest(parameterized.TestCase):
     x = torch.randn(_TOKENS, _DIM)
     padding_mask = torch.zeros(_TOKENS, dtype=torch.bool)
     padding_mask[-3:] = True
+    denom = torch.tensor(_TOKENS - 3, dtype=torch.float32)
     torch.testing.assert_close(
-        overridden(x, padding_mask_T=padding_mask),
-        base(x, padding_mask_T=padding_mask),
+        overridden(x, padding_mask_T=padding_mask, aux_loss_denominator=denom),
+        base(x, padding_mask_T=padding_mask, aux_loss_denominator=denom),
         rtol=0,
         atol=0,
     )

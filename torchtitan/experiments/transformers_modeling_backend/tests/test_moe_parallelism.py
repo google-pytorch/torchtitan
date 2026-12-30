@@ -681,6 +681,7 @@ class TestMoeDetection(unittest.TestCase):
                     "w2_EDF": nn.init.zeros_,
                     "w3_EFD": nn.init.zeros_,
                 },
+                enable_ep=False,
             )
         )
         routed.token_dispatcher.init_buffer = MagicMock()

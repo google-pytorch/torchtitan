@@ -104,7 +104,7 @@ class DeepSeekV3_671BScaleTest(parameterized.TestCase):
           params["layers.3.attention.wkv_a.weight"].placements[-1], Shard(1)
       )
       self.assertEqual(
-          params["layers.3.moe.router.gate.weight"].placements[-1], Shard(0)
+          params["layers.3.feed_forward.router.gate.weight"].placements[-1], Shard(0)
       )
       self.assertEqual(params["tok_embeddings.weight"].placements[-1], Shard(0))
 
@@ -118,12 +118,12 @@ class DeepSeekV3_671BScaleTest(parameterized.TestCase):
           params["layers.3.attention.wkv_a.weight"].placements[-1], Shard(1)
       )
       self.assertEqual(
-          params["layers.3.moe.router.gate.weight"].placements[-1], Shard(1)
+          params["layers.3.feed_forward.router.gate.weight"].placements[-1], Shard(1)
       )
       expert_placements = {
           name: param.placements[-1]
           for name, param in params.items()
-          if name.startswith("layers.3.moe.routed_experts.")
+          if name.startswith("layers.3.feed_forward.routed_experts.")
       }
       self.assertTrue(expert_placements)
       for name, placement in expert_placements.items():

@@ -1060,8 +1060,8 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     """``causal_conv1d`` config reaches the fused path's Pallas conv (CPU)."""
     seq_len = 16
     config = qwen3_5_tpu.model_registry("debugmodel", seq_len=seq_len)
-    delta_cfg = config.layers[0].delta_net
-    inner_cfg = delta_cfg.inner_gated_delta_net
+    delta_cfg = config.layers[0].attention
+    inner_cfg = delta_cfg.inner_attention
     inner_cfg.causal_conv1d = gated_delta.PallasCausalConv1d.Config(
         tiled=tiled, segmented=segmented
     )
@@ -1073,7 +1073,7 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
     ):
       gdn = delta_cfg.build()
     gdn.init_states(buffer_device=torch.device("cpu"))
-    kernel = gdn.inner_gated_delta_net.kernel
+    kernel = gdn.inner_attention.kernel
 
     def fake_fwd(qkv_BSC, *args):
       # Static args end with (num_v_heads, key_head_dim, value_head_dim,
@@ -1193,7 +1193,7 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
           else gated_delta.TpuGatedDeltaKernel.Config()
       )
       inner = gated_delta.TpuInnerGatedDeltaNet.Config(
-          kernel=kernel_cfg
+          conv_kernel_size=wq_in.shape[-1], kernel=kernel_cfg
       ).build()
       with set_unflatten_seq_len(seq_len):
         out = inner(
@@ -1207,7 +1207,7 @@ class TokamaxGatedDeltaTest(base_device_test.BaseAcceleratorDeviceTest):
             wv,
             a_log,
             dt_bias,
-            None,
+            cu_seqlens=None,
             key_head_dim=d_k,
             value_head_dim=d_v,
             positions=positions,

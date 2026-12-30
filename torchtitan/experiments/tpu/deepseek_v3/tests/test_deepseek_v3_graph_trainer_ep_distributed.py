@@ -50,15 +50,20 @@ class _RecordLosses:
     # before compilation.
     tpu_flags.apply_init_flags(config)
     history = []
-    original = metrics.MetricsProcessor.log
+    original = metrics.MetricsProcessor.log_async
 
-    def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
-      history.append([step, global_avg_loss])
+    def log_async(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
+      loss_val = (
+          global_avg_loss.item()
+          if hasattr(global_avg_loss, "item")
+          else global_avg_loss
+      )
+      history.append([step, loss_val])
       return original(
           processor, step, global_avg_loss, global_max_loss, *args, **kwargs
       )
 
-    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+    with mock.patch.object(metrics.MetricsProcessor, "log_async", log_async):
       torchtitan.experiments.tpu.train.start_trainer(config)
 
     if int(os.environ.get("RANK", "0")) == 0:

@@ -1,5 +1,6 @@
 """Unit tests for TpuGraphTrainer (tracing, loss override, and config wiring)."""
 
+import contextlib
 import copy
 from types import SimpleNamespace
 import typing
@@ -130,7 +131,9 @@ def _traced_trainer(
       fwd_bwd, module=model
   )(inputs, labels, torch.tensor(1.0, device=device), {})
   # The traced run enters `get_spmd_context`; no mesh, no typechecking here.
-  trainer.parallelism_context = None
+  trainer.parallelism_context = SimpleNamespace(
+      activate_spmd=lambda **_: contextlib.nullcontext()
+  )
   trainer.config = SimpleNamespace(
       debug=SimpleNamespace(spmd_typechecking=False)
   )

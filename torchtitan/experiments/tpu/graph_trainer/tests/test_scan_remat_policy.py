@@ -34,25 +34,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     MOE_EXPERT_COUNTS,
     REMAT_REGION,
 )
-def _batch_wise_load_balance_loss(
-    scores_BLE: torch.Tensor,
-    routing_map_BLE: torch.Tensor,
-    top_k: int,
-    aux_loss_coeff: float,
-    *,
-    dp_mesh=None,
-    cp_mesh=None,
-) -> torch.Tensor:
-    counts = routing_map_BLE.sum(dim=(0, 1)).float()
-    if dp_mesh is not None:
-        dist.all_reduce(counts, group=dp_mesh.get_group())
-    if cp_mesh is not None:
-        dist.all_reduce(counts, group=cp_mesh.get_group())
-    probs = scores_BLE / scores_BLE.sum(dim=-1, keepdim=True)
-    mean_probs = probs.mean(dim=(0, 1))
-    num_experts = scores_BLE.shape[-1]
-    freq = counts / (counts.sum() / top_k + 1e-6)
-    return aux_loss_coeff * num_experts * (freq * mean_probs).sum()
+from torchtitan.models.common.moe.moe import _batch_wise_load_balance_loss
 
 SEED = 1234
 N_LAYERS = 3
@@ -461,14 +443,14 @@ class TestScanRematPolicy(unittest.TestCase):
         self.assertTrue(gdn_cfgs)
         mod = gdn_cfgs[0].build()
         mod.reset_at_documents = False
-        dim = mod.in_proj_q.in_features
-        v_heads = mod.in_proj_v.out_features // mod.value_head_dim
-        # Stub inner_gated_delta_net so CPU trace exercises only the projection plumbing.
+        dim = mod.in_proj.in_features
+        v_heads = mod.conv_v.weight.shape[0] // mod.value_head_dim
+        # Stub inner_attention so CPU trace exercises only the projection plumbing.
         class _StubInner(torch.nn.Module):
             def forward(self, q, k, v, a, b, *args, **kwargs):
                 return v.view(v.shape[0], v_heads, mod.value_head_dim)
 
-        mod.inner_gated_delta_net = _StubInner()
+        mod.inner_attention = _StubInner()
         x = torch.randn(4, dim)
         with torch.fx.traceback.preserve_node_meta():
             gm = make_fx(lambda inp: mod(inp))(x)
@@ -484,8 +466,8 @@ class TestScanRematPolicy(unittest.TestCase):
             and "mm" in str(n.target)
             and (n.meta.get("custom") or {}).get(REMAT_REGION) != GATED_DELTA_IN_PROJ
         ]
-        # 6 input projections tagged; 1 out_proj untagged.
-        self.assertEqual(len(tagged_mm), 6)
+        # 1 fused input projection tagged; 1 out_proj untagged.
+        self.assertEqual(len(tagged_mm), 1)
         self.assertEqual(len(untagged_mm), 1)
 
 

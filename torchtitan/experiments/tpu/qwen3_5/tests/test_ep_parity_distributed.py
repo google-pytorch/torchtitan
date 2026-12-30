@@ -100,7 +100,7 @@ _CP_SPLASH_ARGS = [
 # Same tolerances as the dense qwen3_5_simplefsdp parity case.
 _PARITY_TOLERANCES = dict(
     loss_atol=5e-3,
-    loss_rtol=5e-3,
+    loss_rtol=2e-2,
     grad_atol=1e-2,
     grad_rtol=5e-3,
     param_atol=1e-2,

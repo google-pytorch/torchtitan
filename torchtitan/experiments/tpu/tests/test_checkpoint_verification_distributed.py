@@ -29,13 +29,18 @@ class StartTrainerWithLossCapture:
 
     def patched_init(this, job_config):
       original_init(this, job_config)
-      original_log = this.metrics_processor.log
+      original_log = this.metrics_processor.log_async
 
       def patched_log(step, global_avg_loss, *args, **kwargs):
         original_log(step, global_avg_loss, *args, **kwargs)
-        losses.append((step, global_avg_loss))
+        loss_val = (
+            global_avg_loss.item()
+            if hasattr(global_avg_loss, "item")
+            else global_avg_loss
+        )
+        losses.append((step, loss_val))
 
-      this.metrics_processor.log = patched_log
+      this.metrics_processor.log_async = patched_log
 
     TPUTrainer.__init__ = patched_init  # pyrefly: ignore[bad-assignment]
 

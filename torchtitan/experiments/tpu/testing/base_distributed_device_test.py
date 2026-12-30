@@ -588,6 +588,12 @@ def _apply_cpu_splash_reference_patch(model: nn.Module) -> None:
         _window=window,
         **kwargs,
     ):
+      attn_meta = kwargs.get("attention_metadata")
+      if attn_meta is not None:
+        if segment_ids is None:
+          segment_ids = getattr(attn_meta, "segment_ids", None)
+        if positions is None:
+          positions = getattr(attn_meta, "positions", None)
       if segment_ids is None and positions is not None:
         segment_ids = segment_ids_from_positions(positions)
       if segment_ids is None and _window is None:

@@ -123,7 +123,7 @@ def _run_chunked_overflow(
   local_x = global_x[s:e].clone().requires_grad_()
   local_scores = global_scores[s:e].clone().requires_grad_()
   local_ids = global_ids[s:e]
-  local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
+  local_routing_map = F.one_hot(local_ids, num_experts).sum(dim=-2)
 
   routed = TpuRoutedExperts.Config(
       inner_experts=GroupedExperts.Config(
@@ -161,12 +161,12 @@ def _run_chunked_overflow(
     assert not hasattr(routed.inner_experts, "unshard_weights")
     with mock.patch.object(td, "FSDPModule", _SwiGLUExperts):
       try:
-        routed(local_x, local_scores, local_ids, local_counts)
+        routed(local_x, local_scores, local_ids, local_routing_map)
       except NotImplementedError as err:
         assert "SimpleFSDP" in str(err), err
       else:
         raise AssertionError("chunked overflow with FSDP2 experts must raise")
-  out = routed(local_x, local_scores, local_ids, local_counts)
+  out = routed(local_x, local_scores, local_ids, local_routing_map)
   # Nothing was dropped although the capacity overflowed.
   assert int(routed.token_dispatcher.last_dropped_count.item()) == 0
   # The overflow stat: this rank's local routes past each chunk's cap.
@@ -207,8 +207,8 @@ def _run_chunked_overflow(
   )
   ref_x = global_x.clone().requires_grad_()
   ref_scores = global_scores.clone().requires_grad_()
-  ref_counts = torch.bincount(global_ids.reshape(-1), minlength=num_experts)
-  ref_out = ref_routed(ref_x, ref_scores, global_ids, ref_counts)
+  ref_routing_map = F.one_hot(global_ids, num_experts).sum(dim=-2)
+  ref_out = ref_routed(ref_x, ref_scores, global_ids, ref_routing_map)
   global_grad = torch.zeros_like(ref_out)
   global_grad[s:e] = local_grad
   dist.all_reduce(global_grad)
@@ -274,6 +274,7 @@ def _padding_moe(
           num_token_chunks=num_chunks,
       ),
       load_balance_coeff=None,
+      enable_sp=False,
   )
   # The padding skip (sentinel expert id, zeroed rows) is opt-in.
   moe_config.skip_padding_tokens = True
@@ -369,6 +370,13 @@ def _run_padding_mask_roe(
       gate_w,
   )
   keep = ~global_pad.reshape(-1)
+  if not keep.any():
+    # Upstream HiMidLoLinear._linear cannot reshape 0-row inputs into [0, -1];
+    # when all tokens are padded, assert zero grads on all weights directly.
+    for name in ("w1_EDF", "w3_EDF", "w2_EFD"):
+      assert torch.all(getattr(routed.inner_experts, name).grad == 0)
+    assert torch.all(moe.router.gate.weight.grad == 0)
+    return
   ref_x = global_x.reshape(-1, dim)[keep].clone().requires_grad_()
   global_grad = torch.zeros(world_size, tokens_per_rank, dim, device=device)
   global_grad[rank] = local_grad
@@ -1057,7 +1065,7 @@ class OverflowTailTest(_HighestJaxMatmulPrecision):
           torch.randn(4, 8),
           torch.rand(4, 2),
           torch.zeros(4, 2, dtype=torch.long),
-          torch.tensor([8, 0, 0, 0]),
+          None,
       )
 
   def test_use_expert_parallel_sets_overflow_mode(self):

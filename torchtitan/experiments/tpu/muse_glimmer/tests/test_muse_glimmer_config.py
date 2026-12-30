@@ -398,7 +398,7 @@ class MuseGlimmerConfigTest(parameterized.TestCase):
         _FUSED_LOSS_OVERRIDE_PATH in config.override.imports, fused
     )
     self.assertEqual(
-        config.optim.optimizer.fused, optimizer_implementation == "fused"
+        config.optim.optimizer.implementation == "fused", optimizer_implementation == "fused"
     )
 
   @parameterized.parameters(

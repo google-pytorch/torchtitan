@@ -176,7 +176,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 from torchtitan.models.common import ComplexRoPE, Linear
 from torchtitan.models.common.activation import Sigmoid
 from torchtitan.models.common.aux_loss import AuxLoss
-from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.feed_forward import DenseFeedForward as FeedForward
 from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
 from torchtitan.models.common.moe import (
     BatchWiseLoadBalanceLoss,
@@ -321,9 +321,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     with torch.device("meta"):
       model = graph_config.model.build()
     self.assertIsInstance(model, GraphTrainerQwen3Model)
-    return graph_config.model.build_flops_estimator(model, seq_len=2048)(
-        {"input": torch.empty(1, 1)}
-    )
+    return graph_config.model.build_flops_estimator(model, seq_len=2048)({
+        "positions": torch.tensor([2047]),
+        "padding_mask": torch.zeros(1, dtype=torch.bool),
+    })
 
   def test_qwen3_graph_config_reports_torchtitan_flops_by_default(
       self,
@@ -372,12 +373,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         unstacked.get_parameter_counts(unstacked_model),
     )
     self.assertEqual(
-        scanned.build_flops_estimator(scanned_model, seq_len=4096)(
-            {"input": torch.empty(1, 1)}
-        ),
-        unstacked.build_flops_estimator(unstacked_model, seq_len=4096)(
-            {"input": torch.empty(1, 1)}
-        ),
+        scanned.build_flops_estimator(scanned_model, seq_len=4096)({
+            "positions": torch.tensor([4095]),
+            "padding_mask": torch.zeros(1, dtype=torch.bool),
+        }),
+        unstacked.build_flops_estimator(unstacked_model, seq_len=4096)({
+            "positions": torch.tensor([4095]),
+            "padding_mask": torch.zeros(1, dtype=torch.bool),
+        }),
     )
 
   @parameterized.parameters(False, True)
@@ -405,12 +408,14 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         plain.get_parameter_counts(plain_model),
     )
     self.assertEqual(
-        graph_config.model.build_flops_estimator(model, seq_len=2048)(
-            {"input": torch.empty(1, 1)}
-        ),
-        plain.build_flops_estimator(plain_model, seq_len=2048)(
-            {"input": torch.empty(1, 1)}
-        ),
+        graph_config.model.build_flops_estimator(model, seq_len=2048)({
+            "positions": torch.tensor([2047]),
+            "padding_mask": torch.zeros(1, dtype=torch.bool),
+        }),
+        plain.build_flops_estimator(plain_model, seq_len=2048)({
+            "positions": torch.tensor([2047]),
+            "padding_mask": torch.zeros(1, dtype=torch.bool),
+        }),
     )
 
   def test_scanning_allows_the_moe_recipe(self) -> None:
@@ -1844,7 +1849,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
     assert config.model is not None
     model_config = config.model
     self.assertEqual(
-        [layer.moe is None for layer in model_config.layers],
+        [not isinstance(layer.feed_forward, MoE.Config) for layer in model_config.layers],
         [True] * num_dense_layers + [False] * num_moe_layers,
     )
     self.assertFalse(model_config.mtp_layers)
@@ -2126,7 +2131,10 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
 
     assert config.model is not None
     model_config = config.model
-    num_dense_layers = sum(layer.moe is None for layer in model_config.layers)
+    num_dense_layers = sum(
+        not isinstance(layer.feed_forward, MoE.Config)
+        for layer in model_config.layers
+    )
     # The splitter recipe's layers, slice and flags, run as scans instead.
     self.assertLen(model_config.layers, len(splitter.model.layers))
     self.assertEqual(config.parallelism, splitter.parallelism)
@@ -2252,7 +2260,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
       assert config.model is not None
       return {
           fqn: type(ffn)
-          for fqn, ffn, _, _ in config.model.traverse(FeedForward.Config)
+          for fqn, ffn, _, _ in config.model.traverse(
+              FeedForward.Config, recurse=True
+          )
       }
 
     bf16_ffns = ffns(bf16_recipe)
@@ -2948,7 +2958,9 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
         else config.optim.optimizer
     )
     self.assertTrue(opt.fused)
-    self.assertEqual(config.optim.optimizer.moment_dtype, "bfloat16")
+    self.assertEqual(
+        config.optim.optimizer.implementation, "fused_opt_states_bf16"
+    )
     self.assertEqual(
         {
             name: config.libtpu_init_flags[name]
@@ -3978,7 +3990,7 @@ def _single_trace_engine() -> TpuGraphTrainingEngine:
   trainer.parallelism_context = None
   # No main-loss gradient, so the weight gradient is the aux loss's alone.
   trainer.loss_fn = (
-      lambda pred, labels, *, global_valid_tokens: pred.sum() * 0.0
+      lambda pred, labels, *, global_loss_token_counts: pred.sum() * 0.0
   )
   trainer._graph_splitter = SimpleNamespace(enabled=False)
   trainer._prepare_trace_inputs = None
@@ -4006,14 +4018,15 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
         self.proj = nn.Linear(4, 3, bias=False)
         self.aux_loss = AuxLoss(AuxLoss.Config(coeff=1.0))
 
-      def forward(self, x):
+      def forward(self, x, aux_loss_denominators):
         out = self.proj(x)
-        return self.aux_loss.inject(out.square().sum(), carrier=out)
+        return self.aux_loss.inject(
+            out.square().sum(), carrier=out, denominator=aux_loss_denominators[0]
+        )
 
     model = LinearWithAuxLoss()
     params = tuple(p for p in model.parameters() if p.requires_grad)
     trainer = _single_trace_engine()
-    self.addCleanup(AuxLoss.set_step_denominator, None)
     x = torch.randn(4, 4)
     labels = torch.zeros(4, 3)
     grads = []
@@ -4021,12 +4034,15 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
     for tokens in (8.0, 2.0):
       model.proj.weight.grad = None
       global_valid_tokens = torch.tensor(tokens)
-      AuxLoss.set_step_denominator(global_valid_tokens)
       trainer._make_fx_forward_backward_microbatch(
-          model, x, labels, global_valid_tokens, params, {}
+          model,
+          x,
+          labels,
+          global_valid_tokens,
+          params,
+          {"aux_loss_denominators": torch.tensor([tokens])},
       )
       grads.append(model.proj.weight.grad.clone())
-      self.assertIs(AuxLoss._step_denominator, global_valid_tokens)
     self.assertLen(trainer._trace_cache, 1)
     torch.testing.assert_close(grads[1], grads[0] * 4.0)
 
@@ -4052,7 +4068,9 @@ class TpuGraphTrainerAuxLossDenominatorTest(absltest.TestCase):
     router = TokenChoiceTopKRouter.Config(
         num_experts=num_experts,
         top_k=top_k,
-        gate=RouterGateLinear.Config(in_features=dim, out_features=num_experts),
+        gate=RouterGateLinear.Config(
+            in_features=dim, out_features=num_experts, inplace_wgrad_accum=False
+        ),
         score_func=Sigmoid.Config(),
         aux_loss=MoELoadBalanceAuxLoss.Config(
             type="sequence_wise",
@@ -4190,8 +4208,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
       trainer._aux_loss_outputs_enabled = False
       trainer.parallelism_context = None
       trainer.loss_fn = (
-          lambda pred, labels, *, global_valid_tokens: pred.sum()
-          / global_valid_tokens
+          lambda pred, labels, *, global_loss_token_counts: pred.sum()
+          / global_loss_token_counts
       )
       trainer._graph_splitter = SimpleNamespace(enabled=False)
       trainer._prepare_trace_inputs = None
@@ -4283,8 +4301,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer.train_context = contextlib.nullcontext
     trainer.parallelism_context = None
     trainer.loss_fn = (
-        lambda pred, labels, *, global_valid_tokens: pred.sum()
-        / global_valid_tokens
+        lambda pred, labels, *, global_loss_token_counts: pred.sum()
+        / global_loss_token_counts
     )
     trainer._graph_splitter = SimpleNamespace(enabled=False)
     trainer._prepare_trace_inputs = None
@@ -4591,8 +4609,8 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer._aux_loss_outputs_enabled = False
     trainer.parallelism_context = None
     trainer.loss_fn = (
-        lambda pred, labels, *, global_valid_tokens: pred.sum()
-        / global_valid_tokens
+        lambda pred, labels, *, global_loss_token_counts: pred.sum()
+        / global_loss_token_counts
     )
     trainer._graph_splitter = SimpleNamespace(enabled=False)
     trainer._prepare_trace_inputs = None
@@ -4607,7 +4625,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         debug=SimpleNamespace(spmd_typechecking=False),
     )
 
-    def log_prob_loss(pred, labels, *, global_valid_tokens):
+    def log_prob_loss(pred, labels, *, global_loss_token_counts):
       return pred.sum() * 0.0, {"out": pred}
 
     x4, y4 = torch.randn(4, 4), torch.zeros(4, 3)
@@ -4698,7 +4716,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         debug=SimpleNamespace(spmd_typechecking=False),
     )
 
-    def log_prob_loss(pred, labels, *, global_valid_tokens):
+    def log_prob_loss(pred, labels, *, global_loss_token_counts):
       return pred.sum() * 0.0, {"out": pred}
 
     x, y, vt = torch.randn(4, 4), torch.zeros(4, 3), torch.tensor(4.0)
@@ -4818,7 +4836,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
         debug=SimpleNamespace(spmd_typechecking=False),
     )
 
-    def log_prob_loss(pred, labels, *, global_valid_tokens):
+    def log_prob_loss(pred, labels, *, global_loss_token_counts):
       return pred.sum() * 0.0, {"out": pred}
 
     with (
@@ -4849,7 +4867,7 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     trainer.config = SimpleNamespace(compile=SimpleNamespace(mode="aot_fx_trace"))
     kwargs = dict(input_dict={}, global_valid_tokens=torch.tensor(1.0))
 
-    def custom_loss(pred, labels, *, global_valid_tokens):
+    def custom_loss(pred, labels, *, global_loss_token_counts):
       return pred.sum()
 
     with self.assertRaisesRegex(ValueError, "needs a cache_tag"):

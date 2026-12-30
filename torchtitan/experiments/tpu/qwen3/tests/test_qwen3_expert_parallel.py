@@ -41,7 +41,7 @@ from torchtitan.experiments.tpu.qwen3.model import (
     TpuQwen3Config,
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
-from torchtitan.models.common.moe import MoE, RoutedExperts
+from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss, MoE, RoutedExperts
 from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3.model import Qwen3Model
 
@@ -387,7 +387,9 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
     # The global batch-wise aux loss, which the routing metrics need.
     for _, moe, _, _ in model_config.traverse(MoE.Config):
       self.assertIsNone(moe.load_balance_coeff)
-      self.assertEqual(moe.router.aux_loss.type, "batch_wise")
+      self.assertIsInstance(
+          moe.router.aux_loss, BatchWiseLoadBalanceLoss.Config
+      )
     apply_tpu_graph_trainer_model_transforms(config)
 
   def test_enable_alone_runs_ep_with_the_dispatchers_transport(self):

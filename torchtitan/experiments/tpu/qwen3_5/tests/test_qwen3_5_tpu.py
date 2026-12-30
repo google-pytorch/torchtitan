@@ -674,9 +674,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(conv_configs(cfg), [(True, False)] * 30)
 
     model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=64)
-    gdn_cfg = model_cfg.layers[0].delta_net
-    gdn_cfg.inner_gated_delta_net = dataclasses.replace(
-        gdn_cfg.inner_gated_delta_net,
+    gdn_cfg = model_cfg.layers[0].attention
+    gdn_cfg.inner_attention = dataclasses.replace(
+        gdn_cfg.inner_attention,
         causal_conv1d=gated_delta.PallasCausalConv1d.Config(
             tiled=False, segmented=False
         ),
@@ -904,7 +904,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     # pylint: enable=g-import-not-at-top
 
-    class Block(torch.nn.Module):
+    from torchtitan.models.base.module import Module as TitanModule  # pylint: disable=g-import-not-at-top
+
+    class Block(TitanModule):
 
       def forward(self, *inputs):
         return F.silu(gated_delta.chunked_gated_delta(*inputs))
@@ -925,7 +927,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       with self.subTest(policy=name):
         block = Block()
         if ac_config is not None:
-          block = ac_config.build()._wrap_block(block)  # pylint: disable=protected-access
+          container = torch.nn.Module()
+          container.layers = torch.nn.ModuleList([block])
+          ac_config.apply(container)
+          block = container.layers[0]
         leaves = [x.clone().requires_grad_() for x in (q, k, v, g, beta)]
         with mock.patch.object(
             gated_delta, "_chunk_recurrence", side_effect=loop
@@ -957,7 +962,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
     self.addCleanup(torch._dynamo.reset)  # pylint: disable=protected-access
 
-    class Block(torch.nn.Module):
+    from torchtitan.models.base.module import Module as TitanModule  # pylint: disable=g-import-not-at-top
+
+    class Block(TitanModule):
 
       def __init__(self, fn):
         super().__init__()
@@ -979,7 +986,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           bw_compiler=capture,
           partition_fn=min_cut_rematerialization_partition,
       )
-      block = ac_config.build()._wrap_block(Block(fn))  # pylint: disable=protected-access
+      container = torch.nn.Module()
+      container.layers = torch.nn.ModuleList([Block(fn)])
+      if ac_config is not None:
+        ac_config.apply(container)
+      block = container.layers[0]
       leaves = [x.requires_grad_() for x in inputs]
       compiled = torch.compile(block, backend=backend, fullgraph=True)
       compiled(*leaves).sum().backward()
@@ -1006,9 +1017,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         ]
         self.assertEqual(counts[0], counts[1])
         # Negative control: the loop without the checkpoint, 2 and 8 chunks.
+        # Upstream torch_remat recomputes all code outside declared regions, so
+        # skip ac_config.apply to verify the uncheckpointed loop grows with n.
         loop_counts = [
             saved_tensors(
-                gated_delta._chunk_recurrence, ac_config, _chunk_loop_inputs(n)  # pylint: disable=protected-access
+                gated_delta._chunk_recurrence, None, _chunk_loop_inputs(n)  # pylint: disable=protected-access
             )
             for n in (2, 8)
         ]
@@ -2119,7 +2132,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           0.1 + torch.rand(tokens_per_rank, top_k, device=dev, dtype=torch.float32)
       ).requires_grad_(True)
       ids_in = torch.randint(0, num_experts, (tokens_per_rank, top_k), device=dev)
-      counts_in = torch.zeros(num_experts, dtype=torch.int32, device=dev)
+      counts_in = torch.zeros(
+          tokens_per_rank, num_experts, dtype=torch.bool, device=dev
+      )
 
       def step(x, scores, ids, counts):
         h, gs, meta = disp.dispatch(x, scores, ids, counts)
@@ -2262,7 +2277,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
                 x_local,
                 sc_local,
                 global_ids[s_self],
-                torch.zeros(num_experts, dtype=torch.int32, device=dev),
+                None,
             )
             self.assertEqual(routed_in.shape, (expected_cap, dim))
             if name == "pallas":
@@ -2405,7 +2420,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertTrue(compile_cfg.compile_grad_norm)
     self.assertFalse(bench_cfg.tpu_config.enable_amp)
     self.assertFalse(bench_cfg.tpu_config.enable_mfu_benchmark)
-    self.assertTrue(bench_cfg.optim.optimizer.fused)
+    self.assertEqual(bench_cfg.optim.optimizer.implementation, "fused")
     self.assertTrue(
         bench_cfg.splash_attention_kernel.use_splash_attention_kernel
     )
@@ -2447,7 +2462,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     total_params = sum(p.numel() for p in meta_model.parameters())
     flops_per_token = bench_cfg.model.build_flops_estimator(
         meta_model, seq_len=seq_len
-    )({"input": torch.empty(1, dtype=torch.long)})
+    )({
+        "positions": torch.tensor([seq_len - 1]),
+        "padding_mask": torch.zeros(1, dtype=torch.bool),
+    })
     self.assertEqual(total_params, 34_660_610_688)
     self.assertEqual(
         flops_per_token,
@@ -2575,7 +2593,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     model_config.update_from_config(
         config=cfg, global_batch_size=1, local_global_batch_size=1
     )
-    num_moe = sum(layer.moe is not None for layer in model_config.layers)
+    from torchtitan.models.common.moe import MoE  # pylint: disable=g-import-not-at-top
+
+    num_moe = sum(
+        isinstance(layer.feed_forward, MoE.Config)
+        for layer in model_config.layers
+    )
     routed = [
         c for _, c, _, _ in model_config.traverse(TpuRoutedExperts.Config)
     ]
@@ -2759,8 +2782,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
             TpuGroupedExperts.Config
         )
     ]
+    from torchtitan.models.common.moe import MoE  # pylint: disable=g-import-not-at-top
+
     num_moe_off = sum(
-        layer.moe is not None for layer in parsed_off.model.layers
+        isinstance(layer.feed_forward, MoE.Config)
+        for layer in parsed_off.model.layers
     )
     self.assertGreater(num_moe_off, 0)
     self.assertLen(routed_off, num_moe_off)

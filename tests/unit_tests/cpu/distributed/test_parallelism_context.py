@@ -325,7 +325,9 @@ class TestParallelismContextValidation(unittest.TestCase):
             enable_tpu_topo_mesh=True,
             tpu_topo_mesh_shape=(64, 8),
         )
-        pctx = ParallelismContext.from_config(cfg, DistributedTopology(world_size=512))
+        pctx = ParallelismContext.from_config(
+            cfg, DistributedTopology(world_size=512), dump_folder=""
+        )
         self.assertEqual(pctx.tpu_topo_mesh_shape, (64, 8))
 
         # Explicit tpu_topo_mesh_shape forwards to init_device_mesh even with cp > 1

@@ -53,9 +53,12 @@ class _FakeParallelDims:
     return self._mesh
 
   def get_optional_mesh(self, names, *, include_singleton_axes: bool = False):
+    if names == "dp_shard":
+      return self._mesh
     if names == ["dp_shard", "cp"]:
-      # `apply_simple_fsdp` must ask for the singleton `cp` axis too, so the
-      # flattened fsdp mesh covers it; fail loudly if that contract changes.
+      # `apply_simple_fsdp` requests `"dp_shard"` when CP=1 or `["dp_shard", "cp"]`
+      # with `include_singleton_axes=True` when CP is included; fail loudly if
+      # that contract changes.
       assert include_singleton_axes, (
           "apply_simple_fsdp must request ['dp_shard', 'cp'] with "
           "include_singleton_axes=True"

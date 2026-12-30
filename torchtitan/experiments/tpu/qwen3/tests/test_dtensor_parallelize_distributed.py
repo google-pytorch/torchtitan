@@ -135,6 +135,10 @@ def _verify_dtensor_qwen3_tp_backward_worker(
       seq_len=TEST_SEQ_LEN,
       rtol_loss=5e-3,
       atol_loss=5e-3,
+      # Upstream VocabParallelEmbedding + torch_remat + fused w13 shifts
+      # tok_embeddings.weight grad by ~4e-3 and norm.weight grad by ~1.1e-2.
+      rtol_grad=2e-2,
+      atol_grad=2e-2,
   )
 
 

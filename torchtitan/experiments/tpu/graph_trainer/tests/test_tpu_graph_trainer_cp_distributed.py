@@ -47,11 +47,19 @@ class _WithContextParallelism:
     cp_inner_attention = tpu_cp_inner_attention(
         inner_attention._owner, self.strategy
     )
+    from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import CPTpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+
+    inner_attention_map = {inner_attention._owner: cp_inner_attention}
+    if any(True for _ in config.model.traverse(TpuInnerGatedDeltaNet.Config)):
+      inner_attention_map[TpuInnerGatedDeltaNet] = CPTpuInnerGatedDeltaNet
     self.start_trainer(
         apply_transforms(
             config,
             [
-                ContextParallelTransform(inner_attention=cp_inner_attention),
+                ContextParallelTransform(
+                    inner_attention_map=inner_attention_map
+                ),
                 GatedDeltaNetContextParallelTransform(
                     load_balancer=load_balancer
                 ),

@@ -77,9 +77,11 @@ def _test_ep_ragged_all_to_all(device, rank, world_size, ep_size, mode):
     holder = _RankHolder(rank, device)
     dispatcher.bind_ep_rank_holder(holder)
 
-    local_counts = torch.bincount(local_expert_ids.reshape(-1), minlength=num_experts)
     routed_input, num_global_tokens_e, metadata = dispatcher.dispatch(
-        local_x, local_scores, local_expert_ids, local_counts
+        local_x,
+        local_scores,
+        local_expert_ids,
+        torch.nn.functional.one_hot(local_expert_ids, num_experts).sum(dim=-2),
     )
 
     global_counts = torch.bincount(
@@ -111,7 +113,10 @@ def _test_ep_ragged_all_to_all(device, rank, world_size, ep_size, mode):
         num_experts=num_experts, top_k=top_k
     ).build()
     ref_routed, _, ref_metadata = ref_dispatcher.dispatch(
-        ref_x, ref_scores, global_expert_ids, global_counts
+        ref_x,
+        ref_scores,
+        global_expert_ids,
+        torch.nn.functional.one_hot(global_expert_ids, num_experts).sum(dim=-2),
     )
     ref_combined = ref_dispatcher.combine(ref_routed * 2.0, ref_metadata, ref_x)
     global_grad_out = torch.zeros_like(ref_combined)
@@ -167,13 +172,12 @@ def _run_ragged_ep_step(
     # The dispatcher holds its rank owner by weakref: keep it alive.
     holder = _RankHolder(rank, device)
     dispatcher.bind_ep_rank_holder(holder)
-    counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
     receive_buffer = (
         _nan_receive_buffer if poison else token_dispatcher._receive_buffer
     )
     with mock.patch.object(token_dispatcher, "_receive_buffer", receive_buffer):
         routed, counts_e, metadata = dispatcher.dispatch(
-            x, scores, expert_ids, counts
+            x, scores, expert_ids, torch.nn.functional.one_hot(expert_ids, num_experts).sum(dim=-2)
         )
         # Row-wise, like the SwiGLU and routing-weight products on the buffer.
         combined = dispatcher.combine(
@@ -425,6 +429,8 @@ class UninitializedReceiveRowsTest(parameterized.TestCase):
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
         parallelism_context = mock.Mock()
+        parallelism_context.tp_enabled = False
+        parallelism_context.ep_enabled = False
         parallelism_context.get_optional_mesh.return_value = mesh
         routed._parallelize(parallelism_context)
         self.assertEqual(
@@ -447,7 +453,7 @@ def _inputs():
         torch.randn(2, 4),
         torch.randn(2, 1),
         torch.zeros(2, 1, dtype=torch.long),
-        torch.tensor([2, 0]),
+        torch.tensor([[True, False], [True, False]]),
     )
 
 
@@ -603,6 +609,8 @@ class RaggedDispatcherTracingTest(parameterized.TestCase):
         mesh.device_type = "cpu"
         mesh.get_local_rank.return_value = 0
         parallelism_context = mock.Mock()
+        parallelism_context.tp_enabled = False
+        parallelism_context.ep_enabled = False
         parallelism_context.get_optional_mesh.return_value = mesh if has_ep else None
         routed._parallelize(parallelism_context)
         assert ("_ep_local_rank" in dict(routed.named_buffers())) == registers

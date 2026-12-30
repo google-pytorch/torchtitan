@@ -109,8 +109,8 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
     Also: with the loss on, every non-indexer gradient equals the kernel path's
     without it, so the loss trains only the indexer.
     """
-    AuxLoss.set_step_denominator(torch.tensor(float(self.x.shape[0])))
-    self.addCleanup(AuxLoss.set_step_denominator, None)
+    IndexerLoss.set_step_denominator(torch.tensor(float(self.x.shape[0])))
+    self.addCleanup(IndexerLoss.set_step_denominator, None)
     _, _, plain_grads, _ = self._run(self._variant(sparse_attention="mla"))
     for sparse in (False, True):
       loss = IndexerLoss.Config(coeff=1.0, sparse=sparse)
@@ -137,8 +137,8 @@ class DeepSeekV32MlaKernelTest(base_device_test.BaseAcceleratorDeviceTest):
 
   def test_indexer_loss_on_mla_bf16_matches_reference(self):
     """Under BF16, sparse IndexerLoss with the MLA kernel's lse matches reference."""
-    AuxLoss.set_step_denominator(torch.tensor(float(self.x.shape[0])))
-    self.addCleanup(AuxLoss.set_step_denominator, None)
+    IndexerLoss.set_step_denominator(torch.tensor(float(self.x.shape[0])))
+    self.addCleanup(IndexerLoss.set_step_denominator, None)
     loss = IndexerLoss.Config(coeff=1.0, sparse=True)
     _, _, got_grads, got = self._run(
         self._variant(sparse_attention="mla", indexer_loss=loss),

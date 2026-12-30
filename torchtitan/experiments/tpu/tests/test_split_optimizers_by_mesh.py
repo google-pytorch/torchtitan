@@ -325,15 +325,17 @@ class TpuEnginesSplitOptimizersTest(_FakeTwoRankTestCase):
           )
 
         from torchtitan.components.optim import Optim
+        from torchtitan.components.optim.optim import GradientClipper
 
         optim_cfg = types.SimpleNamespace(
             optimizer=types.SimpleNamespace(
-                build=lambda model_parts, enable_cuda_graph=False, optimizers=optimizers: optimizers
+                build=lambda model_parts, optimizers=optimizers, **kwargs: optimizers
             ),
             lr_scheduler=types.SimpleNamespace(build=build_lr_schedulers),
             ema=None,
+            gradient_clipper=GradientClipper.Config(),
             max_norm=1.0,
-            enable_cuda_graph=False,
+            enable_accelerator_graph=False,
         )
         engine = object.__new__(engine_cls)
         engine._is_tpu_config = False

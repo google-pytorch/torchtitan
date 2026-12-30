@@ -392,6 +392,9 @@ class TestMoE(unittest.TestCase):
 
     def test_padding_is_excluded_from_counts_but_still_dispatched(self):
         moe = self._build_moe()
+        # Fork defaults token_count_impl="histc", which omits routing_map_TE;
+        # force "routing_map" here so the upstream assertion inspects it.
+        moe.router.token_count_impl = "routing_map"
         x_TD = torch.randn(6, 4)
         padding_mask_T = torch.tensor([False, False, False, True, True, True])
 
@@ -825,7 +828,7 @@ class TestMoE(unittest.TestCase):
             )
         try:
             parallelism_context = ParallelismContext.from_config(
-                cfg.parallelism, DistributedTopology(world_size=1)
+                cfg.parallelism, DistributedTopology(world_size=1), dump_folder=""
             )
             parallelism_context.build_mesh()
             with torch.device("meta"):

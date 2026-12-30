@@ -38,6 +38,7 @@ def _attention_config():
       wo_param_init=init,
       inner_attention=ScaledDotProductInnerAttention.Config(),
       rope=CosSinRoPE.Config(dim=HEAD_DIM, max_context_length=16, theta=10000.0),
+      enable_sp=False,
   )
 
 

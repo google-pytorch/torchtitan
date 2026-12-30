@@ -222,12 +222,16 @@ def _verify_simple_fsdp_training_loop_worker(
     )
     # pytype: enable=wrong-arg-types
 
+  from torchtitan.experiments.graph_trainer.common_utils import disable_inplace_wgrad_accum  # pylint: disable=g-import-not-at-top
+
+  model_config = _get_model_config()
+  disable_inplace_wgrad_accum(model_config)
   runner = base_distributed_device_test.DistributedUnitTestRunner(
       device=device,
       rank=rank,
       world_size=world_size,
       model_class=MuseGlimmerModel,
-      model_args=_get_model_config(),
+      model_args=model_config,
       parallelism_func=apply_simple_fsdp,
       parallelism_context=parallelism_context,
       input_distribution=InputDistribution.SPLIT_BATCH,

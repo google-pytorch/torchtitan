@@ -43,8 +43,9 @@ def _ffn_config(*, bias: bool = False) -> FeedForward.Config:
   cfg = make_ffn_config(
       dim=DIM,
       hidden_dim=HIDDEN_DIM,
-      w1_param_init=init,
-      w2w3_param_init=init,
+      w13_param_init=init,
+      w2_param_init=init,
+      enable_sp=False,
   )
   if bias:
     cfg = replace(

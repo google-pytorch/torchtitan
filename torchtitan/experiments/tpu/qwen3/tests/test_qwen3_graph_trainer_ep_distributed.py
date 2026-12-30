@@ -57,15 +57,20 @@ class _RecordLosses:
 
   def __call__(self, config):
     history = []
-    original = metrics.MetricsProcessor.log
+    original = metrics.MetricsProcessor.log_async
 
-    def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
-      history.append([step, global_avg_loss])
+    def log_async(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
+      loss_val = (
+          global_avg_loss.item()
+          if hasattr(global_avg_loss, "item")
+          else global_avg_loss
+      )
+      history.append([step, loss_val])
       return original(
           processor, step, global_avg_loss, global_max_loss, *args, **kwargs
       )
 
-    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+    with mock.patch.object(metrics.MetricsProcessor, "log_async", log_async):
       torchtitan.experiments.tpu.train.start_trainer(config)
 
     if int(os.environ.get("RANK", "0")) == 0:
@@ -83,22 +88,29 @@ class _RecordMoeRouting:
 
   def __call__(self, config):
     history = []
-    original = metrics.MetricsProcessor.log
+    original = metrics.MetricsProcessor.log_async
 
-    def log(
+    def log_async(
         processor,
         step,
         global_avg_loss,
         global_max_loss,
         grad_norm,
         extra_metrics=None,
+        *args,
+        **kwargs,
     ):
       extra = extra_metrics or {}
       aux_loss = extra.get("moe/global_aux_loss_normalized")
       counts = extra.get("moe/route_counts_json")
+      loss_val = (
+          global_avg_loss.item()
+          if hasattr(global_avg_loss, "item")
+          else global_avg_loss
+      )
       history.append({
           "step": step,
-          "loss": global_avg_loss,
+          "loss": loss_val,
           "aux_loss": None if aux_loss is None else float(aux_loss),
           "route_counts": None if counts is None else json.loads(counts),
       })
@@ -109,9 +121,11 @@ class _RecordMoeRouting:
           global_max_loss,
           grad_norm,
           extra_metrics=extra_metrics,
+          *args,
+          **kwargs,
       )
 
-    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+    with mock.patch.object(metrics.MetricsProcessor, "log_async", log_async):
       torchtitan.experiments.tpu.train.start_trainer(config)
 
     if int(os.environ.get("RANK", "0")) == 0:

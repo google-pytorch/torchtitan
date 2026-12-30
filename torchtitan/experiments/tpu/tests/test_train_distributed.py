@@ -198,6 +198,7 @@ class TrainDistributedTest(
           # sub-1 microbatch. 4 * 1024 preserves the pre-import 4 sequences.
           args=[
               "--precision.dtype=bfloat16",
+              "--precision.param_dtype=bfloat16",
               "--loss_kernel.use_loss_kernel",
               "--model.max_context_length=1024",
               "--training.num_tokens_per_microbatch_per_dp_rank=4096",
@@ -310,6 +311,7 @@ class TrainDistributedTest(
           # sub-1 microbatch. 4 * 1024 preserves the pre-import 4 sequences.
           args=[
               "--precision.dtype=bfloat16",
+              "--precision.param_dtype=bfloat16",
               "--loss_kernel.use_loss_kernel",
               "--model.max_context_length=1024",
               "--training.num_tokens_per_microbatch_per_dp_rank=4096",
@@ -818,9 +820,7 @@ class TrainDistributedTest(
     default_args = [
         f"--module={module}",
         f"--config={config}",
-        ("--optimizer.fused=true" if optimizer_implementation == "fused" else "--optimizer.foreach=true" if optimizer_implementation == "foreach" else "--optimizer.foreach=false"),
-        f"--dataloader.dataset_path={dataset_path}",
-        f"--dataloader.dataset={dataset}",
+        f"--optimizer.implementation={optimizer_implementation}",
         "--hf_assets_path=tests/assets/tokenizer",
         "--model.max_context_length=128",
         "--training.steps=3",
@@ -831,6 +831,11 @@ class TrainDistributedTest(
             f"{128 if module.endswith('flux') else 512}"
         ),
     ]
+    if module != "torchtitan.experiments.tpu.flux":
+      default_args.extend([
+          f"--dataloader.dataset_path={dataset_path}",
+          f"--dataloader.dataset={dataset}",
+      ])
     if not args:
       args = []
 

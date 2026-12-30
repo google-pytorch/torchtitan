@@ -141,13 +141,13 @@ class CPGatedDeltaNetParityTest(parameterized.TestCase):
       weights = [p.clone().requires_grad_(True) for p in params]
       module = CPTpuInnerGatedDeltaNet(
           CPTpuInnerGatedDeltaNet.Config(
-              kernel=kernel, load_balancer=load_balancer
+              conv_kernel_size=4, kernel=kernel, load_balancer=load_balancer
           )
       )
       out = module(
           *local,
           *weights,
-          cu_seqlens,
+          cu_seqlens=cu_seqlens,
           key_head_dim=head_dim,
           value_head_dim=head_dim,
           positions=(
@@ -165,12 +165,12 @@ class CPGatedDeltaNetParityTest(parameterized.TestCase):
     # Single-device reference over the unsharded sequences.
     ref_acts = [t.clone().requires_grad_(True) for t in acts]
     ref_params = [p.clone().requires_grad_(True) for p in params]
-    ref = TpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet.Config(kernel=kernel))
+    ref = TpuInnerGatedDeltaNet(TpuInnerGatedDeltaNet.Config(conv_kernel_size=4, kernel=kernel))
     with set_unflatten_seq_len(_SEQ_LEN):
       want = ref(
           *ref_acts,
           *ref_params,
-          cu_seqlens,
+          cu_seqlens=cu_seqlens,
           key_head_dim=head_dim,
           value_head_dim=head_dim,
           positions=positions,
@@ -197,10 +197,14 @@ class CPGatedDeltaNetParityTest(parameterized.TestCase):
     """Without an active CP axis it raises instead of using token shards."""
     acts, params, _ = self._inputs(2, 4, 8, 32)
     kernel = TpuGatedDeltaKernel.Config(chunk_size=8)
-    args = (*acts, *params, torch.tensor([0, 32], dtype=torch.int32))
-    kwargs = dict(key_head_dim=8, value_head_dim=8)
+    args = (*acts, *params)
+    kwargs = dict(
+        cu_seqlens=torch.tensor([0, 32], dtype=torch.int32),
+        key_head_dim=8,
+        value_head_dim=8,
+    )
     module = CPTpuInnerGatedDeltaNet(
-        CPTpuInnerGatedDeltaNet.Config(kernel=kernel, load_balancer="headtail")
+        CPTpuInnerGatedDeltaNet.Config(conv_kernel_size=4, kernel=kernel, load_balancer="headtail")
     )
     with set_unflatten_seq_len(16):
       with self.assertRaisesRegex(RuntimeError, "active CP mesh axis"):
@@ -228,13 +232,13 @@ class CPGatedDeltaNetParityTest(parameterized.TestCase):
 
     def run_rank(rank):
       module = CPTpuInnerGatedDeltaNet(
-          CPTpuInnerGatedDeltaNet.Config(kernel=TpuGatedDeltaKernel.Config())
+          CPTpuInnerGatedDeltaNet.Config(conv_kernel_size=4, kernel=TpuGatedDeltaKernel.Config())
       )
       local = [_shard(t, "ulysses", 4, rank, 16) for t in acts]
       return module(
           *local,
           *params,
-          torch.tensor([0, 64], dtype=torch.int32),
+          cu_seqlens=torch.tensor([0, 64], dtype=torch.int32),
           key_head_dim=8,
           value_head_dim=8,
       )
@@ -316,6 +320,7 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
     positions = _shard(_packed_positions(_DOCS), strategy, 2, 0, _SEQ_LEN)
     module = CPTpuInnerGatedDeltaNet(
         CPTpuInnerGatedDeltaNet.Config(
+            conv_kernel_size=4,
             kernel=TpuGatedDeltaKernel.Config(chunk_size=8),
             load_balancer=load_balancer,
         )
@@ -331,7 +336,7 @@ class CompiledCPGatedDeltaNetTest(parameterized.TestCase):
       return module(
           *local_acts,
           *params,
-          torch.tensor([0, tokens], dtype=torch.int32),
+          cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32),
           key_head_dim=head_dim,
           value_head_dim=head_dim,
           positions=positions,
@@ -416,7 +421,7 @@ def _cp_parallel_dims(rank: int, mesh: bool = True):
   cp_mesh = types.SimpleNamespace(
       get_local_rank=lambda: rank, get_group=lambda: dist.group.WORLD
   )
-  dims = types.SimpleNamespace(cp_enabled=True)
+  dims = types.SimpleNamespace(cp_enabled=True, tp=1, ep=1)
   if mesh:
     dims.get_optional_mesh = lambda name: cp_mesh if name == "cp" else None
   return dims
@@ -520,15 +525,9 @@ def _agrs_delta_net_config(load_balancer, n_key_heads, n_value_heads):
   _, cfg, _, _ = next(iter(model_cfg.traverse(CPTpuGatedDeltaNet.Config)))
   key_dim = n_key_heads * cfg.key_head_dim
   value_dim = n_value_heads * cfg.value_head_dim
-  for proj, out in (
-      (cfg.in_proj_q, key_dim),
-      (cfg.in_proj_k, key_dim),
-      (cfg.in_proj_v, value_dim),
-      (cfg.in_proj_z, value_dim),
-      (cfg.in_proj_a, n_value_heads),
-      (cfg.in_proj_b, n_value_heads),
-  ):
-    proj.out_features = out
+  cfg.n_key_heads = n_key_heads
+  cfg.n_heads = n_value_heads
+  cfg.in_proj.out_features = n_key_heads * sum(cfg.in_proj_split_sizes)
   for conv, channels in (
       (cfg.conv_q, key_dim),
       (cfg.conv_k, key_dim),
@@ -536,7 +535,7 @@ def _agrs_delta_net_config(load_balancer, n_key_heads, n_value_heads):
   ):
     conv.in_channels = conv.out_channels = conv.groups = channels
   cfg.out_proj.in_features = value_dim
-  cfg.inner_gated_delta_net.kernel = TpuGatedDeltaKernel.Config(chunk_size=8)
+  cfg.inner_attention.kernel = TpuGatedDeltaKernel.Config(chunk_size=8)
   return cfg
 
 
@@ -565,12 +564,12 @@ class AllGatherReduceScatterParityTest(parameterized.TestCase):
       torch.nn.init.normal_(param, std=0.1)
     ref = copy.deepcopy(module)
     # Without a CP group the layer runs as TpuGatedDeltaNet.
-    ref.inner_gated_delta_net = TpuInnerGatedDeltaNet.Config(
-        kernel=cfg.inner_gated_delta_net.kernel
+    ref.inner_attention = TpuInnerGatedDeltaNet.Config(
+        conv_kernel_size=4, kernel=cfg.inner_attention.kernel
     ).build()
 
     tokens = _SEQ_LEN * len(_DOCS)
-    x = torch.randn(tokens, module.in_proj_q.in_features)
+    x = torch.randn(tokens, module.in_proj.in_features)
     grad = torch.randn_like(x)
     positions = _packed_positions(_DOCS)
     ranks = _Ranks(cp)
@@ -605,7 +604,7 @@ class AllGatherReduceScatterParityTest(parameterized.TestCase):
     got_dx = _unshard([r[1] for r in results], strategy, cp, _SEQ_LEN)
     torch.testing.assert_close(got_dx, ref_x.grad, rtol=2e-5, atol=2e-5)
     for name, param in ref.named_parameters():
-      if name.startswith("inner_gated_delta_net."):
+      if name.startswith("inner_attention."):
         continue
       torch.testing.assert_close(
           sum(r[2][name] for r in results),
@@ -842,7 +841,7 @@ class CompiledAllGatherReduceScatterGatedDeltaNetTest(parameterized.TestCase):
       torch.nn.init.normal_(p, std=0.02)
     tokens = 32
     x = torch.randn(
-        tokens // 2, module.in_proj_q.in_features, requires_grad=True
+        tokens // 2, module.in_proj.in_features, requires_grad=True
     )
     full_positions = torch.arange(tokens) % 12
     # Cache the rank tensor eagerly, as cp_shard does before tracing.
@@ -907,11 +906,11 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
     )
     with torch.device("cpu"):
       self.module = delta_cfg.build()
-    self.x = torch.randn(4, self.module.in_proj_q.in_features)
+    self.x = torch.randn(4, self.module.in_proj.in_features)
 
   def test_rejects_non_cp_inner_module(self):
-    self.module.inner_gated_delta_net = TpuInnerGatedDeltaNet.Config(
-        kernel=TpuGatedDeltaKernel.Config()
+    self.module.inner_attention = TpuInnerGatedDeltaNet.Config(
+        conv_kernel_size=4, kernel=TpuGatedDeltaKernel.Config()
     ).build()
     with self.assertRaisesRegex(TypeError, "CPTpuInnerGatedDeltaNet"):
       self.module(self.x)
@@ -937,11 +936,11 @@ class AllGatherReduceScatterChecksTest(absltest.TestCase):
       def forward(self, x):
         return 2 * super().forward(x)
 
-    q = self.module.in_proj_q
-    self.module.in_proj_q = ScaledLinear(
-        q.in_features, q.out_features, bias=False
+    proj = self.module.in_proj
+    self.module.in_proj = ScaledLinear(
+        proj.in_features, proj.out_features, bias=False
     )
-    with self.assertRaisesRegex(ValueError, "slices in_proj_q"):
+    with self.assertRaisesRegex(ValueError, "slices in_proj"):
       self.module(self.x)
 
 
@@ -966,16 +965,23 @@ class AllGatherReduceScatterGroupTest(absltest.TestCase):
     cp_mesh = types.SimpleNamespace(
         get_local_rank=lambda: 0, get_group=lambda: group
     )
-    module._parallelize(
-        types.SimpleNamespace(
-            cp_enabled=True,
-            get_optional_mesh=lambda name: cp_mesh if name == "cp" else None,
-        )
-    )
+    with mock.patch("torchtitan.models.base.module.Module._distribute_states"):
+      module._parallelize(
+          types.SimpleNamespace(
+              cp_enabled=True,
+              tp_enabled=False,
+              ep_enabled=False,
+              tp=1,
+              ep=1,
+              get_optional_mesh=(
+                  lambda name, **_: cp_mesh if name == "cp" else None
+              ),
+          )
+      )
     self.assertIsNone(
         cp_attention.spmd_mesh_group(cp_attention.MeshAxisName.CP)
     )
-    x = torch.randn(4, module.in_proj_q.in_features)
+    x = torch.randn(4, module.in_proj.in_features)
     with (
         mock.patch.object(
             module, "_forward_allgather_reducescatter", return_value=x
@@ -1007,15 +1013,20 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     cfg = getattr(config_registry, recipe)()
     model = cfg.model
     self.assertEqual(cfg.parallelism.context_parallel_degree, 2)
+    expected_lb = (
+        cp_attention.HeadTailCPLoadBalancer.Config()
+        if load_balancer == "headtail"
+        else load_balancer
+    )
     self.assertEqual(
-        cfg.parallelism.context_parallel_load_balancer, load_balancer
+        cfg.parallelism.context_parallel_load_balancer, expected_lb
     )
     delta_nets = list(model.traverse(GatedDeltaNet.Config))
     self.assertNotEmpty(delta_nets)
     for _, delta_net, _, _ in delta_nets:
-      inner = delta_net.inner_gated_delta_net
+      inner = delta_net.inner_attention
       self.assertIsInstance(inner, CPTpuInnerGatedDeltaNet.Config)
-      self.assertEqual(inner.load_balancer, load_balancer)
+      self.assertEqual(inner.load_balancer, expected_lb)
     attentions = list(model.traverse(BaseAttention.Config))
     self.assertNotEmpty(attentions)
     mixin = (
@@ -1024,6 +1035,8 @@ class CPQwen35ConfigTest(parameterized.TestCase):
         else cp_attention.UlyssesCPInnerAttention
     )
     for _, attn, _, _ in attentions:
+      if isinstance(attn, GatedDeltaNet.Config):
+        continue
       self.assertTrue(issubclass(attn.inner_attention._owner, mixin))
 
   @parameterized.parameters(
@@ -1059,11 +1072,10 @@ class CPQwen35ConfigTest(parameterized.TestCase):
         strategy
     )
     inner = cfg.model.first_full_attention_backend
-    transforms = [
-        ContextParallelTransform(
-            inner_attention=tpu_cp_inner_attention(inner._owner, strategy)
-        )
-    ]
+    inner_map = {inner._owner: tpu_cp_inner_attention(inner._owner, strategy)}
+    if gated_delta_lb != "unset":
+      inner_map[TpuInnerGatedDeltaNet] = CPTpuInnerGatedDeltaNet
+    transforms = [ContextParallelTransform(inner_attention_map=inner_map)]
     if gated_delta_lb != "unset":
       transforms.append(
           GatedDeltaNetContextParallelTransform(load_balancer=gated_delta_lb)
@@ -1072,7 +1084,9 @@ class CPQwen35ConfigTest(parameterized.TestCase):
 
   def test_rejects_cp_without_gated_delta_transform(self):
     """CP attention alone would train the GatedDeltaNet on token shards."""
-    with self.assertRaisesRegex(ValueError, "is not context-parallel"):
+    with self.assertRaisesRegex(
+        ValueError, "No CP inner attention configured for TpuInnerGatedDeltaNet"
+    ):
       self._cp_config()
 
   def test_rejects_mismatched_token_layout(self):
@@ -1127,7 +1141,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
           load_balancer="headtail"
       ).transform(model)
     for _, delta_net, _, _ in model.traverse(GatedDeltaNet.Config):
-      inner = delta_net.inner_gated_delta_net
+      inner = delta_net.inner_attention
       self.assertIs(type(inner), CPTpuInnerGatedDeltaNet.Config)
       self.assertIsInstance(inner.kernel, TpuGatedDeltaKernel.Config)
       self.assertEqual(inner.load_balancer, "headtail")
@@ -1140,7 +1154,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     delta_nets = list(model.traverse(GatedDeltaNet.Config))
     self.assertNotEmpty(delta_nets)
     for _, delta_net, _, _ in delta_nets:
-      inner = delta_net.inner_gated_delta_net
+      inner = delta_net.inner_attention
       self.assertIs(type(inner), TpuInnerGatedDeltaNet.Config)
       self.assertIsInstance(inner.kernel, TpuGatedDeltaKernel.Config)
     for _, attn, _, _ in model.traverse(BaseAttention.Config):
@@ -1165,7 +1179,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
     for _, delta_net, _, _ in delta_nets:
       self.assertIs(type(delta_net), TpuGatedDeltaNet.Config)
       self.assertIs(
-          type(delta_net.inner_gated_delta_net), TpuInnerGatedDeltaNet.Config
+          type(delta_net.inner_attention), TpuInnerGatedDeltaNet.Config
       )
 
   @parameterized.parameters(
@@ -1227,7 +1241,7 @@ class CPQwen35ConfigTest(parameterized.TestCase):
       self.assertEqual(delta_net.cp_strategy, "allgather_reducescatter")
       self.assertEqual(delta_net.cp_reduce_dtype, "bfloat16")
       self.assertIs(
-          type(delta_net.inner_gated_delta_net), CPTpuInnerGatedDeltaNet.Config
+          type(delta_net.inner_attention), CPTpuInnerGatedDeltaNet.Config
       )
 
   def test_transform_overrides_an_earlier_strategy(self):
@@ -1276,10 +1290,15 @@ class CPQwen35ConfigTest(parameterized.TestCase):
           parallelism=cfg.parallelism,
       )
     cp_shard.assert_called_once()
-    self.assertEqual(
-        cp_shard.call_args.args[3],
-        cfg.parallelism.context_parallel_load_balancer,
+    expected_lb = (
+        "headtail"
+        if isinstance(
+            cfg.parallelism.context_parallel_load_balancer,
+            cp_attention.HeadTailCPLoadBalancer.Config,
+        )
+        else cfg.parallelism.context_parallel_load_balancer
     )
+    self.assertEqual(cp_shard.call_args.args[3], expected_lb)
     torch.testing.assert_close(inputs, rank0["input"])
     torch.testing.assert_close(extra["positions"], rank0["positions"])
     # The unsharded positions, for the layers' document boundaries.

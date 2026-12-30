@@ -1863,11 +1863,11 @@ def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
     monkeypatch.setenv("NGPU", "4")
 
     seen: list[int] = []
-    real_from_config = ParallelismContext.from_config
+    real_ctor = ParallelismContext
 
-    def spy_from_config(parallelism, topology):
-        seen.append(topology.world_size)
-        return real_from_config(parallelism, topology)
+    def spy_ctor(*args, **kwargs):
+        seen.append(kwargs["world_size"])
+        return real_ctor(*args, **kwargs)
 
     class _StopInit(Exception):
         pass
@@ -1885,9 +1885,7 @@ def test_trainer_fake_backend_uses_ngpu_for_world_size(monkeypatch):
         ),
     )
 
-    with patch.object(
-        ParallelismContext, "from_config", side_effect=spy_from_config
-    ):
+    with patch("torchtitan.trainer.ParallelismContext", side_effect=spy_ctor):
         with pytest.raises(_StopInit):
             Trainer(cast(Any, cfg))
 
@@ -1911,6 +1909,9 @@ def test_initialize_model_constructs_state_dict_adapter_from_cls():
     model_cfg = SimpleNamespace(
         build=lambda: fake_model,
         get_nparams_and_flops=MagicMock(side_effect=_StopAfterAdapter),
+        get_parameter_counts=lambda m: (0, 0),
+        build_flops_estimator=MagicMock(side_effect=_StopAfterAdapter),
+        max_context_length=16,
         local_compile=LocalCompileConfig(regions=[]),
     )
     cfg = SimpleNamespace(
@@ -1966,6 +1967,9 @@ def test_training_engine_allows_config_without_metrics():
     model_cfg = SimpleNamespace(
         build=lambda: fake_model,
         get_nparams_and_flops=lambda m, seq_len: (1, 1),
+        get_parameter_counts=lambda m: (0, 0),
+        build_flops_estimator=lambda *a, **kw: None,
+        max_context_length=16,
         local_compile=LocalCompileConfig(regions=[]),
     )
     cfg = SimpleNamespace(
@@ -1997,4 +2001,6 @@ def test_training_engine_allows_config_without_metrics():
         with pytest.raises(_StopAfterMetrics):
             engine._initialize_model(hf_assets_path="")
 
-    mock_moe_metrics.assert_called_once_with([fake_model], False)
+    mock_moe_metrics.assert_called_once_with(
+        [fake_model], False, parallelism_context=engine.parallelism_context
+    )

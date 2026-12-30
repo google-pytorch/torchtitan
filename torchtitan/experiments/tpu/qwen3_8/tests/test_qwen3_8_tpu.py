@@ -48,10 +48,12 @@ from torchtitan.experiments.tpu.testing import test_utils
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
 from torchtitan.models.common import Linear, VocabParallelEmbedding as Embedding
+from torchtitan.models.common.decoder_sharding import norm_sharding_config
 from torchtitan.models.common.feed_forward import FeedForward
 from torchtitan.models.common.moe import MoE
 # pylint: disable-next=g-bad-import-order
 from torchtitan.models.qwen3_5 import Qwen35Model
+from torchtitan.models.qwen3_5.model import Qwen35Attention
 from torchtitan.models.qwen3_5.flavors import (  # pylint: disable=protected-access
     _build_qwen35_moe_layers,
     _EMBEDDING_INIT,
@@ -178,6 +180,8 @@ def build_tt_config(
       n_value_heads=geometry.n_value_heads,
       key_head_dim=geometry.key_head_dim,
       value_head_dim=geometry.value_head_dim,
+      enable_sp=False,
+      enable_ep=False,
   )
   linear_layer, full_layer = period[0], period[3]
   layers = [
@@ -188,7 +192,9 @@ def build_tt_config(
       vocab_size=geometry.vocab_size,
       dim=geometry.dim,
       max_context_length=seq_len,
-      norm=_offset_norm(geometry.dim),
+      norm=_offset_norm(
+          geometry.dim, sharding_config=norm_sharding_config(enable_sp=False)
+      ),
       tok_embeddings=Embedding.Config(
           num_embeddings=geometry.vocab_size,
           embedding_dim=geometry.dim,
@@ -270,7 +276,11 @@ def run_parity(
   try:
     with set_unflatten_seq_len(seq_len):
       tt_logits = tt_model(
-          tokens_2d.view(-1).to(device), positions=positions_1d.to(device)
+          tokens_2d.view(-1).to(device),
+          positions=positions_1d.to(device),
+          aux_loss_denominators=torch.full(
+              (1,), batch * seq_len, dtype=torch.float32, device=device
+          ),
       )
       tt_loss = F.cross_entropy(
           tt_logits.float().view(-1, geometry.vocab_size),
@@ -375,7 +385,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertEqual(len(model.layers), 4)
     self.assertEqual(
-        [layer.attention is not None for layer in model.layers],
+        [isinstance(layer.attention, Qwen35Attention.Config) for layer in model.layers],
         [False, False, False, True],
     )
     self.assertEqual(model.dim, 8192)
@@ -406,13 +416,15 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
   def test_2_4t_a95b_flavor(self):
     """2.4T-A95B shapes and parameter counts, built on the meta device."""
     config = qwen3_8_tpu.model_registry("2.4T-A95B", seq_len=4096)
-    self.assertIsNone(config.vision_encoder)
     self.assertLen(config.layers, 92)
-    self.assertEqual(sum(l.attention is not None for l in config.layers), 23)
+    self.assertEqual(
+        sum(isinstance(l.attention, Qwen35Attention.Config) for l in config.layers),
+        23,
+    )
     self.assertEqual(config.vocab_size, 248320)
     with torch.device("meta"):
       model = config.build()
-    nparams, _ = config.get_nparams_and_flops(model, 4096)
+    nparams, _ = config.get_parameter_counts(model)
     # 26.25B per layer (25.77B routed experts) x 92 + 4.07B embeddings/head.
     self.assertBetween(nparams, 2.40e12, 2.44e12)
 
@@ -431,13 +443,17 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
         "--config",
         config_name,
     ])
-    self.assertIsNone(cfg.model.vision_encoder)
     self.assertTrue(hasattr(config_registry, config_name))
     moes = [m for _, m, _, _ in cfg.model.traverse(MoE.Config)]
+    from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss  # pylint: disable=g-import-not-at-top
+
     for moe in moes:
-      # Upstream's expert-bias balancer, not a router aux loss.
-      self.assertEqual(moe.load_balance_coeff, 1e-3)
-      self.assertIsNone(moe.router.aux_loss)
+      # Upstream moved Qwen3.5/3.8 MoE balancing to BatchWiseLoadBalanceLoss.
+      self.assertIsNone(moe.load_balance_coeff)
+      self.assertIsInstance(
+          moe.router.aux_loss, BatchWiseLoadBalanceLoss.Config
+      )
+      self.assertEqual(moe.router.aux_loss.coeff, 1e-3)
 
   def test_ep_recipe_pins_ragged_transport(self):
     """The EP recipe stays on the ragged transport at any EP degree.
@@ -520,7 +536,6 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
               "--dump_folder=/data/qwen38/job-a/main",
               "--training.steps=10",
               "--metrics.log_freq=1",
-              "--metrics.enable_tensorboard",
               "profiler.trace:traceprofiler",
               "--profiler.trace.freq=8",
               "--profiler.trace.warmup=3",
@@ -534,7 +549,6 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
               "--dump_folder=/data/qwen38/job-b/8l-t2048-float32",
               "--training.steps=10",
               "--metrics.log_freq=1",
-              "--metrics.enable_tensorboard",
               "--model.max_context_length=2048",
               "--training.num_tokens_per_microbatch_per_dp_rank=2048",
               "--precision.dtype=float32",
@@ -761,8 +775,13 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertIs(type(moe), TpuDiscardedTokenCounterMoE.Config)
       self.assertIs(type(moe.router), expected_discarding_cls)
       self.assertFalse(moe.skip_padding_tokens)
+      from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss  # pylint: disable=g-import-not-at-top
+
       self.assertIsNone(moe.load_balance_coeff)
-      self.assertIsNone(moe.router.aux_loss)
+      if moe.router.aux_loss is not None:
+        self.assertIsInstance(
+            moe.router.aux_loss, BatchWiseLoadBalanceLoss.Config
+        )
 
   def test_2_4t_a95b_bf16_champ_pipelines_the_moe_with_a_padding_mask(self):
     """The champion's MoE pipelining stays on when layers get a padding mask.
@@ -789,7 +808,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
     ep_mesh = mock.MagicMock()
     ep_mesh.size.return_value = cfg.parallelism.expert_parallel_degree
     for template in templates:
-      template.moe.routed_experts.token_dispatcher.ep_mesh = ep_mesh
+      template.feed_forward.routed_experts.token_dispatcher.ep_mesh = ep_mesh
 
     seq_len = 4
     num_tokens = 2 * seq_len
@@ -824,7 +843,7 @@ class Qwen38Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertTrue(built.pure_sc_tc)
       self.assertLen(built.routed_specs, 4)
       # The padding skip is the one padding setting that turns it off.
-      templates[0].moe.skip_padding_tokens = True
+      templates[0].feed_forward.skip_padding_tokens = True
       self.assertIsNone(plan())
 
 

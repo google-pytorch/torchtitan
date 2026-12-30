@@ -60,7 +60,7 @@ def _train_args(
   args = [
       f"--module={module}",
       f"--config={config}",
-      ("--optimizer.fused=true" if optimizer_implementation == "fused" else "--optimizer.foreach=true" if optimizer_implementation == "foreach" else "--optimizer.foreach=false"),
+      f"--optimizer.implementation={optimizer_implementation}",
       f"--dataloader.dataset_path={dataset_path}",
       f"--dataloader.dataset={dataset}",
       "--hf_assets_path=tests/assets/tokenizer",
@@ -78,7 +78,7 @@ def _train_args(
 class _RecordLosses:
   """Runs the trainer, saving rank 0's reported loss for every step.
 
-  Wraps ``MetricsProcessor.log`` because every step's reduced loss passes
+  Wraps ``MetricsProcessor.log_async`` because every step's reduced loss passes
   through it, so the record is what the run reported rather than something
   recomputed beside it. Spawned workers get this by pickle, so it has to be a
   module-level class with the name attributes ``torchrun`` looks for.
@@ -91,15 +91,20 @@ class _RecordLosses:
 
   def __call__(self, config):
     history = []
-    original = metrics.MetricsProcessor.log
+    original = metrics.MetricsProcessor.log_async
 
-    def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
-      history.append([step, global_avg_loss])
+    def log_async(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
+      loss_val = (
+          global_avg_loss.item()
+          if hasattr(global_avg_loss, "item")
+          else global_avg_loss
+      )
+      history.append([step, loss_val])
       return original(
           processor, step, global_avg_loss, global_max_loss, *args, **kwargs
       )
 
-    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+    with mock.patch.object(metrics.MetricsProcessor, "log_async", log_async):
       torchtitan.experiments.tpu.train.start_trainer(config)
 
     if int(os.environ.get("RANK", "0")) == 0:
@@ -128,12 +133,17 @@ class _RecordEpStats:
     losses = []
     drop_stats = []
     load_stats = []
-    original_log = metrics.MetricsProcessor.log
+    original_log = metrics.MetricsProcessor.log_async
     original_drop_stats = TpuGraphTrainingEngine._maybe_log_ep_drop_stats
     original_load_stats = TpuGraphTrainingEngine._maybe_log_ep_load_stats
 
-    def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
-      losses.append([step, global_avg_loss])
+    def log_async(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
+      loss_val = (
+          global_avg_loss.item()
+          if hasattr(global_avg_loss, "item")
+          else global_avg_loss
+      )
+      losses.append([step, loss_val])
       return original_log(
           processor, step, global_avg_loss, global_max_loss, *args, **kwargs
       )
@@ -150,7 +160,7 @@ class _RecordEpStats:
         load_stats.append([engine.num_completed_steps, stats.tolist()])
       return stats
 
-    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+    with mock.patch.object(metrics.MetricsProcessor, "log_async", log_async):
       with mock.patch.object(
           TpuGraphTrainingEngine, "_maybe_log_ep_drop_stats", log_drop_stats
       ):

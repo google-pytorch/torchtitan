@@ -38,7 +38,6 @@ from torchtitan.models.flux.utils import (
 )
 from torchtitan.models.flux.validator import FluxValidator, SamplingConfig
 from torchtitan.observability.metrics import MetricsProcessor
-from torchtitan.experiments.tpu.components.datasets import TPUGrainDataLoader
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
 
 # NOTE: Flux needs `img_size` in both `dataset.processor` and to define the `seq_len` of the model
@@ -100,8 +99,8 @@ def flux_debugmodel() -> FluxTrainer.Config:
             steps=10,
             disable_accelerator_graphs=True,
         ),
-        dataloader=TPUGrainDataLoader.Config(
-            dataset="cc12m-test",
+        dataloader=GrainDataLoader.Config(
+            dataset=training_dataset,
             collator=FluxCollator.Config(),
             streaming_shuffle_buffer_size=128,
         ),

@@ -3034,6 +3034,31 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       self.assertIsInstance(router, TpuTokenChoiceTopKRouter.Config)
       self.assertFalse(router.vpu_gather_bwd)
 
+  @parameterized.named_parameters(
+      (
+          "split_tokamax_ep",
+          config_registry.qwen35_moe_397b_split_tokamax_ep_benchmark,
+          8192,
+      ),
+      (
+          "4k_ep16",
+          config_registry.qwen35_moe_397b_4k_ep16_benchmark,
+          4096,
+      ),
+      (
+          "4k_ep16_maxtext_sc_flags",
+          config_registry.qwen35_moe_397b_4k_ep16_maxtext_sc_flags_benchmark,
+          4096,
+      ),
+  )
+  def test_397b_derived_recipes_align_model_context_length(
+      self, recipe, expected_ctx: int
+  ):
+    """Derived 397B recipes keep model.max_context_length synced with training."""
+    cfg = recipe()
+    self.assertEqual(cfg.training.max_context_length, expected_ctx)
+    self.assertEqual(cfg.model.max_context_length, expected_ctx)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -26,7 +26,10 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.experiments.tpu.qwen3_5 import config_registry as qwen35_recipes
 from torchtitan.experiments.tpu.qwen3_8 import model_registry
-from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
+from torchtitan.experiments.tpu.tpu_job_config import (
+    TPUTrainerConfig,
+    align_model_context_length,
+)
 from torchtitan.models.common.moe import (
     MoE,
     RoundRobinTokenChoiceTopKRouter,
@@ -596,6 +599,7 @@ def qwen38_2_4t_a95b_bf16_champ_32k_8k_bal():
   """Full 92L Pure BF16 champion (512 chips, 32K tok/chip, 8K ctx, balanced): 22.68s (min 22.60s)."""
   cfg = qwen38_2_4t_a95b_bf16_champ_32k_bal()
   cfg.training.max_context_length = 8192
+  align_model_context_length(cfg, shrink_rope=False)
   return cfg
 
 

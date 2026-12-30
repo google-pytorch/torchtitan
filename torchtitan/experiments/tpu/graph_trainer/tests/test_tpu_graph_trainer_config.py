@@ -4210,6 +4210,24 @@ class ForeachGradAccumulationTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "layout_pin_min_bytes"):
       apply_tpu_graph_trainer_model_transforms(bad_bytes)
 
+  def test_dual_sc_collectives_fwd_ep_mode_config(self) -> None:
+    defaults = graph_trainer_qwen3_debugmodel().compile.dual_sc_collectives
+    self.assertEqual(defaults.fwd_ep_ag_mode, "sc0")
+    self.assertEqual(defaults.fwd_ep_rs_mode, "sc0")
+
+    for mode in ("sc0", "sc1", "alternate", "alternate_even", "both"):
+      config = graph_trainer_qwen3_debugmodel()
+      config.compile.dual_sc_collectives.enabled = True
+      config.compile.dual_sc_collectives.fwd_ep_ag_mode = mode
+      config.compile.dual_sc_collectives.fwd_ep_rs_mode = mode
+      apply_tpu_graph_trainer_model_transforms(config)
+
+    for attr in ("fwd_ep_ag_mode", "fwd_ep_rs_mode"):
+      bad = graph_trainer_qwen3_debugmodel()
+      setattr(bad.compile.dual_sc_collectives, attr, typing.cast(typing.Any, "invalid"))
+      with self.assertRaisesRegex(ValueError, attr):
+        apply_tpu_graph_trainer_model_transforms(bad)
+
   def test_qwen3_moe_testmodel_uses_tpu_graph_trainer_model(self) -> None:
     from torchtitan.experiments.tpu.qwen3.config_registry import (
         graph_trainer_qwen3_moe_testmodel,

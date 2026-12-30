@@ -54,6 +54,17 @@ passes recognize those frontend attributes and compile each callee as an
 ``OFFLOAD_MANUAL`` program pinned strictly to ``SC0`` (EP) or ``SC1`` (FSDP),
 separating cross-mesh traffic onto independent SparseCores.
 
+Optional forward EP collective rebalancing (``fwd_ep_ag_mode`` and
+``fwd_ep_rs_mode``, with ``TT_DUAL_SC_FWD_EP_AG_MODE`` /
+``TT_DUAL_SC_FWD_EP_RS_MODE`` env fallbacks): default ``"sc0"`` (unchanged).
+Inside forward-scan ``stablehlo.while`` bodies (distinguished from backward
+reverse-scan ``stablehlo.while`` bodies, which emit a reverse-index
+``stablehlo.subtract`` on the scalar loop counter), ``"alternate"`` routes
+odd-indexed forward EP collectives to ``SC1`` (MB1 on ``SC1``, MB0 on ``SC0``),
+``"alternate_even"`` routes even-indexed to ``SC1``, ``"sc1"`` moves all of
+them to ``SC1``, and ``"both"`` pins them to ``[0, 1]``. Backward-scan and
+top-level EP collectives remain pinned to ``SC0``.
+
 Optional layout pinning (``layout_pin``): with ``"outer"``, the operand and
 result of each qualifying ``func.call`` are wrapped in the caller with
 row-major ``stablehlo.custom_call @LayoutConstraint`` ops (the form JAX's
@@ -111,6 +122,7 @@ from dataclasses import dataclass
 import json
 import logging
 import math
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -179,6 +191,10 @@ def register_parallel_meshes(world_mesh, global_meshes, single_axis_meshes) -> N
 
 
 _LAYOUT_PIN_MODES = ("off", "outer", "both")
+_FWD_EP_MODES = ("sc0", "sc1", "alternate", "alternate_even", "both")
+_FWD_EP_AG_MODE_ENV = "TT_DUAL_SC_FWD_EP_AG_MODE"
+_FWD_EP_RS_MODE_ENV = "TT_DUAL_SC_FWD_EP_RS_MODE"
+_SCALAR_INT_TYPES = frozenset({"i32", "i64", "si32", "si64", "ui32", "ui64"})
 _LAYOUT_SKIP_REASONS = (
     "layout_skip_dtype",
     "layout_skip_rank",
@@ -206,6 +222,8 @@ class DualScPinConfig:
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
+  fwd_ep_ag_mode: str = "sc0"
+  fwd_ep_rs_mode: str = "sc0"
 
   def __post_init__(self):
     if self.layout_pin not in _LAYOUT_PIN_MODES:
@@ -213,10 +231,26 @@ class DualScPinConfig:
           f"layout_pin must be one of {_LAYOUT_PIN_MODES}, got "
           f"{self.layout_pin!r}"
       )
+    if self.fwd_ep_ag_mode not in _FWD_EP_MODES:
+      raise ValueError(
+          f"fwd_ep_ag_mode must be one of {_FWD_EP_MODES}, got "
+          f"{self.fwd_ep_ag_mode!r}"
+      )
+    if self.fwd_ep_rs_mode not in _FWD_EP_MODES:
+      raise ValueError(
+          f"fwd_ep_rs_mode must be one of {_FWD_EP_MODES}, got "
+          f"{self.fwd_ep_rs_mode!r}"
+      )
 
   @classmethod
   def from_config(cls, config: "DualSparseCoreConfig") -> DualScPinConfig:
     ops = {op.lower() for op in config.pin_ops}
+    fwd_ag = _resolve_env_fwd_mode(
+        getattr(config, "fwd_ep_ag_mode", "sc0"), _FWD_EP_AG_MODE_ENV
+    )
+    fwd_rs = _resolve_env_fwd_mode(
+        getattr(config, "fwd_ep_rs_mode", "sc0"), _FWD_EP_RS_MODE_ENV
+    )
     return cls(
         ep_group_size=config.ep_group_size,
         fsdp_group_sizes=frozenset(config.fsdp_group_sizes),
@@ -230,7 +264,17 @@ class DualScPinConfig:
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
+        fwd_ep_ag_mode=fwd_ag,
+        fwd_ep_rs_mode=fwd_rs,
     )
+
+
+def _resolve_env_fwd_mode(configured: str, env_var: str) -> str:
+  """Uses ``env_var`` as a fallback when ``configured`` is the default ``sc0``."""
+  if configured != "sc0":
+    return configured
+  env_val = os.environ.get(env_var, "").strip().lower()
+  return env_val if env_val else configured
 
 
 @dataclass(frozen=True)
@@ -916,7 +960,97 @@ def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
   if pin_config.layout_pin != "off":
     stats["layout_pinned"] = 0
     stats.update({reason: 0 for reason in _LAYOUT_SKIP_REASONS})
+  if pin_config.fwd_ep_ag_mode != "sc0":
+    stats["sc01_ag"] = 0
+    stats["fwd_ep_ag_sc0"] = 0
+    stats["fwd_ep_ag_sc1"] = 0
+    stats["fwd_ep_ag_sc01"] = 0
+  if pin_config.fwd_ep_rs_mode != "sc0":
+    stats["sc01_rs"] = 0
+    stats["fwd_ep_rs_sc0"] = 0
+    stats["fwd_ep_rs_sc1"] = 0
+    stats["fwd_ep_rs_sc01"] = 0
   return stats
+
+
+def _scan_while_kind(ir, while_op) -> str | None:
+  """Classifies a TorchTPU scan ``stablehlo.while`` as ``'fwd'`` or ``'bwd'``.
+
+  TorchTPU's ``BuildScanShlo`` lowers forward scans with ``seq_idx = iter``
+  (only incremented via ``stablehlo.add``) and backward/reverse scans with
+  ``seq_idx = (seq_len - 1) - iter`` (a ``stablehlo.subtract`` reading the
+  rank-0 integer loop counter ``body.arguments[0]``).
+  """
+  if while_op.name != "stablehlo.while" or len(while_op.regions) < 2:
+    return None
+  body_blocks = list(while_op.regions[1].blocks)
+  if not body_blocks:
+    return None
+  body_block = body_blocks[0]
+  if not body_block.arguments:
+    return None
+  iter_arg = body_block.arguments[0]
+  if not isinstance(iter_arg.type, ir.RankedTensorType):
+    return None
+  iter_rt = ir.RankedTensorType(iter_arg.type)
+  if (
+      len(iter_rt.shape) != 0
+      or str(iter_rt.element_type) not in _SCALAR_INT_TYPES
+  ):
+    return None
+  saw_add = False
+  for child in body_block.operations:
+    child_op = child.operation
+    if child_op.name == "stablehlo.subtract" and iter_arg in list(
+        child_op.operands
+    ):
+      return "bwd"
+    if child_op.name == "stablehlo.add" and iter_arg in list(child_op.operands):
+      saw_add = True
+  return "fwd" if saw_add else None
+
+
+def _walk_collectives_with_scan_kind(
+    ir, root_op
+) -> list[tuple[object, str | None, int | None]]:
+  """Snapshots collectives with their outermost enclosing scan kind and loop id."""
+  targets: list[tuple[object, str | None, int | None]] = []
+  next_loop_id = 0
+
+  def _visit(op, scan_kind: str | None, loop_id: int | None) -> None:
+    nonlocal next_loop_id
+    operation = op.operation
+    name = operation.name
+    if name in ("stablehlo.all_gather", "stablehlo.reduce_scatter"):
+      targets.append((operation, scan_kind, loop_id))
+    child_kind = scan_kind
+    child_loop_id = loop_id
+    if child_kind is None and name == "stablehlo.while":
+      detected = _scan_while_kind(ir, operation)
+      if detected is not None:
+        child_kind = detected
+        child_loop_id = next_loop_id
+        next_loop_id += 1
+    for region in operation.regions:
+      for block in region.blocks:
+        for child in list(block.operations):
+          _visit(child, child_kind, child_loop_id)
+
+  _visit(root_op, None, None)
+  return targets
+
+
+def _select_fwd_ep_core_ids(mode: str, idx: int) -> list[int]:
+  """Selects SparseCore IDs for a forward-scan EP collective."""
+  if mode == "sc1":
+    return [1]
+  if mode == "alternate":
+    return [idx % 2]
+  if mode == "alternate_even":
+    return [(idx + 1) % 2]
+  if mode == "both":
+    return [0, 1]
+  return [0]
 
 
 def _is_ep_collective(
@@ -1047,11 +1181,7 @@ def _rewrite_dual_sc_collectives_ir(
 
   # Snapshot candidate collectives before appending helper functions to
   # `module.body`, so cloned ops inside helpers are never revisited.
-  targets = [
-      op
-      for op in _walk_ops(module.operation)
-      if op.name in ("stablehlo.all_gather", "stablehlo.reduce_scatter")
-  ]
+  targets = _walk_collectives_with_scan_kind(ir, module.operation)
 
   efsdp_size = mesh_groups.efsdp_group_size if mesh_groups else None
   if pin_config.pin_efsdp_rs and efsdp_size is None:
@@ -1061,7 +1191,8 @@ def _rewrite_dual_sc_collectives_ir(
         "is pinned by it."
     )
   fn_counter = 0
-  for op in targets:
+  fwd_ep_counts: dict[tuple[int, str], int] = {}
+  for op, scan_kind, loop_id in targets:
     op_kind = (
         "all_gather" if op.name == "stablehlo.all_gather" else "reduce_scatter"
     )
@@ -1135,21 +1266,34 @@ def _rewrite_dual_sc_collectives_ir(
 
       if not is_ep and group_size == pin_config.ep_group_size:
         stats["ep_sized_non_ep"] += 1
+      tag = "ag" if op_kind == "all_gather" else "rs"
       if is_ep:
-        core_id = 0
+        fwd_mode = (
+            pin_config.fwd_ep_ag_mode
+            if op_kind == "all_gather"
+            else pin_config.fwd_ep_rs_mode
+        )
+        if scan_kind == "fwd" and loop_id is not None and fwd_mode != "sc0":
+          key = (loop_id, tag)
+          fwd_idx = fwd_ep_counts.get(key, 0)
+          fwd_ep_counts[key] = fwd_idx + 1
+          core_ids = _select_fwd_ep_core_ids(fwd_mode, fwd_idx)
+          core_tag = "".join(str(c) for c in core_ids)
+          stats[f"fwd_ep_{tag}_sc{core_tag}"] += 1
+        else:
+          core_ids = [0]
       elif is_efsdp_rs or group_size in fsdp_sizes:
-        core_id = 1
+        core_ids = [1]
       else:
         stats["skipped_unmatched_group"] += 1
         continue
 
       efsdp_rs_pinned = is_efsdp_rs
-      core_ids = [core_id]
       core_id_mutability = False
-      tag = "ag" if op_kind == "all_gather" else "rs"
-      fn_name = f"tt_sc{core_id}_{tag}_{fn_counter}"
+      core_tag = "".join(str(c) for c in core_ids)
+      fn_name = f"tt_sc{core_tag}_{tag}_{fn_counter}"
       fn_counter += 1
-      stats[f"sc{core_id}_{tag}"] += 1
+      stats[f"sc{core_tag}_{tag}"] += 1
 
     pin_outer = False
     if pin_config.layout_pin != "off":
@@ -1224,6 +1368,8 @@ def _total_pinned(stats: dict[str, int]) -> int:
       + stats["sc0_rs"]
       + stats["sc1_ag"]
       + stats["sc1_rs"]
+      + stats.get("sc01_ag", 0)
+      + stats.get("sc01_rs", 0)
       + stats["sc_small_ep_rs"]
   )
 

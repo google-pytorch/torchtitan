@@ -222,6 +222,7 @@ jobs:
           pip install huggingface_hub requests tqdm
           python3 scripts/download_hf_assets.py --repo_id meta-llama/Llama-3.1-8B --assets tokenizer --hf_token="${HF_TOKEN}"
           python3 scripts/download_hf_assets.py --repo_id meta-llama/Llama-3.2-1B --assets tokenizer --hf_token="${HF_TOKEN}"
+          python3 scripts/download_hf_assets.py --repo_id deepseek-ai/DeepSeek-V3 --assets tokenizer --hf_token="${HF_TOKEN}"
 
       - name: Build and push nightly image
         id: build

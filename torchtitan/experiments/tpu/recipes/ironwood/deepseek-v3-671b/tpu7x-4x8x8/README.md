@@ -95,7 +95,10 @@ md5sum assets/c4_150k/data.json  # 60581e7a5c3377ca1722368dfd82bb40
 
 Run these from the torchtitan repository root before building the Docker
 image: the Dockerfile copies `assets/` into the image, so both land under
-`assets/` in `/torchtitan`, the image's working directory.
+`assets/` in `/torchtitan`, the image's working directory. The canonical
+nightly TPU Docker image already includes `assets/hf/DeepSeek-V3` (baked in
+by `.github/workflows/nightly-torchtitan-image.yml`), so the tokenizer
+download is only needed when building the image locally.
 
 ## Training command
 

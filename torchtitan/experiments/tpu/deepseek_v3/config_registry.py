@@ -1810,6 +1810,8 @@ def _enable_v32_absorbed_cp(
     save_output_bf16: bool = False,
     sparse_mla_qb: int | None = None,
     cp_headtail_stripes: int = 1,
+    scatter_key_tile: int | None = None,
+    bwd_mxu_fp8: bool = False,
     aligned_split_bwd: bool = False,
 ) -> TpuGraphTrainer.Config:
   """Configures DeepSeek-V3.2 Absorbed SparseMLA + head-tail CP."""
@@ -1835,6 +1837,8 @@ def _enable_v32_absorbed_cp(
       save_output_fp8=save_output_fp8,
       save_output_bf16=save_output_bf16,
       sparse_mla_qb=sparse_mla_qb,
+      scatter_key_tile=scatter_key_tile,
+      bwd_mxu_fp8=bwd_mxu_fp8,
       aligned_split_bwd=aligned_split_bwd,
   )
   for _, rope, _, _ in model_config.traverse(CosSinRoPE.Config):
@@ -1910,9 +1914,19 @@ def _with_v32_absorbed_ep_scan_fp8_stack(
     enable_ici_ag_pipelining: bool = True,
     cp_headtail_stripes: int = 1,
     enable_fp8_linears: bool = True,
+    scatter_key_tile: int | None = None,
+    bwd_mxu_fp8: bool = True,
+    aligned_split_bwd: bool | None = None,
+    enable_max_async_overlap: bool = True,
+    enable_pipeline_host_transfers: bool = True,
 ) -> TpuGraphTrainer.Config:
   """Applies Scan + EP + FP8 experts + P4 sys stack + zero-remat Absorbed SparseMLA CP."""
   assert config.model is not None
+  eff_aligned_split = (
+      (index_share_block_size == 1)
+      if aligned_split_bwd is None
+      else aligned_split_bwd
+  )
   _scan_dense_then_moe_layers(config)
   _with_fp8_experts(
       config,
@@ -1955,7 +1969,7 @@ def _with_v32_absorbed_ep_scan_fp8_stack(
       optimizer_compile="eager",
       dual_sc_pin_ops=("ag",),
       dual_sc_offload_small_ep_rs=False,
-      disable_pipeline_memory_host_transfers=True,
+      disable_pipeline_memory_host_transfers=not enable_pipeline_host_transfers,
       enable_ici_ag_pipelining=enable_ici_ag_pipelining,
   )
   config = _enable_v32_absorbed_cp(
@@ -1966,9 +1980,21 @@ def _with_v32_absorbed_ep_scan_fp8_stack(
       save_output_fp8=save_output_fp8,
       sparse_mla_qb=sparse_mla_qb,
       cp_headtail_stripes=cp_headtail_stripes,
+      scatter_key_tile=scatter_key_tile,
+      bwd_mxu_fp8=bwd_mxu_fp8,
+      aligned_split_bwd=eff_aligned_split,
   )
   if enable_fp8_linears:
     _with_v32_rowwise_fp8_linears(config, absorbed=True)
+  if enable_max_async_overlap:
+    config.compile.max_async_overlap = True
+  if enable_pipeline_host_transfers:
+    config.libtpu_init_flags = tpu_flags.merge_flags(
+        config.libtpu_init_flags,
+        {"xla_tpu_pipeline_memory_host_transfers": True},
+    )
+  if ep_degree == 16 and cp_degree == 8:
+    config.parallelism.tpu_topo_mesh_shape = (32, 16)
   return config
 
 
@@ -2169,8 +2195,9 @@ def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_fp8() -> (
   )
   _scale_to_tpu7x_slice(config, num_ranks=512, cp_degree=8)
   # 128K Exact carries 14.5 GiB of topk_indices host offload + larger runtime
-  # staging buffers; ICI_AG_PIPELINING prefetch hits runtime OOM on step 1,
-  # while disabling it keeps peak HBM at 76.78 GiB (79.98%) on 4x8x8.
+  # staging buffers; keep ICI_AG_PIPELINING, MAO, and pipelined host transfers
+  # disabled to preserve HBM headroom (94.01 GiB / 97.9% with MAO+hostpipe on
+  # 4x8x8 vs ~76.8 GiB conservative).
   return _with_v32_absorbed_ep_scan_fp8_stack(
       config,
       ep_degree=16,
@@ -2182,6 +2209,8 @@ def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_fp8() -> (
       save_output_fp8=True,
       enable_ici_ag_pipelining=False,
       cp_headtail_stripes=8,
+      enable_max_async_overlap=False,
+      enable_pipeline_host_transfers=False,
   )
 
 
@@ -2199,6 +2228,8 @@ def _with_v32_absorbed_ep_scan_bf16_stack(
     cp_headtail_stripes: int = 1,
     enable_kl: bool = True,
     save_output_bf16: bool = True,
+    scatter_key_tile: int | None = None,
+    bwd_mxu_fp8: bool = False,
     aligned_split_bwd: bool | None = None,
 ) -> TpuGraphTrainer.Config:
   """Pure BF16+FP32 Scan+EP+CP Absorbed SparseMLA stack (zero FP8 anywhere).
@@ -2233,6 +2264,8 @@ def _with_v32_absorbed_ep_scan_bf16_stack(
       save_output_fp8=False,
       save_output_bf16=save_output_bf16,
       cp_headtail_stripes=cp_headtail_stripes,
+      scatter_key_tile=scatter_key_tile,
+      bwd_mxu_fp8=bwd_mxu_fp8,
       aligned_split_bwd=eff_aligned_split,
   )
   if num_ranks == 512 and cp_degree == 8 and ep_degree == 16:

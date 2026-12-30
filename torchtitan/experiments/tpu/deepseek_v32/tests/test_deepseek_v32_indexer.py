@@ -807,30 +807,40 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         ("layer_input", ATTENTION_INNER_ATTENTION),
     )
     # Long-context 32K/128K Scan EP FP8 + P4 sys + zero-remat Absorbed SparseMLA recipes.
-    for fn, exp_ep, exp_cp, exp_bs, exp_fsdp_groups, exp_offload, exp_ici_ag, exp_stripes in (
+    for (
+        fn,
+        exp_ep,
+        exp_cp,
+        exp_bs,
+        exp_fsdp_groups,
+        exp_offload,
+        exp_ici_ag,
+        exp_stripes,
+        exp_mao_hostpipe,
+    ) in (
         (
             config_registry.deepseek_v32_671b_proxy_scan_ep4_32k_cp4_bshare4_fp8,
-            4, 4, 4, (4,), ("layer_input", ATTENTION_INNER_ATTENTION), True, 1,
+            4, 4, 4, (4,), ("layer_input", ATTENTION_INNER_ATTENTION), True, 1, True,
         ),
         (
             config_registry.deepseek_v32_671b_proxy_scan_ep4_32k_cp4_absorbed_fp8,
-            4, 4, 1, (4,), ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK), True, 4,
+            4, 4, 1, (4,), ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK), True, 4, True,
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_fp8,
-            16, 8, 4, (32,), ("layer_input", ATTENTION_INNER_ATTENTION), True, 1,
+            16, 8, 4, (32,), ("layer_input", ATTENTION_INNER_ATTENTION), True, 1, True,
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_absorbed_fp8,
-            16, 8, 1, (32,), ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK), True, 8,
+            16, 8, 1, (32,), ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK), True, 8, True,
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_bshare8_fp8,
-            16, 8, 8, (32,), ("layer_input", ATTENTION_INNER_ATTENTION), True, 1,
+            16, 8, 8, (32,), ("layer_input", ATTENTION_INNER_ATTENTION), True, 1, True,
         ),
         (
             config_registry.deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_fp8,
-            16, 8, 1, (32,), ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK), False, 8,
+            16, 8, 1, (32,), ("layer_input", ATTENTION_INNER_ATTENTION, ATTENTION_INDEXER_MASK), False, 8, False,
         ),
     ):
       with self.subTest(recipe=fn.__name__):
@@ -839,7 +849,15 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         self.assertEqual(attn.sparse_attention, "absorbed")
         self.assertEqual(attn.index_share_block_size, exp_bs)
         self.assertTrue(attn.save_output_fp8)
+        self.assertFalse(attn.save_output_bf16)
+        self.assertTrue(attn.bwd_mxu_fp8)
+        self.assertEqual(attn.aligned_split_bwd, exp_bs == 1)
+        self.assertIsNone(attn.scatter_key_tile)
         self.assertFalse(attn.fused_output_quant)
+        self.assertEqual(
+            cfg.parallelism.tpu_topo_mesh_shape,
+            (32, 16) if (exp_ep == 16 and exp_cp == 8) else None,
+        )
         self.assertTrue(cfg.compile.use_scan_layers)
         self.assertEqual(cfg.compile.memory_policy, "tpu_selective_and_offload")
         self.assertEqual(
@@ -867,9 +885,10 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
           self.assertEqual(cfg.libtpu_init_flags["xla_tpu_enable_ici_ag_pipelining"], "true")
         else:
           self.assertNotIn("xla_tpu_enable_ici_ag_pipelining", cfg.libtpu_init_flags)
+        self.assertEqual(cfg.compile.max_async_overlap, exp_mao_hostpipe)
         self.assertEqual(
             cfg.libtpu_init_flags["xla_tpu_pipeline_memory_host_transfers"],
-            "false",
+            "true" if exp_mao_hostpipe else "false",
         )
         self.assertEqual(
             cfg.libtpu_init_flags["xla_tpu_enable_latency_hiding_layer_scheduler"],
@@ -1873,14 +1892,16 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     from torchtitan.experiments.tpu.kernels import indexer_pallas  # pylint: disable=g-import-not-at-top
     from torchtitan.experiments.tpu.kernels import sparse_mla_pallas  # pylint: disable=g-import-not-at-top
 
-    # 1. FP8 recipes keep save_output_bf16 and aligned_split_bwd off by default.
-    for fn_name in (
-        "deepseek_v32_671b_proxy_scan_ep4_32k_cp4_bshare4_fp8",
-        "deepseek_v32_671b_proxy_scan_ep4_32k_cp4_absorbed_fp8",
+    # 1. FP8 recipes enable bwd_mxu_fp8 (and aligned_split_bwd on Exact) while keeping save_output_bf16 off.
+    for fn_name, expect_aligned in (
+        ("deepseek_v32_671b_proxy_scan_ep4_32k_cp4_bshare4_fp8", False),
+        ("deepseek_v32_671b_proxy_scan_ep4_32k_cp4_absorbed_fp8", True),
     ):
       attn_cfg = getattr(config_registry, fn_name)().model.layers[0].attention
       self.assertFalse(attn_cfg.save_output_bf16, fn_name)
-      self.assertFalse(attn_cfg.aligned_split_bwd, fn_name)
+      self.assertTrue(attn_cfg.bwd_mxu_fp8, fn_name)
+      self.assertEqual(attn_cfg.aligned_split_bwd, expect_aligned, fn_name)
+      self.assertIsNone(attn_cfg.scatter_key_tile, fn_name)
 
     # 2. Upgraded Pure-BF16 32K/128K recipes wire save_output_bf16=True,
     #    aligned_split_bwd=(index_share_block_size==1), (32,16) mesh on 512 ranks,
@@ -1901,6 +1922,8 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
         attn_cfg = r_cfg.model.layers[0].attention
         self.assertTrue(attn_cfg.save_output_bf16)
         self.assertFalse(attn_cfg.save_output_fp8)
+        self.assertFalse(attn_cfg.bwd_mxu_fp8)
+        self.assertIsNone(attn_cfg.scatter_key_tile)
         self.assertEqual(attn_cfg.aligned_split_bwd, expect_aligned)
         self.assertEqual(
             r_cfg.compile.dual_sc_collectives.pin_ops,
@@ -1941,6 +1964,17 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
       dataclasses.replace(
           abs_cfg, index_share_block_size=4, aligned_split_bwd=True
       ).build()
+    with self.assertRaisesRegex(ValueError, "scatter_key_tile requires"):
+      dataclasses.replace(
+          self.attention_config, sparse_attention="reference", scatter_key_tile=1024
+      ).build()
+    for bad_tile in (0, -128, 100):
+      with self.assertRaisesRegex(ValueError, "positive multiple of 128"):
+        dataclasses.replace(abs_cfg, scatter_key_tile=bad_tile).build()
+    with self.assertRaisesRegex(ValueError, "bwd_mxu_fp8=True requires"):
+      dataclasses.replace(
+          self.attention_config, sparse_attention="mla", bwd_mxu_fp8=True
+      ).build()
 
     # 4. Forwarding through remat and zero-remat Pallas entry points.
     seq_len = 32
@@ -1975,6 +2009,8 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
             ),
             save_output_fp8=save_fp8,
             save_output_bf16=save_bf16,
+            scatter_key_tile=1024,
+            bwd_mxu_fp8=True,
             aligned_split_bwd=has_aligned,
         )
         mod = _build(cfg)
@@ -2007,6 +2043,8 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
 
         if save_fp8 or save_bf16:
           self.assertIs(captured.get("save_bf16"), save_bf16)
+        self.assertEqual(captured.get("scatter_key_tile"), 1024)
+        self.assertIs(captured.get("bwd_mxu_fp8"), True)
         if has_aligned:
           self.assertIs(captured.get("aligned_split_bwd"), True)
         else:

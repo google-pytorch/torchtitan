@@ -52,6 +52,21 @@ _LOG2E = math.log2(math.e)
 LANES = fwd_kernel.LANES
 _NUM_SCALAR_PREFETCH = 2
 DEFAULT_BWD_US_PER_SEG = 55.0
+_F8_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)  # 448.0
+_F8_MIN_SCALE = 1e-30  # Safely above TPU subnormal flush (~1.175e-38)
+_F8_P_SCALE = 256.0
+_F8_P_INV_SCALE = 1.0 / 256.0
+
+
+def _q_fp8_e4m3_scalar(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+  """Per-tile scalar absmax FP8 e4m3fn quantization in VMEM."""
+  xf = x.astype(jnp.float32)
+  amax = jnp.max(jnp.abs(xf))
+  sc = jnp.maximum(
+      amax * jnp.float32(1.0 / _F8_E4M3_MAX), jnp.float32(_F8_MIN_SCALE)
+  )
+  inv_sc = jnp.float32(1.0) / sc
+  return (xf * inv_sc).astype(jnp.float8_e4m3fn), sc
 
 
 def _require(cond: bool, msg: str) -> None:
@@ -372,6 +387,7 @@ def _bwd_staged_kernel(
     qsplit: bool,
     aligned_split: bool = False,
     use_unpack_elem: bool = False,
+    bwd_mxu_fp8: bool = False,
     dqpe_vmem_ref: Any = None,
 ) -> None:
   """Computes streaming SparseMLA backward `dQ` and partial `dL` rows."""
@@ -419,6 +435,16 @@ def _bwd_staged_kernel(
   else:
     q_lo_r = q_hi = do_lo = do_hi = None
 
+  if bwd_mxu_fp8:
+    q_nope_for_f8 = (
+        qc_bf16 if qsplit else (qf if d_rope == 0 else qf[:, :d_nope])
+    )
+    assert q_nope_for_f8 is not None
+    q_c_f8, s_q_c = _q_fp8_e4m3_scalar(q_nope_for_f8)
+    do_f8, s_do = _q_fp8_e4m3_scalar(do)
+  else:
+    q_c_f8 = s_q_c = do_f8 = s_do = None
+
   for j in range(subt):
     if subt == 1:
       rows_tile = rows_vmem_ref[...]
@@ -457,7 +483,44 @@ def _bwd_staged_kernel(
         fwd_kernel.add_bias(z * sm_scale_log2, bias, heads) - lse_log2
     )
 
-    if aligned_split:
+    if bwd_mxu_fp8:
+      assert (
+          q_c_f8 is not None
+          and s_q_c is not None
+          and do_f8 is not None
+          and s_do is not None
+      )
+      if aligned_split:
+        assert c_lo is not None and c_hi is not None and lo_lr is not None
+        lat_nope = jnp.concatenate([c_lo, c_hi], axis=1)
+        lat_rope = lo_lr[:, hn : hn + d_rope]
+      assert lat_nope is not None
+      c_f8, s_c = _q_fp8_e4m3_scalar(lat_nope)
+      dp = fwd_kernel.dot_nt(do_f8, c_f8) * (s_do * s_c)
+      ds = p * (dp - delta)
+      if sm_scale != 1.0:
+        ds = ds * jnp.float32(sm_scale)
+      p_f8 = (p * jnp.float32(_F8_P_SCALE)).astype(jnp.float8_e4m3fn)
+      inv_f8 = jnp.float32(_F8_P_INV_SCALE)
+      ds_f8, s_ds = _q_fp8_e4m3_scalar(ds)
+      dq_nope_inc = fwd_kernel.dot_nn(ds_f8, c_f8) * (s_ds * s_c)
+      dl_nope = (
+          _dot_tn(ds_f8, q_c_f8) * (s_ds * s_q_c)
+          + _dot_tn(p_f8, do_f8) * (s_do * inv_f8)
+      )
+      if d_rope > 0:
+        assert lat_rope is not None
+        dsb = ds.astype(jnp.bfloat16)
+        dq_rope_inc = fwd_kernel.dot_nn(dsb, lat_rope)
+        dq_acc = dq_acc + jnp.concatenate([dq_nope_inc, dq_rope_inc], axis=1)
+        qpe_for_dl = qpe_bf16 if qsplit else qf[:, d_nope:]
+        assert qpe_for_dl is not None
+        dl_rope = _dot_tn(dsb, qpe_for_dl)
+        parts = [dl_nope, dl_rope]
+      else:
+        dq_acc = dq_acc + dq_nope_inc
+        parts = [dl_nope]
+    elif aligned_split:
       assert (
           q_lo_r is not None
           and q_hi is not None
@@ -550,6 +613,7 @@ def bwd_staged(
     dep: jax.Array | None = None,
     pass_staged: bool = False,
     aligned_split: bool = False,
+    bwd_mxu_fp8: bool = False,
     vmem_limit_bytes: int | None = None,
     cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
@@ -718,6 +782,7 @@ def bwd_staged(
       qsplit=split,
       aligned_split=aligned_split,
       use_unpack_elem=not interpret,
+      bwd_mxu_fp8=bwd_mxu_fp8,
   )
   n_x = len(extra)
   n_p = 1 if pass_staged else 0
@@ -751,7 +816,9 @@ def bwd_staged(
           disable_bounds_checks=not debug_checks,
       ),
       interpret=interpret,
-      name="sparse_mla_bwd_staged" + ("_aligned" if aligned_split else ""),
+      name="sparse_mla_bwd_staged"
+      + ("_aligned" if aligned_split else "")
+      + ("_fp8" if bwd_mxu_fp8 else ""),
       cost_estimate=eff_cost,
   )(
       meta.num_seg.reshape(1),
@@ -809,6 +876,7 @@ def _bwd_staged_joint_kl_kernel(
     has_q_rope_cs: bool = False,
     aligned_split: bool = False,
     use_unpack_elem: bool = False,
+    bwd_mxu_fp8: bool = False,
 ) -> None:
   """Fuses SparseMLA backward and optional Sparse-K KL backward in one TC pass.
 
@@ -903,6 +971,11 @@ def _bwd_staged_joint_kl_kernel(
   else:
     q_all = jnp.concatenate([qc_bf16, qpe_bf16], axis=1)
     q_lo_r = q_hi = do_lo = do_hi = None
+  if bwd_mxu_fp8:
+    q_c_f8, s_q_c = _q_fp8_e4m3_scalar(qc_bf16)
+    do_f8, s_do = _q_fp8_e4m3_scalar(do)
+  else:
+    q_c_f8 = s_q_c = do_f8 = s_do = None
   lse_log2 = safe_lse(lse_vmem_ref[0]) * jnp.float32(_LOG2E)
   delta = delta_vmem_ref[0]
 
@@ -978,7 +1051,38 @@ def _bwd_staged_joint_kl_kernel(
         fwd_kernel.add_bias(z * sm_scale_log2, bias, heads) - lse_log2
     )
 
-    if aligned_split:
+    if bwd_mxu_fp8:
+      assert (
+          q_c_f8 is not None
+          and s_q_c is not None
+          and do_f8 is not None
+          and s_do is not None
+      )
+      if aligned_split:
+        assert c_lo is not None and c_hi is not None and lo_lr is not None
+        lat_nope = jnp.concatenate([c_lo, c_hi], axis=1)
+        lat_rope = lo_lr[:, hn : hn + d_rope]
+      assert lat_nope is not None and lat_rope is not None
+      c_f8, s_c = _q_fp8_e4m3_scalar(lat_nope)
+      dp = fwd_kernel.dot_nt(do_f8, c_f8) * (s_do * s_c)
+      ds = p * (dp - delta)
+      if sm_scale != 1.0:
+        ds = ds * jnp.float32(sm_scale)
+      p_f8 = (p * jnp.float32(_F8_P_SCALE)).astype(jnp.float8_e4m3fn)
+      inv_f8 = jnp.float32(_F8_P_INV_SCALE)
+      ds_f8, s_ds = _q_fp8_e4m3_scalar(ds)
+      dsb = ds.astype(jnp.bfloat16)
+      if return_o:
+        o_acc = o_acc + fwd_kernel.dot_nn(p_f8, c_f8) * (s_c * inv_f8)
+      dq_nope_inc = fwd_kernel.dot_nn(ds_f8, c_f8) * (s_ds * s_c)
+      dq_rope_inc = fwd_kernel.dot_nn(dsb, lat_rope)
+      dq_acc = dq_acc + jnp.concatenate([dq_nope_inc, dq_rope_inc], axis=1)
+      dl_nope = (
+          _dot_tn(ds_f8, q_c_f8) * (s_ds * s_q_c)
+          + _dot_tn(p_f8, do_f8) * (s_do * inv_f8)
+      )
+      dl_rope = _dot_tn(dsb, qpe_bf16)
+    elif aligned_split:
       assert (
           q_lo_r is not None
           and q_hi is not None
@@ -1151,6 +1255,7 @@ def bwd_staged_joint_kl(
     local_do: bool = False,
     q_rope_cs_blk: jax.Array | None = None,
     aligned_split: bool = False,
+    bwd_mxu_fp8: bool = False,
     vmem_limit_bytes: int | None = None,
     cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
@@ -1334,6 +1439,7 @@ def bwd_staged_joint_kl(
       has_q_rope_cs=has_q_rope_cs,
       aligned_split=aligned_split,
       use_unpack_elem=not interpret,
+      bwd_mxu_fp8=bwd_mxu_fp8,
   )
 
   def _kern(*refs: Any) -> None:
@@ -1369,7 +1475,8 @@ def bwd_staged_joint_kl(
           if with_kl
           else "sparse_mla_bwd_staged_nokl"
       )
-      + ("_aligned" if aligned_split else ""),
+      + ("_aligned" if aligned_split else "")
+      + ("_fp8" if bwd_mxu_fp8 else ""),
       cost_estimate=eff_cost,
   )(*call_args, *extra)
   dq_pair = (outs[0], outs[1])
@@ -1412,6 +1519,7 @@ def _bwd_staged_block_shared_joint_kl_kernel(
     with_kl: bool = True,
     return_o: bool = False,
     has_q_rope_cs: bool = False,
+    bwd_mxu_fp8: bool = False,
 ) -> None:
   """Two-pass in-VMEM Block-Shared SparseMLA + optional per-token KL backward."""
   it = iter(refs)
@@ -1469,6 +1577,11 @@ def _bwd_staged_block_shared_joint_kl_kernel(
     qpe_bf16 = qpe_vmem_ref[0].astype(jnp.bfloat16)
   q_all = jnp.concatenate([qc_bf16, qpe_bf16], axis=1)
   do = do_vmem_ref[0]
+  if bwd_mxu_fp8:
+    q_c_f8, s_q_c = _q_fp8_e4m3_scalar(qc_bf16)
+    do_f8, s_do = _q_fp8_e4m3_scalar(do)
+  else:
+    q_c_f8 = s_q_c = do_f8 = s_do = None
   lse_log2 = safe_lse(lse_vmem_ref[0]) * jnp.float32(_LOG2E)
   delta = delta_vmem_ref[0]
   if with_kl:
@@ -1523,19 +1636,51 @@ def _bwd_staged_block_shared_joint_kl_kernel(
         fwd_kernel.add_bias(z * sm_scale_log2, bias, heads) - lse_log2
     )
 
-    dp = fwd_kernel.dot_nt(do, lat_nope)
-    ds = p * (dp - delta)
-    if sm_scale != 1.0:
-      ds = ds * jnp.float32(sm_scale)
-    dsb = ds.astype(jnp.bfloat16)
-    pb = p.astype(jnp.bfloat16)
-    if return_o:
-      assert o_scratch is not None
-      o_scratch[...] = o_scratch[...] + fwd_kernel.dot_nn(pb, lat_nope)
-    dq_scratch[...] = dq_scratch[...] + fwd_kernel.dot_nn(dsb, lat_all)
-    dl_q = _dot_tn(dsb, q_all)
-    dl_nope = dl_q[:, :d_nope] + _dot_tn(pb, do)
-    dl_rope = dl_q[:, d_nope:d_tot]
+    if bwd_mxu_fp8:
+      assert (
+          q_c_f8 is not None
+          and s_q_c is not None
+          and do_f8 is not None
+          and s_do is not None
+      )
+      c_f8, s_c = _q_fp8_e4m3_scalar(lat_nope)
+      dp = fwd_kernel.dot_nt(do_f8, c_f8) * (s_do * s_c)
+      ds = p * (dp - delta)
+      if sm_scale != 1.0:
+        ds = ds * jnp.float32(sm_scale)
+      p_f8 = (p * jnp.float32(_F8_P_SCALE)).astype(jnp.float8_e4m3fn)
+      inv_f8 = jnp.float32(_F8_P_INV_SCALE)
+      ds_f8, s_ds = _q_fp8_e4m3_scalar(ds)
+      dsb = ds.astype(jnp.bfloat16)
+      if return_o:
+        assert o_scratch is not None
+        o_scratch[...] = o_scratch[...] + fwd_kernel.dot_nn(p_f8, c_f8) * (
+            s_c * inv_f8
+        )
+      dq_nope_inc = fwd_kernel.dot_nn(ds_f8, c_f8) * (s_ds * s_c)
+      dq_rope_inc = fwd_kernel.dot_nn(dsb, lat_rope)
+      dq_scratch[...] = dq_scratch[...] + jnp.concatenate(
+          [dq_nope_inc, dq_rope_inc], axis=1
+      )
+      dl_nope = (
+          _dot_tn(ds_f8, q_c_f8) * (s_ds * s_q_c)
+          + _dot_tn(p_f8, do_f8) * (s_do * inv_f8)
+      )
+      dl_rope = _dot_tn(dsb, qpe_bf16)
+    else:
+      dp = fwd_kernel.dot_nt(do, lat_nope)
+      ds = p * (dp - delta)
+      if sm_scale != 1.0:
+        ds = ds * jnp.float32(sm_scale)
+      dsb = ds.astype(jnp.bfloat16)
+      pb = p.astype(jnp.bfloat16)
+      if return_o:
+        assert o_scratch is not None
+        o_scratch[...] = o_scratch[...] + fwd_kernel.dot_nn(pb, lat_nope)
+      dq_scratch[...] = dq_scratch[...] + fwd_kernel.dot_nn(dsb, lat_all)
+      dl_q = _dot_tn(dsb, q_all)
+      dl_nope = dl_q[:, :d_nope] + _dot_tn(pb, do)
+      dl_rope = dl_q[:, d_nope:d_tot]
     parts = [dl_nope, dl_rope]
     if dlw > d_tot:
       parts.append(jnp.zeros((sub, dlw - d_tot), jnp.float32))
@@ -1748,6 +1893,7 @@ def bwd_staged_block_shared_joint_kl(
     return_o: bool = False,
     local_do: bool = False,
     q_rope_cs_blk: jax.Array | None = None,
+    bwd_mxu_fp8: bool = False,
     vmem_limit_bytes: int | None = None,
     cost_estimate: pl.CostEstimate | None = None,
     debug_checks: bool = False,
@@ -1937,6 +2083,7 @@ def bwd_staged_block_shared_joint_kl(
       with_kl=with_kl,
       return_o=return_o,
       has_q_rope_cs=has_q_rope_cs,
+      bwd_mxu_fp8=bwd_mxu_fp8,
   )
 
   def _kern(*refs: Any) -> None:
@@ -1971,7 +2118,8 @@ def bwd_staged_block_shared_joint_kl(
           "sparse_mla_bwd_staged_block_shared_joint_kl"
           if with_kl
           else "sparse_mla_bwd_staged_block_shared_nokl"
-      ),
+      )
+      + ("_fp8" if bwd_mxu_fp8 else ""),
       cost_estimate=eff_cost,
   )(*call_args, *extra)
   dq_pair = (outs[0], outs[1])
@@ -2627,6 +2775,7 @@ def sparse_mla_bwd_single(
     use_sc_compact: bool = False,
     use_sparse_core: bool | None = None,
     aligned_split_bwd: bool = False,
+    bwd_mxu_fp8: bool = False,
     vmem_limit_bytes: int | None = None,
     meta: fwd_kernel.TrainingMeta | None = None,
     max_unique_keys: int | None = None,
@@ -2844,6 +2993,7 @@ def sparse_mla_bwd_single(
         dep=dq_tok,
         pass_staged=stage_slots,
         aligned_split=use_aligned_split,
+        bwd_mxu_fp8=bwd_mxu_fp8,
         vmem_limit_bytes=vmem_limit_bytes,
         debug_checks=debug_checks,
         interpret=interpret,

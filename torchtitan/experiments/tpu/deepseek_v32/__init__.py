@@ -69,6 +69,8 @@ def indexer_attention(
     sparse_mla_seg: int | None = None,
     cp_reduce_dtype: str = "float32",
     index_share_block_size: int = 1,
+    scatter_key_tile: int | None = None,
+    bwd_mxu_fp8: bool = False,
     aligned_split_bwd: bool = False,
 ) -> DeepSeekV32Attention.Config:
   """A V3 MLA config plus a lightning indexer (V3.2's attention).
@@ -134,6 +136,8 @@ def indexer_attention(
       sparse_mla_seg=sparse_mla_seg,
       cp_reduce_dtype=cp_reduce_dtype,
       index_share_block_size=index_share_block_size,
+      scatter_key_tile=scatter_key_tile,
+      bwd_mxu_fp8=bwd_mxu_fp8,
       aligned_split_bwd=aligned_split_bwd,
   )
 

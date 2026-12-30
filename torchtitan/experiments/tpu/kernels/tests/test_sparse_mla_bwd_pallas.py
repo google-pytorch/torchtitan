@@ -239,8 +239,26 @@ class SparseMlaBwdPallasTest(unittest.TestCase):
     self.assertEqual(smp._select_subt_bwd(8, 128, 512), 1)
     self.assertEqual(smp._select_subt_bwd(8, 128, 1024), 2)
 
+  def test_resolve_scatter_key_tile(self):
+    """Verifies default and opt-in scatter_key_tile resolution."""
+    self.assertEqual(
+        sparse_mla_pallas._resolve_scatter_key_tile(32768, True, None), 2048
+    )
+    self.assertEqual(
+        sparse_mla_pallas._resolve_scatter_key_tile(32768, True, 0), 2048
+    )
+    self.assertEqual(
+        sparse_mla_pallas._resolve_scatter_key_tile(32768, True, 1024), 1024
+    )
+    self.assertEqual(
+        sparse_mla_pallas._resolve_scatter_key_tile(512, True, 1024), 512
+    )
+    self.assertEqual(
+        sparse_mla_pallas._resolve_scatter_key_tile(64, False, 1024), 128
+    )
+
   def test_bwd_aligned_split_lossless(self):
-    """Exact aligned_split_bwd=True is lossless (<=7.5e-5 vs BF16 baseline)."""
+    """Exact aligned_split is lossless (<=7.5e-5 vs BF16), and bwd_mxu_fp8/scatter_tile match oracle."""
     rng = np.random.default_rng(91)
     t, s, h, d_nope, d_rope, k_top = 16, 64, 16, 128, 64, 16
     scale = (d_nope + d_rope) ** -0.5
@@ -264,6 +282,9 @@ class SparseMlaBwdPallasTest(unittest.TestCase):
         )
         topk = jnp.asarray(_make_causal_topk(rng, b, t, s, k_top))
 
+        _, _, dqn_r, dqr_r, dckv_r, dkr_r = _ref_bwd_4grads(
+            qn, qr, ckv, kr, topk, do, scale
+        )
         o_p, lse_p = sparse_mla_pallas.sparse_mla_absorbed_fwd_jax(
             qn, qr, ckv, kr, topk, scale=scale, qb=4, seg=128,
             use_sparse_core=False, interpret=True,
@@ -275,7 +296,7 @@ class SparseMlaBwdPallasTest(unittest.TestCase):
         aligned = sparse_mla_pallas.sparse_mla_absorbed_bwd_jax(
             qn, qr, ckv, kr, topk, o_p, lse_p, do, scale=scale, qb=4, seg=128,
             use_sparse_core=False, interpret=True,
-            aligned_split_bwd=True,
+            aligned_split_bwd=True, scatter_key_tile=1024,
         )
         for name, got, ref in zip(
             ("dq_nope", "dq_rope", "dc_kv", "dk_rope"), aligned, base, strict=True
@@ -286,6 +307,40 @@ class SparseMlaBwdPallasTest(unittest.TestCase):
           self.assertLessEqual(
               rel_l2, 7.5e-5, f"aligned_split {name} drift rel_l2={rel_l2:.4e}"
           )
+
+        for aligned_flag in (False, True):
+          fp8 = sparse_mla_pallas.sparse_mla_absorbed_bwd_jax(
+              qn, qr, ckv, kr, topk, o_p, lse_p, do, scale=scale, qb=4, seg=128,
+              use_sparse_core=False, interpret=True,
+              bwd_mxu_fp8=True, aligned_split_bwd=aligned_flag,
+              scatter_key_tile=1024,
+          )
+          for name, got, ref in zip(
+              ("dq_nope", "dq_rope", "dc_kv", "dk_rope"),
+              fp8,
+              (dqn_r, dqr_r, dckv_r, dkr_r),
+              strict=True,
+          ):
+            g = np.asarray(got, dtype=np.float32)
+            r = np.asarray(ref, dtype=np.float32)
+            self.assertTrue(np.all(np.isfinite(g)), f"non-finite {name}")
+            rel_l2 = float(
+                np.linalg.norm(g - r) / max(float(np.linalg.norm(r)), 1e-6)
+            )
+            self.assertLess(
+                rel_l2,
+                8.0e-2,
+                f"bwd_mxu_fp8 aligned={aligned_flag} {name} rel_l2={rel_l2:.4e}",
+            )
+            cos = float(
+                np.dot(g.ravel(), r.ravel())
+                / max(float(np.linalg.norm(g) * np.linalg.norm(r)), 1e-12)
+            )
+            self.assertGreater(
+                cos,
+                0.995,
+                f"bwd_mxu_fp8 aligned={aligned_flag} {name} cos={cos:.6f}",
+            )
 
 
 if __name__ == "__main__":

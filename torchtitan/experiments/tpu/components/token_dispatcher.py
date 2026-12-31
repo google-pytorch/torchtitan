@@ -3596,6 +3596,49 @@ class TpuRoutedExperts(RoutedExperts):
       )
     return partial_GD, metadata
 
+  def _roe_bf16_fused_combine(
+      self,
+      routed_input_RD: torch.Tensor,
+      metadata: Any,
+      experts_params: dict[str, torch.Tensor] | None = None,
+  ) -> Any | None:
+    """Returns the fused-combine metadata, or None if it does not apply.
+
+    That is the ``RoeFusedCombine`` of ``roe_bf16_fused_bwd_gather``. With it,
+    the experts return the combined ``[G, D]`` partial (BF16 fused backward
+    gather), so the caller skips the unsort-reduce combine.
+    """
+    if not (
+        self.roe_bf16_fused_bwd_gather
+        and isinstance(metadata, TpuRoEDispatchMetadata)
+        and getattr(self.inner_experts, "use_gmm_v2", False)
+        and self.scale_before_down_proj
+        and metadata.tokens_3d
+        and metadata.overflow is None
+        and metadata.num_global_tokens > 0
+        and hasattr(self.inner_experts, "expert_hidden_dim")
+        and self._supports_fused_bwd_gather_or_warn(
+            routed_input_RD.shape[0],
+            self.inner_experts.expert_hidden_dim(experts_params),
+            routed_input_RD.shape[1],
+        )
+    ):
+      return None
+    from torchtitan.experiments.tpu.components.grouped_experts import (
+        RoeFusedCombine,
+    )
+
+    return RoeFusedCombine(
+        token_indices=metadata.token_indices_experts_sorted_N,
+        start_count=metadata.start_count_2,
+        sorted_tokens=metadata.tokens,
+        num_out_tokens=metadata.num_global_tokens,
+        src_rows=metadata.src_rows,
+        blocks=metadata.blocks,
+        reduce_block_size=metadata.reduce_block_size,
+        top_k=self.token_dispatcher.top_k,
+    )
+
   def ep_gather_experts_reduce_stage(
       self,
       x_all_GD: torch.Tensor,
@@ -3624,35 +3667,9 @@ class TpuRoutedExperts(RoutedExperts):
     )
     if metadata_out is not None:
       metadata_out.append(metadata)
-    bf16_combine = None
-    if (
-        self.roe_bf16_fused_bwd_gather
-        and getattr(self.inner_experts, "use_gmm_v2", False)
-        and self.scale_before_down_proj
-        and metadata.tokens_3d
-        and metadata.overflow is None
-        and metadata.num_global_tokens > 0
-        and hasattr(self.inner_experts, "expert_hidden_dim")
-        and self._supports_fused_bwd_gather_or_warn(
-            routed_input_RD.shape[0],
-            self.inner_experts.expert_hidden_dim(experts_params),
-            routed_input_RD.shape[1],
-        )
-    ):
-      from torchtitan.experiments.tpu.components.grouped_experts import (
-          RoeFusedCombine,
-      )
-
-      bf16_combine = RoeFusedCombine(
-          token_indices=metadata.token_indices_experts_sorted_N,
-          start_count=metadata.start_count_2,
-          sorted_tokens=metadata.tokens,
-          num_out_tokens=metadata.num_global_tokens,
-          src_rows=metadata.src_rows,
-          blocks=metadata.blocks,
-          reduce_block_size=metadata.reduce_block_size,
-          top_k=self.token_dispatcher.top_k,
-      )
+    bf16_combine = self._roe_bf16_fused_combine(
+        routed_input_RD, metadata, experts_params
+    )
     routed_output_RD = self.ep_experts_stage(
         routed_input_RD,
         num_tokens_per_expert_e,
@@ -3784,6 +3801,18 @@ class TpuRoutedExperts(RoutedExperts):
       ):
         expert_kwargs["lhs_q_RD"] = metadata.lhs_q_RD
         expert_kwargs["lhs_scale_R"] = metadata.lhs_scale_R
+      bf16_combine = self._roe_bf16_fused_combine(routed_input_RD, metadata)
+      if bf16_combine is not None:
+        partial_GD = self.inner_experts(
+            routed_input_RD,
+            num_tokens_per_expert_e,
+            bf16_combine=bf16_combine,
+            **expert_kwargs,
+        )
+        # Tagged like `TpuAllToAllTokenDispatcher.combine`, which this skips.
+        with annotate({"EP": "combine"}):
+          out_TD = self.token_dispatcher.combine_roe_rs(partial_GD, x_TD)
+        return out_TD, metadata
       routed_output_RD = self.inner_experts(
           routed_input_RD, num_tokens_per_expert_e, **expert_kwargs
       )

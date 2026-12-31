@@ -429,6 +429,90 @@ class CPShardTest(parameterized.TestCase):
     )
 
 
+  def test_mtp_decoder_preprocess_inputs_delegates_to_cp_shard(self):
+    """MTPDecoder.preprocess_inputs uses KVAllGatherCPInnerAttention.cp_shard."""
+    from torchtitan.models.deepseek_v3.mtp import MTPDecoder  # pylint: disable=g-import-not-at-top
+
+    cp, bsz, seq_len = 4, 2, 64
+    tokens = torch.arange(bsz * seq_len, dtype=torch.int64)
+    labels = tokens + 1000
+    positions = torch.cat([
+        torch.arange(seq_len, dtype=torch.int64),
+        torch.arange(seq_len, dtype=torch.int64),
+    ])
+
+    expected_reord = cp_attention.reorder_sequence(
+        tokens.reshape(bsz, seq_len),
+        cp_size=cp,
+        seq_dim=1,
+        to_contiguous=False,
+    )
+    expected_rank2 = expected_reord.reshape(bsz, cp, seq_len // cp)[:, 2, :].reshape(-1)
+
+    cp_mesh = SimpleNamespace(
+        device_type="cpu", get_local_rank=lambda: 2, size=lambda dim=0: cp
+    )
+    parallelism_context = SimpleNamespace(
+        cp_enabled=True,
+        get_mesh=lambda name: cp_mesh if name == "cp" else None,
+    )
+    parallelism = SimpleNamespace(
+        context_parallel_load_balancer="headtail",
+        context_parallel_ptrr_mask_key=None,
+    )
+
+    inner_cfg = KVAllGatherCPScaledDotProductInnerAttention.Config()
+    fake_decoder = SimpleNamespace(
+        mtp_layers=None,
+        config=SimpleNamespace(first_full_attention_backend=inner_cfg),
+    )
+    fake_decoder._cp_shard = (
+        lambda input_dict, *, input_shardings, parallelism_context, parallelism: (
+            MTPDecoder._cp_shard(
+                fake_decoder,
+                input_dict,
+                input_shardings=input_shardings,
+                parallelism_context=parallelism_context,
+                parallelism=parallelism,
+            )
+        )
+    )
+
+    def fake_prepare(input_dict, _shardings, _mesh, load_balancer, _ptrr):
+      self.assertIsNone(load_balancer)
+      for k in ("input", "labels", "positions"):
+        if k in input_dict and isinstance(input_dict[k], torch.Tensor):
+          input_dict[k] = torch.chunk(input_dict[k], cp, dim=0)[2]
+      return input_dict
+
+    with (
+        set_unflatten_seq_len(seq_len),
+        mock.patch.object(
+            cp_attention, "prepare_context_parallel_input", fake_prepare
+        ),
+        mock.patch(
+            "torchtitan.models.deepseek_v3.mtp.annotate_input_spmd_types",
+            side_effect=lambda _pc, b, _s: b,
+        ),
+    ):
+      out_tokens, out_labels, extra = MTPDecoder.preprocess_inputs(
+          fake_decoder,
+          {
+              "input": tokens.clone(),
+              "labels": labels.clone(),
+              "positions": positions.clone(),
+          },
+          parallelism_context=parallelism_context,
+          parallelism=parallelism,
+      )
+    self.assertEqual(out_tokens.tolist(), expected_rank2.tolist())
+    self.assertEqual(out_labels.tolist(), (expected_rank2 + 1000).tolist())
+    self.assertTrue(hasattr(extra["positions"], "_cp_full_segment_ids"))
+    self.assertEqual(
+        tuple(extra["positions"]._cp_full_segment_ids.shape), (bsz, seq_len)
+    )
+
+
 @unittest.skipUnless(dist.is_available(), "torch.distributed is unavailable")
 class CompiledCPCollectivesTest(parameterized.TestCase):
   """Traced CP attentions compile to one graph with one wait per collective.

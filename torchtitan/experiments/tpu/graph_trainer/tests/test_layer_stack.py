@@ -3107,6 +3107,203 @@ class TestPeriodicMoePipeline(unittest.TestCase):
                 prev_skip
             )
 
+    @patch("torchtitan.distributed.parallelism_context.device_type", "cpu")
+    def test_moe_pipeline_cp_headtail_segment_ids_parity(self):
+        """Under KVAllGather CP, 2-MB MoE pipeline splits local tokens and full segment_ids in interleaved order."""
+        from types import SimpleNamespace
+        from torchtitan.experiments.tpu.components.unflatten_shim import (
+            get_unflatten_seq_len,
+        )
+        from torchtitan.experiments.tpu.distributed.cp_attention import (
+            KVAllGatherCPInnerAttention,
+            UlyssesCPInnerAttention,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _prepare_moe_pipeline,
+            _run_moe_pipelined_layers,
+        )
+
+        class _FakeCPMesh:
+            def __init__(self, size: int):
+                self._group = SimpleNamespace(size=lambda: size)
+
+            def get_group(self):
+                return self._group
+
+        class _FakeKVAllGatherCP(KVAllGatherCPInnerAttention, nn.Module):
+            def __init__(self, cp: int):
+                nn.Module.__init__(self)
+                self._cp_rank_mesh = _FakeCPMesh(cp)
+
+        class _FakeUlyssesCP(UlyssesCPInnerAttention, nn.Module):
+            def __init__(self, cp: int):
+                nn.Module.__init__(self)
+                self._cp_rank_mesh = _FakeCPMesh(cp)
+
+        base_block_cls = self._make_generic_moe_block_cls()
+
+        class _DocSensitiveCPBlock(base_block_cls):
+            """Depends on per-sequence full segment_ids so any sequence mis-pairing changes output."""
+
+            def __init__(self, dim: int, cp: int):
+                super().__init__(dim)
+                self.inner_attention = _FakeKVAllGatherCP(cp)
+                self.cp = cp
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                attention_masks=None,
+                positions: torch.Tensor | None = None,
+                segment_ids: torch.Tensor | None = None,
+                *,
+                padding_mask: torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                del attention_masks
+                full_seq = get_unflatten_seq_len()
+                assert full_seq is not None
+                local_seq = full_seq // self.cp
+                bsz = x.shape[0] // local_seq
+                assert segment_ids is not None
+                seg_2d = segment_ids.reshape(bsz, full_seq).float()
+                pos_2d = positions.reshape(bsz, local_seq).float()
+                # Sequence-specific scale from each sequence's own full segment_ids + local positions.
+                seq_weight = (seg_2d.mean(dim=1, keepdim=True) + 0.1 * pos_2d).reshape(-1, 1)
+                h = x + self.attn_proj(x) * seq_weight
+                return h + self.moe(h, padding_mask_T=padding_mask)
+
+        torch.manual_seed(7)
+        dim, cp, bsz, full_seq = 8, 2, 4, 16
+        local_seq = full_seq // cp
+        tokens = bsz * local_seq
+        block = _DocSensitiveCPBlock(dim, cp=cp)
+        params = {k: v.detach().clone().requires_grad_(True) for k, v in block.named_parameters()}
+        x_ref = torch.randn(tokens, dim, requires_grad=True)
+        grad_out = torch.randn(tokens, dim)
+        positions = torch.arange(tokens, dtype=torch.int64)
+        # Distinct packed-document patterns per sequence (seqs 0,1,2,3 all differ).
+        seg_2d = torch.tensor(
+            [
+                [0] * 16,
+                [0] * 4 + [1] * 12,
+                [0] * 2 + [1] * 5 + [2] * 9,
+                [0] * 1 + [1] * 3 + [2] * 4 + [3] * 8,
+            ],
+            dtype=torch.int32,
+        )
+        seg_1d = seg_2d.reshape(-1)
+        pad_mask = torch.zeros(tokens, dtype=torch.bool)
+        pad_mask[local_seq - 1 :: local_seq] = True
+
+        for seg_name, seg_tensor in (("folded_1d", seg_1d), ("2d", seg_2d)):
+            params_ref = {k: v.detach().clone().requires_grad_(True) for k, v in params.items()}
+            x_r = x_ref.detach().clone().requires_grad_(True)
+            with set_unflatten_seq_len(full_seq):
+                y_ref = torch.func.functional_call(
+                    block, params_ref, (x_r, None, positions, seg_tensor), {"padding_mask": pad_mask}
+                )
+            (y_ref * grad_out).sum().backward()
+            ref_dx = x_r.grad.clone()
+            ref_grads = {k: v.grad.clone() for k, v in params_ref.items()}
+
+            for mode in (1, 3):
+                params_t = {k: v.detach().clone().requires_grad_(True) for k, v in params.items()}
+                x_t = x_ref.detach().clone().requires_grad_(True)
+                with set_unflatten_seq_len(full_seq):
+                    plan = _prepare_moe_pipeline(
+                        [block],
+                        x_t.detach(),
+                        (None, positions, seg_tensor),
+                        {"padding_mask": pad_mask},
+                        pipeline_mode=mode,
+                    )
+                    self.assertIsNotNone(plan, msg=f"{seg_name} mode={mode}")
+                    self.assertEqual(plan.cp_degree, cp)
+                    self.assertEqual(plan.seq_len, local_seq)
+                    self.assertEqual(plan.full_seq_len, full_seq)
+                    y_pipe = _run_moe_pipelined_layers(
+                        x_t,
+                        (None, positions, seg_tensor),
+                        [block],
+                        lambda _pos: params_t,
+                        plan,
+                        save_outputs=False,
+                        kwargs={"padding_mask": pad_mask},
+                    )
+                torch.testing.assert_close(
+                    y_pipe, y_ref.detach(), rtol=1e-5, atol=1e-5,
+                    msg=f"{seg_name} mode={mode}",
+                )
+                (y_pipe * grad_out).sum().backward()
+                torch.testing.assert_close(x_t.grad, ref_dx, rtol=1e-5, atol=1e-5)
+                for k in params_t:
+                    torch.testing.assert_close(
+                        params_t[k].grad, ref_grads[k], rtol=1e-5, atol=1e-5,
+                        msg=f"{seg_name} mode={mode} param={k}",
+                    )
+
+        # Also check cp=1 with legacy 2-D (bsz, seq_len) segment_ids.
+        blk_cp1 = _DocSensitiveCPBlock(dim, cp=1)
+        seg_cp1 = seg_2d[:, :local_seq].contiguous()
+        with set_unflatten_seq_len(local_seq):
+            plan_cp1 = _prepare_moe_pipeline(
+                [blk_cp1],
+                x_ref.detach(),
+                (None, positions, seg_cp1),
+                pipeline_mode=1,
+            )
+            self.assertIsNotNone(plan_cp1)
+            self.assertEqual(plan_cp1.arg_split_modes, ("keep", "local", "full_2d"))
+
+        # Odd/single local sequence (B=1) and Ulysses CP must gate off cleanly.
+        with set_unflatten_seq_len(full_seq):
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [block],
+                    torch.randn(local_seq, dim),
+                    (None, positions[:local_seq], seg_1d[:full_seq]),
+                    pipeline_mode=3,
+                )
+            )
+            ulysses_blk = base_block_cls(dim)
+            ulysses_blk.inner_attention = _FakeUlyssesCP(cp=2)
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [ulysses_blk], x_ref.detach(), (), pipeline_mode=3
+                )
+            )
+            # Under cp > 1, unrecognized per-token shapes (e.g. 2-D [B, local_seq])
+            # must fail closed instead of falling back to "keep".
+            unrecognized_local_2d = torch.zeros(bsz, local_seq, dtype=torch.int32)
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [block],
+                    x_ref.detach(),
+                    (None, positions, unrecognized_local_2d),
+                    pipeline_mode=3,
+                )
+            )
+            unrecognized_local_3d = torch.zeros(
+                bsz, local_seq, 4, dtype=torch.bfloat16
+            )
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [block],
+                    x_ref.detach(),
+                    (None, positions, unrecognized_local_3d),
+                    pipeline_mode=3,
+                )
+            )
+            small_non_seq = torch.zeros(1, 3, dtype=torch.float32)
+            self.assertIsNotNone(
+                _prepare_moe_pipeline(
+                    [block],
+                    x_ref.detach(),
+                    (None, positions, small_non_seq),
+                    pipeline_mode=3,
+                )
+            )
+
 
 class _Fp8Experts(nn.Module):
     """Opts in to pre-quantized gathers like FP8 `TpuGroupedExperts`."""
@@ -4709,6 +4906,366 @@ class TestScanEpDropStats(_ScanEpStatsTestMixin, unittest.TestCase):
         self.assertEqual(scn_ovf_m.tolist(), ref_ovf_m.tolist())
         self.assertEqual(loop_ovf_m.tolist(), ref_ovf_m.tolist())
         self.assertEqual(scn_recv_m.tolist(), ref_recv_m.tolist())
+
+    def test_moe_pipeline_cp_chunked_overflow_mode3_and_drop_stats(self):
+        """KVAllGather CP + capped chunked overflow works on mode 3 with exact stats and parity."""
+        from types import SimpleNamespace
+        from torchtitan.experiments.tpu.components.token_dispatcher import (
+            collect_ep_drop_stat_tensors,
+            collect_ep_load_stat_tensors,
+            collect_ep_overflow_stat_tensors,
+            collect_ep_received_stat_tensors,
+            configure_ep_drop_stats,
+            configure_ep_load_stats,
+        )
+        from torchtitan.experiments.tpu.components.unflatten_shim import (
+            get_unflatten_seq_len,
+        )
+        from torchtitan.experiments.tpu.distributed.cp_attention import (
+            KVAllGatherCPInnerAttention,
+        )
+        from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
+            _mangle,
+            _prepare_moe_pipeline,
+            StackedLayers,
+        )
+        from torchtitan.models.common.moe import _tokens_per_expert, MoE
+
+        dim, hidden_dim, num_experts, top_k = 8, 12, 4, 2
+        cp, bsz, full_seq = 2, 4, 16
+        local_seq = full_seq // cp
+        tokens = bsz * local_seq
+        make_routed = self._make_traceable_ep_components
+
+        class _FakeCPMesh:
+            def __init__(self, size: int):
+                self._group = SimpleNamespace(size=lambda: size)
+
+            def get_group(self):
+                return self._group
+
+        class _FakeKVAllGatherCP(KVAllGatherCPInnerAttention, nn.Module):
+            def __init__(self, cp_size: int):
+                nn.Module.__init__(self)
+                self._cp_rank_mesh = _FakeCPMesh(cp_size)
+
+        class _Router(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate = nn.Linear(dim, num_experts, bias=False)
+
+            def forward(
+                self,
+                x_TD,
+                _expert_bias_E=None,
+                *,
+                padding_mask_T=None,
+                **_kwargs,
+            ):
+                del _expert_bias_E
+                logits = self.gate(x_TD)
+                scores, ids = torch.topk(
+                    torch.softmax(logits, dim=-1), top_k, dim=-1
+                )
+                if padding_mask_T is not None:
+                    scores = scores * (~padding_mask_T).unsqueeze(-1)
+                counts = _tokens_per_expert(ids, num_experts)
+                return scores, ids, counts
+
+        class _ChunkedStockMoe(MoE):
+            def __init__(self, *, enable_chunked_tc: bool):
+                nn.Module.__init__(self)
+                self.router = _Router()
+                routed = make_routed(
+                    dim=dim,
+                    hidden_dim=hidden_dim,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    ep_transport="ring_of_experts",
+                    ep_capacity_factor=0.25,
+                    ep_overflow_mode="chunked",
+                )
+                if enable_chunked_tc:
+                    routed.inner_experts.overflow_tail_weights_from_params = (
+                        lambda params: (params["w1"], params["w1"], params["w2"])
+                    )
+                    orig_unsort = routed.token_dispatcher._roe_unsort_only
+
+                    def _checked_unsort(routed_output_RD, metadata, x_TD):
+                        assert metadata.overflow is not None
+                        assert metadata.overflow_weights is not None
+                        return orig_unsort(routed_output_RD, metadata, x_TD)
+
+                    routed.token_dispatcher._roe_unsort_only = _checked_unsort
+                self.routed_experts = routed
+                self.shared_experts = nn.Linear(dim, dim, bias=False)
+                self.expert_bias_E = None
+                self.load_balance_coeff = None
+                self.skip_padding_tokens = False
+                self.register_buffer(
+                    "tokens_per_expert_E",
+                    torch.zeros(num_experts, dtype=torch.float32),
+                )
+
+        class _CPChunkedBlock(nn.Module):
+            def __init__(self, *, enable_chunked_tc: bool):
+                super().__init__()
+                self.inner_attention = _FakeKVAllGatherCP(cp)
+                self.attn_proj = nn.Linear(dim, dim, bias=False)
+                self.moe = _ChunkedStockMoe(
+                    enable_chunked_tc=enable_chunked_tc
+                )
+                self.moe.eval()
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                attention_masks=None,
+                positions: torch.Tensor | None = None,
+                segment_ids: torch.Tensor | None = None,
+                *,
+                padding_mask: torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                del attention_masks
+                s_full = get_unflatten_seq_len()
+                assert s_full is not None
+                s_local = s_full // cp
+                b = x.shape[0] // s_local
+                assert positions is not None and segment_ids is not None
+                seg_2d = segment_ids.reshape(b, s_full).float()
+                pos_2d = positions.reshape(b, s_local).float()
+                seq_weight = (
+                    seg_2d.mean(dim=1, keepdim=True) + 0.1 * pos_2d
+                ).reshape(-1, 1)
+                h = x + self.attn_proj(x) * seq_weight
+                return h + self.moe(h, padding_mask_T=padding_mask)
+
+        class _CPMiniDecoder(nn.Module):
+            def __init__(self, layers_dict):
+                super().__init__()
+                self.layers = nn.ModuleDict(layers_dict)
+
+            def init_states(self, **_kwargs):
+                pass
+
+            def forward(
+                self, x, attention_masks, positions, segment_ids, *, padding_mask
+            ):
+                if isinstance(self.layers, StackedLayers):
+                    return self.layers(
+                        x,
+                        attention_masks,
+                        positions,
+                        segment_ids,
+                        padding_mask=padding_mask,
+                    )
+                for layer in self.layers.values():
+                    x = layer(
+                        x,
+                        attention_masks,
+                        positions,
+                        segment_ids,
+                        padding_mask=padding_mask,
+                    )
+                return x
+
+        torch.manual_seed(450)
+        x_base = torch.randn(tokens, dim)
+        grad_out = torch.randn(tokens, dim)
+        positions = torch.arange(tokens, dtype=torch.int64)
+        seg_2d = torch.tensor(
+            [
+                [0] * 16,
+                [0] * 4 + [1] * 12,
+                [0] * 2 + [1] * 5 + [2] * 9,
+                [0] * 1 + [1] * 3 + [2] * 4 + [3] * 8,
+            ],
+            dtype=torch.int32,
+        )
+        seg_1d = seg_2d.reshape(-1)
+        pad_mask = torch.zeros(tokens, dtype=torch.bool)
+        pad_mask[local_seq - 1 :: local_seq] = True
+
+        # 1. Verify gating: CP + capped chunked requires pure-SC/TC mode 3 and
+        # supports_chunked_pure_tc_stage(h) == True.
+        blk_no_tc = _CPChunkedBlock(enable_chunked_tc=False)
+        blk_ok = _CPChunkedBlock(enable_chunked_tc=True)
+        self.assertFalse(blk_no_tc.moe.routed_experts.supports_chunked_pure_tc_stage(x_base))
+        self.assertTrue(blk_ok.moe.routed_experts.supports_chunked_pure_tc_stage(x_base))
+        with set_unflatten_seq_len(full_seq):
+            self.assertIsNone(
+                _prepare_moe_pipeline(
+                    [blk_no_tc],
+                    x_base,
+                    (None, positions, seg_1d),
+                    {"padding_mask": pad_mask},
+                    pipeline_mode=3,
+                )
+            )
+            for mode in (1, 2):
+                self.assertIsNone(
+                    _prepare_moe_pipeline(
+                        [blk_ok],
+                        x_base,
+                        (None, positions, seg_1d),
+                        {"padding_mask": pad_mask},
+                        pipeline_mode=mode,
+                    )
+                )
+            plan = _prepare_moe_pipeline(
+                [blk_ok],
+                x_base,
+                (None, positions, seg_1d),
+                {"padding_mask": pad_mask},
+                pipeline_mode=3,
+            )
+            self.assertIsNotNone(plan)
+            self.assertTrue(plan.pure_sc_tc)
+            self.assertEqual(plan.cp_degree, cp)
+            self.assertEqual(plan.seq_len, local_seq)
+            self.assertEqual(plan.full_seq_len, full_seq)
+            self.assertEqual(plan.arg_split_modes, ("keep", "local", "full_1d"))
+            self.assertEqual(plan.kwarg_split_modes, (("padding_mask", "local"),))
+
+        # 2. Full scan forward/backward parity + exact EP drop/overflow/load stats
+        # under KVAllGather CP + chunked pipeline-3 for both 1-D and 2-D segment_ids.
+        dynamo_config = torch._dynamo.config
+        prev_skip = dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint
+        try:
+            for seg_name, seg_tensor in (("folded_1d", seg_1d), ("2d", seg_2d)):
+                torch._dynamo.reset()
+                with self.subTest(seg_name=seg_name):
+                    torch.manual_seed(4504)
+                    unstacked = _CPMiniDecoder(
+                        {
+                            str(i): _CPChunkedBlock(enable_chunked_tc=True)
+                            for i in range(2)
+                        }
+                    )
+                    with torch.no_grad():
+                        for p in unstacked.parameters():
+                            p.normal_(std=0.25)
+
+                    scanned = _CPMiniDecoder(
+                        {
+                            str(i): _CPChunkedBlock(enable_chunked_tc=True)
+                            for i in range(2)
+                        }
+                    )
+                    holder = LayerStackHolder()
+                    scanned.layer_stacks = holder
+                    stack = LayerStack(scanned.layers, holder, moe_pipeline=3)
+                    stack.unregister_and_allocate()
+                    with stack.unrolled():
+                        for k, mod in scanned.layers.items():
+                            mod.load_state_dict(unstacked.layers[k].state_dict())
+                    stack.install(scanned)
+                    scanned.layers = StackedLayers(
+                        scanned.layers, [stack], use_scan=True
+                    )
+                    self.assertTrue(
+                        configure_ep_drop_stats([scanned], enabled=True)
+                    )
+                    self.assertTrue(
+                        configure_ep_load_stats([scanned], enabled=True)
+                    )
+                    self.assertTrue(stack.has_recording_ep_overflow_stats())
+
+                    ref_ids: dict[int, torch.Tensor] = {}
+
+                    def _save_ids(layer_idx):
+                        def hook(_module, _args, out):
+                            ref_ids[layer_idx] = out[1].detach()
+
+                        return hook
+
+                    hooks = [
+                        layer.moe.router.register_forward_hook(_save_ids(int(k)))
+                        for k, layer in unstacked.layers.items()
+                    ]
+                    x_ref = x_base.clone().requires_grad_(True)
+                    try:
+                        with set_unflatten_seq_len(full_seq):
+                            y_ref = unstacked(
+                                x_ref,
+                                None,
+                                positions,
+                                seg_tensor,
+                                padding_mask=pad_mask,
+                            )
+                    finally:
+                        for hook in hooks:
+                            hook.remove()
+                    (y_ref * grad_out).sum().backward()
+
+                    x_scn = x_base.clone().requires_grad_(True)
+                    with set_unflatten_seq_len(full_seq):
+                        y_scn = scanned(
+                            x_scn,
+                            None,
+                            positions,
+                            seg_tensor,
+                            padding_mask=pad_mask,
+                        )
+                    (y_scn * grad_out).sum().backward()
+
+                    torch.testing.assert_close(
+                        y_scn, y_ref, rtol=1e-5, atol=1e-5, msg=seg_name
+                    )
+                    torch.testing.assert_close(
+                        x_scn.grad, x_ref.grad, rtol=1e-5, atol=1e-5, msg=seg_name
+                    )
+                    for name in stack.names:
+                        scn_grad = holder._parameters[_mangle(name)].grad
+                        for i in range(2):
+                            ref_grad = unstacked.layers[str(i)].get_parameter(name).grad
+                            torch.testing.assert_close(
+                                scn_grad[i],
+                                ref_grad,
+                                rtol=1e-5,
+                                atol=1e-5,
+                                msg=f"{seg_name} layer={i} param={name}",
+                            )
+
+                    (scn_drop,) = collect_ep_drop_stat_tensors([scanned])
+                    (scn_ovf,) = collect_ep_overflow_stat_tensors([scanned])
+                    (scn_recv,) = collect_ep_received_stat_tensors([scanned])
+                    (scn_load,) = collect_ep_load_stat_tensors([scanned])
+
+                    mb_routes = (tokens // 2) * top_k
+                    mb_cap = max(1, int(mb_routes * 0.25))
+                    want_drop = []
+                    want_ovf = []
+                    want_recv = []
+                    want_load = []
+                    for i in sorted(ref_ids):
+                        ids_seq = ref_ids[i].unflatten(0, (bsz, local_seq))
+                        mb0 = ids_seq[0::2].reshape(-1, top_k)
+                        mb1 = ids_seq[1::2].reshape(-1, top_k)
+                        r0 = int((mb0 < num_experts // 2).sum())
+                        r1 = int((mb1 < num_experts // 2).sum())
+                        want_drop.append([0, tokens * top_k])
+                        want_ovf.append(
+                            max(0, r0 - mb_cap) + max(0, r1 - mb_cap)
+                        )
+                        want_recv.append(r0 + r1)
+                        want_load.append([max(r0, r1), mb_routes])
+
+                    self.assertGreater(sum(want_ovf), 0, msg=seg_name)
+                    self.assertEqual(scn_drop.tolist(), want_drop, msg=seg_name)
+                    self.assertEqual(scn_ovf.tolist(), want_ovf, msg=seg_name)
+                    self.assertEqual(scn_recv.tolist(), want_recv, msg=seg_name)
+                    self.assertEqual(scn_load.tolist(), want_load, msg=seg_name)
+                    template_disp = (
+                        stack.template.moe.routed_experts.token_dispatcher
+                    )
+                    self.assertIsNone(template_disp.last_dropped_count)
+                    self.assertIsNone(template_disp.last_overflow_count)
+        finally:
+            torch._dynamo.reset()
+            dynamo_config.skip_fwd_side_effects_in_bwd_under_checkpoint = (
+                prev_skip
+            )
 
 
 class TestScanUnderAutocast(unittest.TestCase):

@@ -354,6 +354,14 @@ def _tokens_per_expert(
     num_experts: int,
 ) -> torch.Tensor:
     """Count selected routes without materializing a ``(B, L, E)`` map."""
+    if topk_expert_ids_BLK.device.type == "tpu":
+        # Avoid torch.histc's colliding f32[E] atomic scatter-add and int64
+        # IEEE bit-twiddling on TPU; padded -1 sentinel IDs match no bin.
+        ids_1d = topk_expert_ids_BLK.reshape(-1).to(torch.int32)
+        bins_E = torch.arange(
+            num_experts, device=ids_1d.device, dtype=torch.int32
+        )
+        return (ids_1d.unsqueeze(-1) == bins_E).sum(dim=0, dtype=torch.int32)
     return torch.histc(
         topk_expert_ids_BLK.reshape(-1).float(),
         bins=num_experts,
@@ -1160,6 +1168,14 @@ class MoE(Module):
         self.shared_experts = (
             config.shared_experts.build() if config.shared_experts is not None else None
         )
+        if self.shared_experts is not None and hasattr(
+            self.shared_experts, "_w13_remat_region"
+        ):
+            from torchtitan.experiments.tpu.components.remat_regions import (
+                MOE_SHARED_EXPERTS_W13,
+            )
+
+            self.shared_experts._w13_remat_region = MOE_SHARED_EXPERTS_W13
 
         # define fields for auxiliary-loss-free load balancing (https://arxiv.org/abs/2408.15664)
         # NOTE: router.tokens_per_expert_E is accumulated in the router forward pass.

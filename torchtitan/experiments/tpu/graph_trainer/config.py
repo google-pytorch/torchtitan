@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 GraphTrainerFSDPBarrierPolicy = Literal["none", "prefetch", "interleave"]
 BackwardPartitionMode = Literal["none", "by_layer", "fsdp_pipeline"]
 PipelinedCollective = Literal["ag", "rs"]
-DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs"]
+DualScPinOp = Literal["ag", "rs", "ep_rs", "efsdp_rs", "fsdp_rs"]
 DualScLayoutPin = Literal["off", "outer", "both"]
 # This extends TPUTrainer's optimizer_compile modes with joint-graph execution.
 TpuGraphTrainerOptimizerCompileMode = Literal[
@@ -102,6 +102,16 @@ class DualSparseCoreConfig:
   fsdp_group_sizes_auto: bool = False
   # Minimum tensor byte size (max of input/output) eligible for SC0/SC1 pinning.
   min_bytes: int = 256 * 1024
+  # Minimum tensor byte size for ``"fsdp_rs"`` dense FSDP reduce-scatter pinning
+  # (default 48 MiB pins deferred dWo/wq_b/wkv_b/shared.w13/shared.w2 >= 56 MiB
+  # while keeping <= 42 MiB wq_a/wkv_a/router.gate coalesced in all-reduce).
+  fsdp_rs_min_bytes: int = 48 * 1024**2
+  # When > 0, ``"fsdp_rs"`` reduce-scatters in ``[fsdp_rs_min_bytes, fsdp_rs_sc0_max_bytes)``
+  # are pinned to ``SC0`` (``core_ids: [0]``) so they serialize cleanly with EP
+  # traffic on ``SC0`` without shared Y-axis ICI contention against ``SC1``,
+  # while ``>= fsdp_rs_sc0_max_bytes`` stay pinned to ``SC1`` (``core_ids: [1]``).
+  # 0 keeps all ``"fsdp_rs"`` reduce-scatters on ``SC1``.
+  fsdp_rs_sc0_max_bytes: int = 0
   # Pin only ``bf16`` collectives, leaving small/unaligned ``f32``/``s32``
   # collectives untouched (unless ``offload_small_ep_rs`` is enabled).
   only_bf16: bool = True
@@ -421,6 +431,13 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # the shard's layout (no full-size layout copy after each gather at 4
   # sequences/core). Scheduling and layout only; values are unchanged.
   scan_backward_drop_pipeline_ties_fence_gather_inputs: bool = False
+  # With scan: prefetch recomputed MoE EP dispatch token all-gathers (x_all_b,
+  # x_all_a) and their feeding host reloads one backward step ahead, fencing
+  # next_row after each carried gather's final backward consumer.
+  scan_backward_ep_prefetch: bool = False
+  scan_backward_ep_prefetch_fence: bool = True
+  scan_backward_ep_prefetch_min_bytes: int = 16 * 1024**2
+  scan_backward_ep_prefetch_max_gathers: int = 2
   # With scan and EP: split each layer's MoE into 2 microbatches so one's expert
   # dispatch overlaps the other's compute. 0 off; 1 on; 2 also splits each
   # microbatch in 2; 3 Ring-of-Experts only, pure-SparseCore dispatch stages in
@@ -474,6 +491,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: only modules whose name contains one of these substrings.
   # Empty: every such module.
   max_async_overlap_modules: tuple[str, ...] = ()
+  # With ``max_async_overlap``: allow ``kOr`` in the data-formatting closure so
+  # prefetched scan weight all-gathers can hoist across split-u32 64-bit index
+  # clamping (compare/and/or/select). Off by default because hoisting prefetched
+  # weight all-gathers earlier extends live weight-buffer overlap with peak
+  # activations and can OOM tight-HBM configs (e.g. 4 sequences/core 671B).
+  max_async_overlap_allow_kor: bool = False
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: list[str] | None = None
@@ -532,7 +555,7 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
         "compile.dual_sc_collectives.min_bytes must be >= 0, got "
         f"{dual_sc.min_bytes}"
     )
-  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs"}
+  valid_ops = {"ag", "rs", "ep_rs", "efsdp_rs", "fsdp_rs"}
   invalid_ops = [op for op in dual_sc.pin_ops if op not in valid_ops]
   if invalid_ops:
     raise ValueError(
@@ -549,6 +572,16 @@ def _validate_dual_sc_collectives(config: "TpuGraphTrainer.Config") -> None:
     raise ValueError(
         "Unknown compile.dual_sc_collectives.layout_pin "
         f"{dual_sc.layout_pin!r}; expected one of {list(valid_layout_pins)}"
+    )
+  if dual_sc.fsdp_rs_min_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.fsdp_rs_min_bytes must be >= 0, got "
+        f"{dual_sc.fsdp_rs_min_bytes}"
+    )
+  if dual_sc.fsdp_rs_sc0_max_bytes < 0:
+    raise ValueError(
+        "compile.dual_sc_collectives.fsdp_rs_sc0_max_bytes must be >= 0, got "
+        f"{dual_sc.fsdp_rs_sc0_max_bytes}"
     )
   if dual_sc.layout_pin_min_bytes < 0:
     raise ValueError(
@@ -1102,6 +1135,13 @@ def apply_tpu_graph_trainer_model_transforms(
     raise ValueError(
         "compile.scan_backward_drop_pipeline_ties_fence_gather_inputs requires "
         "compile.scan_backward_drop_pipeline_ties"
+    )
+  if compile_config.scan_backward_ep_prefetch and not (
+      compile_config.use_scan_layers and compile_config.enable_passes
+  ):
+    raise ValueError(
+        "compile.scan_backward_ep_prefetch requires "
+        "--compile.use-scan-layers and compile.enable_passes"
     )
   if (
       compile_config.scan_backward_weight_prefetch

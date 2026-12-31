@@ -61,6 +61,7 @@ The algorithm, in order:
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 import dataclasses
 import json
+import math
 import re
 from typing import Any
 
@@ -159,8 +160,11 @@ _BODY_RE = re.compile(r"\bbody=(%?[\w.\-]+)")
 _INSTRUCTION_NAME_RE = re.compile(r"%([\w.\-]+)")
 _ASYNC_THREAD_RE = re.compile(r'async_execution_thread="([^"]+)"')
 _CORE_IDS_RE = re.compile(r'"core_ids":\s*\[([^\]]*)\]')
+_GTE_INDEX_RE = re.compile(r"\bindex=(\d+)\b")
 # The entry computation's header line in a printed module.
 _ENTRY_RE = re.compile(r"^ENTRY %([\w.\-]+)", re.MULTILINE)
+
+_UNARY_CARRY_ALIAS_OPCODES = frozenset({"kCopy", "kBitcast", "kReshape", "kTranspose"})
 
 # Frontend attribute handler that marks a send/recv as megascale (DCN) traffic
 # rather than a transfer to the host. Megascale lowers a cross-slice collective
@@ -185,6 +189,31 @@ _HOST_MEMORY_SPACE = "S(5)"
 # and places each prefetch only once an earlier one has retired; hoisting past
 # that retirement piles every transfer onto the shared host-command stream.
 _SERIALIZED_QUEUES = frozenset({_HOST_H2D_QUEUE, _HOST_D2H_QUEUE})
+_SC0_SINGLE_CORE_QUEUES = frozenset({'sparsecore:"0"', "sparsecore:0"})
+_SC1_SINGLE_CORE_QUEUES = frozenset({'sparsecore:"1"', "sparsecore:1"})
+_LEADING_TENSOR_SHAPE_RE = re.compile(r"^([a-z0-9]+)\[([0-9,]*)\]")
+
+
+@dataclasses.dataclass(frozen=True)
+class AsyncCollectiveInfo:
+  """Shape and group-size summary of a single-tensor SparseCore collective."""
+
+  kind: str  # "rs" (reduce-scatter) or "ag" (all-gather)
+  dtype: str  # Element type, e.g. "f32" or "bf16"
+  group_size: int  # Shard/gather factor (>1)
+  out_numel: int = 0  # Output element count (disambiguates dW2 vs dW13)
+
+
+def _physical_queues(queue: str | None) -> frozenset[str]:
+  """Expands a multi-core queue id (e.g. `sparsecore:"0","1"`) into per-core FIFOs."""
+  if not queue:
+    return frozenset()
+  if ":" in queue:
+    prefix, rest = queue.split(":", 1)
+    parts = [p.strip() for p in rest.split(",") if p.strip()]
+    if len(parts) > 1:
+      return frozenset(f"{prefix}:{p}" for p in parts)
+  return frozenset({queue})
 
 # AggregateSendRecv stamps each megascale send/recv with one of these. The
 # backend sweeps every DEFER into the next ISSUE in schedule order and fires a
@@ -242,6 +271,10 @@ class ScheduleGraph:
   root: str
   queues: Mapping[str, str]
   glue: Mapping[str, str]
+  collectives: Mapping[str, AsyncCollectiveInfo] = dataclasses.field(
+      default_factory=dict
+  )
+  is_while_body: bool = False
 
   def positions(self) -> dict[str, int]:
     """Returns the name -> index map for the original order."""
@@ -258,6 +291,9 @@ def make_schedule_graph(
     glue: Mapping[str, str] | None = None,
     serialized_queues: Iterable[str] = (),
     fences: Iterable[str] = (),
+    *,
+    collectives: Mapping[str, AsyncCollectiveInfo] | None = None,
+    is_while_body: bool = False,
 ) -> ScheduleGraph:
   """Builds a `ScheduleGraph`, deriving users, control successors, and pins.
 
@@ -353,6 +389,10 @@ def make_schedule_graph(
       root=root,
       queues=queues,
       glue={k: v for k, v in (glue or {}).items() if k in present and v in present},
+      collectives={
+          k: v for k, v in (collectives or {}).items() if k in present
+      },
+      is_while_body=is_while_body,
   )
 
 
@@ -681,6 +721,11 @@ def order_completions(
     start_slots: Mapping[str, int],
     start_of_done: Mapping[str, str],
     glue: Mapping[str, str] | None = None,
+    *,
+    queues: Mapping[str, str] | None = None,
+    collectives: Mapping[str, AsyncCollectiveInfo] | None = None,
+    param_prefix_len: int = 0,
+    is_while_body: bool = False,
 ) -> list[str]:
   """Orders async dones as the queues should complete them.
 
@@ -707,11 +752,205 @@ def order_completions(
     Done names in completion order.
   """
   ranked_starts = _cluster_start_slots(dones, start_slots, start_of_done, glue)
+  qmap = queues or {}
+  cmap = collectives or {}
 
-  def key(done: str) -> tuple[int, int, int, str]:
+  midloop_sc0_sums = [
+      ranked_starts[d] + done_probes[d].slot
+      for d in dones
+      if qmap.get(start_of_done.get(d, "")) in _SC0_SINGLE_CORE_QUEUES
+      and ranked_starts[d] > param_prefix_len
+  ]
+  min_midloop_sc0_sum = min(midloop_sc0_sums) if midloop_sc0_sums else -1
+
+  sc0_groups = {
+      cmap[start_of_done[d]].group_size
+      for d in dones
+      if start_of_done.get(d, "") in cmap
+      and qmap.get(start_of_done.get(d, "")) in _SC0_SINGLE_CORE_QUEUES
+  }
+  min_sc0_group = min(sc0_groups) if sc0_groups else 0
+  max_sc0_group = max(sc0_groups) if sc0_groups else 0
+  sc0_ep_ops = [
+      d
+      for d in dones
+      if qmap.get(start_of_done.get(d, "")) in _SC0_SINGLE_CORE_QUEUES
+      and (c := cmap.get(start_of_done.get(d, ""))) is not None
+      and min_sc0_group < max_sc0_group
+      and c.group_size == min_sc0_group
+  ]
+
+  sc1_groups = {
+      cmap[start_of_done[d]].group_size
+      for d in dones
+      if start_of_done.get(d, "") in cmap
+      and qmap.get(start_of_done.get(d, "")) in _SC1_SINGLE_CORE_QUEUES
+  }
+  min_sc1_group = min(sc1_groups) if sc1_groups else 0
+  max_sc1_group = max(sc1_groups) if sc1_groups else 0
+  sc1_dones = [
+      d
+      for d in dones
+      if qmap.get(start_of_done.get(d, "")) in _SC1_SINGLE_CORE_QUEUES
+      and start_of_done.get(d, "") in cmap
+  ]
+  sc1_bf16_ags = [
+      d
+      for d in sc1_dones
+      if cmap[start_of_done[d]].kind == "ag"
+      and cmap[start_of_done[d]].dtype == "bf16"
+  ]
+  has_sc1_rs = any(cmap[start_of_done[d]].kind == "rs" for d in sc1_dones)
+  same_phase_slack = max(param_prefix_len, 64)
+
+  def key(done: str) -> tuple[int, int, int, int, int, int, str]:
     done_slot = done_probes[done].slot
     start_slot = ranked_starts[done]
-    return (start_slot + done_slot, done_slot, start_slot, done)
+    raw_sum = start_slot + done_slot
+    start_name = start_of_done.get(done, "")
+    queue = qmap.get(start_name)
+    info = cmap.get(start_name)
+    tier = 1
+    eff_sum = raw_sum
+    sub_tier = 1
+    size_tie = 0
+
+    if is_while_body:
+      if queue in _SC0_SINGLE_CORE_QUEUES:
+        is_full_fsdp_bf16_ag = (
+            info is not None
+            and info.kind == "ag"
+            and info.dtype == "bf16"
+            and (
+                (
+                    min_sc0_group < max_sc0_group
+                    and info.group_size == max_sc0_group
+                )
+                or (min_sc0_group == max_sc0_group and info.group_size >= 64)
+            )
+        )
+        if (
+            param_prefix_len > 0
+            and start_slot <= param_prefix_len
+            and not is_full_fsdp_bf16_ag
+        ):
+          # Fill SC0's early compute gap ONLY with loop-top-ready
+          # `f32` `reduce-scatter`s (keeping early-due loop-top EP ops like
+          # `dy_all_a` / Fwd Stage-1 RS ahead of them).
+          is_f32_rs = (
+              info is not None and info.kind == "rs" and info.dtype == "f32"
+          )
+          naturally_before_midloop = (
+              min_midloop_sc0_sum >= 0 and raw_sum < min_midloop_sc0_sum
+          )
+          if is_f32_rs or naturally_before_midloop:
+            tier = 0
+        elif is_full_fsdp_bf16_ag:
+          # Full-mesh BF16 FSDP weight `all-gather`s placed on SC0
+          # (e.g. Forward `router.gate` `ag.339`, ready at `param0` with late
+          # consumer) otherwise have `1 + done_slot < ep_start + ep_done` once
+          # per-core queues separate SC0 from SC1. Keep them behind every SC0
+          # EP collective whose deadline is at or before theirs.
+          ep_scores = [
+              ranked_starts[ep] + done_probes[ep].slot
+              for ep in sc0_ep_ops
+              if done_probes[ep].slot <= done_slot
+          ]
+          if ep_scores:
+            eff_sum = max(eff_sum, max(ep_scores) + 1)
+      elif queue in _SC1_SINGLE_CORE_QUEUES and info is not None:
+        # Early-Window Sandwich on SC1:
+        # When a Backward MoE phase on SC1 has >=2 link-disjoint smaller-group
+        # `f32` `reduce-scatter`s (`dW2`, `dW13`, 32-way eFSDP XxZ), any
+        # full-mesh (512-way) SC1 collective still in flight once SC0 enters its
+        # `+19.7 -> +39.9 ms` `Y×Core` EP burst (`dx_a` + `3x next_dy_all` AGs)
+        # is locked across all 512 ranks until SC0 finishes at `+39.9 ms`.
+        # Sandwiching ALL full-mesh SC1 collectives (`ag.329` + 7 Dense BF16 AGs
+        # + `wq_b` + `dWo` = ~7 ms total) immediately after the smaller XxZ RS
+        # (`dW2`, `+0.2 -> +6.1 ms`) retires all 10 full-mesh SC1 ops by ~`+13
+        # ms`, leaving `100%` XxZ-disjoint `dW13 + w13_ag + w2_ag` (`~19.3 ms`)
+        # to run uncontended across SC0's `+19.7 -> +39.9 ms` `Y×Core` EP wall!
+        phase_dones = [
+            d
+            for d in sc1_dones
+            if abs(ranked_starts[d] - start_slot) <= same_phase_slack
+        ]
+        phase_xz_rs = sorted(
+            [
+                d
+                for d in phase_dones
+                if min_sc1_group < max_sc1_group
+                and (c := cmap[start_of_done[d]]).group_size == min_sc1_group
+                and c.kind == "rs"
+                and c.dtype == "f32"
+            ],
+            key=lambda d: (
+                cmap[start_of_done[d]].out_numel
+                if cmap[start_of_done[d]].out_numel > 0
+                else (ranked_starts[d] + done_probes[d].slot),
+                ranked_starts[d] + done_probes[d].slot,
+                done_probes[d].slot,
+                d,
+            ),
+        )
+        if len(phase_xz_rs) >= 2:
+          anchor = max(
+              ranked_starts[d] + done_probes[d].slot for d in phase_dones
+          )
+          lead_xz_rs = phase_xz_rs[0]
+          if done == lead_xz_rs:
+            eff_sum = anchor
+            sub_tier = 0
+          elif info.group_size == max_sc1_group and info.kind == "ag" and info.dtype == "bf16":
+            eff_sum = anchor + 1
+            sub_tier = 1
+          elif info.group_size == max_sc1_group and info.kind == "rs" and info.dtype == "f32":
+            eff_sum = anchor + 2
+            sub_tier = 1
+          elif done in phase_xz_rs[1:]:
+            eff_sum = anchor + 3
+            sub_tier = 0
+          elif info.group_size == min_sc1_group and info.kind == "ag" and info.dtype == "bf16":
+            eff_sum = anchor + 4
+            sub_tier = 0
+        else:
+          if min_sc1_group < max_sc1_group and info.group_size == min_sc1_group:
+            sub_tier = 0
+          elif (
+              not has_sc1_rs
+              and min_sc1_group < max_sc1_group
+              and info.group_size == max_sc1_group
+              and info.kind == "ag"
+              and info.dtype == "bf16"
+              and info.out_numel > 0
+          ):
+            # Forward SC1 smallest-first full-mesh AG ordering: issue the
+            # smallest 512-way AG (`3.5 MiB` `router.gate`) first so it absorbs
+            # cross-rank arrival skew with negligible Y-axis traffic (`7 KiB`
+            # per rank) while `224 MiB` `wo` runs last into SC0's idle tail.
+            size_tie = info.out_numel
+          is_full_fsdp_f32_rs = (
+              info.kind == "rs"
+              and info.dtype == "f32"
+              and (
+                  (
+                      min_sc1_group < max_sc1_group
+                      and info.group_size == max_sc1_group
+                  )
+                  or (min_sc1_group == max_sc1_group and info.group_size >= 64)
+              )
+          )
+          if is_full_fsdp_f32_rs:
+            ag_scores = [
+                ranked_starts[ag] + done_probes[ag].slot
+                for ag in sc1_bf16_ags
+                if ranked_starts[ag] <= start_slot + same_phase_slack
+                and done_probes[ag].slot >= done_slot
+            ]
+            if ag_scores:
+              eff_sum = max(eff_sum, max(ag_scores) + 1)
+
+    return (tier, eff_sum, sub_tier, size_tie, done_slot, start_slot, done)
 
   return sorted(dones, key=key)
 
@@ -789,13 +1028,16 @@ def fifo_constrained_slots(
     start = start_of_done.get(done)
     if start is None or start not in slots:
       continue
-    queue = queues.get(start)
-    if queue is None:
+    pqs = _physical_queues(queues.get(start))
+    if not pqs:
       continue
-    floor = last_on_queue.get(queue)
-    if floor is not None and slots[start] < floor:
-      slots[start] = floor
-    last_on_queue[queue] = slots[start]
+    floors = [last_on_queue[pq] for pq in pqs if pq in last_on_queue]
+    if floors:
+      floor = max(floors)
+      if slots[start] < floor:
+        slots[start] = floor
+    for pq in pqs:
+      last_on_queue[pq] = slots[start]
   return slots
 
 
@@ -1052,12 +1294,12 @@ def bubble_dones_right(
   placed: list[str] = []
   for done in bubble_order:
     positions = {name: i for i, name in enumerate(current)}
-    queue = graph.queues.get(start_of[done])
+    pqs = _physical_queues(graph.queues.get(start_of[done]))
     cappers = [
         other
         for other in placed
-        if queue is not None
-        and graph.queues.get(start_of[other]) == queue
+        if pqs
+        and bool(pqs & _physical_queues(graph.queues.get(start_of[other])))
         and issue[start_of[other]] > issue[start_of[done]]
     ]
     capper = min(cappers, key=positions.__getitem__, default=None)
@@ -1074,6 +1316,81 @@ def bubble_dones_right(
     taken[done] = bundle
     placed.append(done)
   return current, taken
+
+
+def _fwd_sc1_post_ep_ag_probes(
+    graph: ScheduleGraph,
+    pairs: Sequence[AsyncPair],
+    start_probes: Mapping[str, Probe],
+    done_probes: Mapping[str, Probe],
+    positions: Mapping[str, int],
+) -> dict[str, Probe]:
+  """Defers Forward MoE `512`-way `SC1` BF16 AG starts past `SC0` EP AG bursts.
+
+  In Forward MoE (`is_while_body` with zero `SC1` `reduce-scatter`s and both
+  `2D-XZ` `eFSDP` AGs `w13`/`w2` and `3D` `512`-way `FSDP` AGs on `SC1`),
+  hoisting all `SC1` starts to loop top finishes `w13` + `w2` at `~+8.4 ms` and
+  immediately launches `512`-way `wq_a` into `SC0`'s `+5.4 -> +14.5 ms` `Y×Core`
+  EP `all-gather` wall, holding `21 MiB` `wq_a` locked for `~6.9 ms/layer`
+  (`0.6%` wire efficiency). Keeping `32`-way `w13` + `w2` at loop top while
+  raising `512`-way `SC1` BF16 AG start floors to just after the compute
+  consumers of `SC0`'s in-layer EP `all-gather`s (`~+15.8 ms`, with `~6.3 ms`
+  of remaining TensorCore compute cover before loop end) completely avoids the
+  `SC0` EP `all-gather` lockout without delaying any `SC0` EP `async-done` or
+  touching Backward's SC1 early-window sandwich.
+  """
+  if not graph.is_while_body:
+    return dict(start_probes)
+  sc1_pairs = [
+      p
+      for p in pairs
+      if graph.queues.get(p.start) in _SC1_SINGLE_CORE_QUEUES
+      and p.start in graph.collectives
+  ]
+  if not sc1_pairs or any(
+      graph.collectives[p.start].kind == "rs" for p in sc1_pairs
+  ):
+    return dict(start_probes)
+  sc1_groups = {graph.collectives[p.start].group_size for p in sc1_pairs}
+  min_sc1_group = min(sc1_groups)
+  max_sc1_group = max(sc1_groups)
+  if min_sc1_group >= max_sc1_group:
+    return dict(start_probes)
+
+  ep_ag_blocker_slots = [
+      positions[blocker]
+      for p in pairs
+      if graph.queues.get(p.start) in _SC0_SINGLE_CORE_QUEUES
+      and (c := graph.collectives.get(p.start)) is not None
+      and c.kind == "ag"
+      and c.group_size < max_sc1_group
+      and (blocker := done_probes[p.done].blocker) is not None
+      and blocker != graph.root
+  ]
+  if not ep_ag_blocker_slots:
+    return dict(start_probes)
+
+  adjusted = dict(start_probes)
+  for p in sc1_pairs:
+    if p.start in graph.glue:
+      continue
+    info = graph.collectives[p.start]
+    if not (
+        info.kind == "ag"
+        and info.dtype == "bf16"
+        and info.group_size == max_sc1_group
+    ):
+      continue
+    done_slot = done_probes[p.done].slot
+    prior_ep_blockers = [b for b in ep_ag_blocker_slots if b < done_slot]
+    if not prior_ep_blockers:
+      continue
+    floor_slot = max(prior_ep_blockers) + 1
+    if start_probes[p.start].slot < floor_slot <= done_slot:
+      adjusted[p.start] = Probe(
+          slot=floor_slot, blocker=graph.order[floor_slot - 1]
+      )
+  return adjusted
 
 
 def reschedule(graph: ScheduleGraph) -> RescheduleResult:
@@ -1109,17 +1426,26 @@ def reschedule(graph: ScheduleGraph) -> RescheduleResult:
     done_bundles[done] = bundle
     done_probes[done] = probe
 
+  effective_start_probes = _fwd_sc1_post_ep_ag_probes(
+      graph, pairs, start_probes, done_probes, positions
+  )
   completion_order = order_completions(
       dones,
       done_probes,
-      {start: probe.slot for start, probe in start_probes.items()},
+      {start: probe.slot for start, probe in effective_start_probes.items()},
       start_of_done,
       graph.glue,
+      queues=graph.queues,
+      collectives=graph.collectives,
+      param_prefix_len=graph.param_prefix_len,
+      is_while_body=graph.is_while_body,
   )
   # Gluing relocates the followers, so this -- not `completion_order` -- is
   # the completion order each queue will actually see.
   final_done_order = apply_glue_order(completion_order, graph.glue)
-  start_slots = fifo_constrained_slots(start_probes, final_done_order, start_of_done, graph.queues)
+  start_slots = fifo_constrained_slots(
+      effective_start_probes, final_done_order, start_of_done, graph.queues
+  )
   start_bubble_order = defer_glued(
       order_starts(starts, start_slots, final_done_order, done_of_start),
       graph.glue,
@@ -1223,7 +1549,8 @@ def fifo_violations(
     group = group_of(pair)
     if group is None:
       continue
-    grouped.setdefault(group, []).append(pair)
+    for pq in _physical_queues(group):
+      grouped.setdefault(pq, []).append(pair)
 
   violations: list[FifoViolation] = []
   for group in sorted(grouped):
@@ -1360,6 +1687,7 @@ def _fusion_is_data_formatting(
     instruction_text: str,
     computations_by_name: Mapping[str, "_hlo.HloComputation"],
     cache: dict[str, bool],
+    data_formatting_opcodes: frozenset[str] = _DATA_FORMATTING_OPCODES,
 ) -> bool:
   """Returns True if a fusion's body contains only data-formatting ops.
 
@@ -1385,13 +1713,18 @@ def _fusion_is_data_formatting(
   # Fused computations cannot be recursive, but seed the cache anyway so a
   # malformed module cannot spin here.
   cache[callee] = False
-  allowed = _DATA_FORMATTING_OPCODES | _FUSION_INTERNAL_EXTRA_OPCODES
+  allowed = data_formatting_opcodes | _FUSION_INTERNAL_EXTRA_OPCODES
   result = True
   for inner in computation.instructions():
     opcode = inner.opcode.name
     if opcode in allowed:
       continue
-    if opcode == "kFusion" and _fusion_is_data_formatting(inner.to_string(), computations_by_name, cache):
+    if opcode == "kFusion" and _fusion_is_data_formatting(
+        inner.to_string(),
+        computations_by_name,
+        cache,
+        data_formatting_opcodes,
+    ):
       continue
     if opcode == "kCustomCall" and _custom_call_is_data_formatting(inner.to_string()):
       continue
@@ -1439,10 +1772,13 @@ def async_queue(opcode: str, instruction_text: str) -> str | None:
     if " dynamic-update-slice-start(" in instruction_text:
       return _HOST_D2H_QUEUE
   thread = _ASYNC_THREAD_RE.search(instruction_text)
-  cores = _CORE_IDS_RE.search(instruction_text)
-  if thread is None or cores is None:
+  core_matches = _CORE_IDS_RE.findall(instruction_text)
+  if thread is None or not core_matches:
     return None
-  return f"{thread.group(1)}:{cores.group(1).strip()}"
+  # TPU7x `sparse_core_config` prints `"consumers":[{"core_ids":[]}]` before
+  # `"core_ids":["0"]`; pick the first non-empty `core_ids` list when present.
+  core_ids = next((c.strip() for c in core_matches if c.strip()), core_matches[0].strip())
+  return f"{thread.group(1)}:{core_ids}"
 
 
 def megascale_glue(
@@ -1496,11 +1832,205 @@ def megascale_glue(
   return glue
 
 
+def _cap_modified_carry_async_dones(
+    order: Sequence[str],
+    opcodes: Mapping[str, str],
+    operands: Mapping[str, Sequence[str]],
+    inst_texts: Mapping[str, str],
+    control_preds: dict[str, tuple[str, ...]],
+) -> None:
+  """Retires carry-reading async dones before the op overwriting that while-carry slot.
+
+  When an async collective reads modified `while` carry slot `k` (e.g. deferred
+  FP32 gradient `reduce-scatter` on `dW13`/`dW2`/`dWo`) and `max_async_overlap`
+  sinks its `async-done` past the op producing next iteration's `ROOT tuple`
+  slot `k`, XLA's post-scheduling `CopyInsertion` (`SequentialHloOrdering`) sees
+  live-range overlap on slot `k` and keeps a full-tensor back-edge `kCopy`.
+  Adding a `done -> base_prod` control edge retires `done` right before
+  `base_prod` when acyclic, letting `RunPostSchedulingCopyInsertion` elide the
+  back-edge copy.
+  """
+  if not order or opcodes.get(order[-1]) != "kTuple":
+    return
+  params = [n for n in order if opcodes.get(n) == "kParameter"]
+  if len(params) != 1:
+    return
+  param0 = params[0]
+  alias_slot: dict[str, int] = {}
+  for name in order:
+    op = opcodes.get(name)
+    ops = operands.get(name, ())
+    if op == "kGetTupleElement" and list(ops) == [param0]:
+      m = _GTE_INDEX_RE.search(inst_texts.get(name, ""))
+      if m is not None:
+        alias_slot[name] = int(m.group(1))
+    elif op in _UNARY_CARRY_ALIAS_OPCODES and len(ops) == 1 and ops[0] in alias_slot:
+      alias_slot[name] = alias_slot[ops[0]]
+  if not alias_slot:
+    return
+
+  root_ops = operands.get(order[-1], ())
+  pos_map = {n: idx for idx, n in enumerate(order)}
+  done_of_start: dict[str, str] = {}
+  start_payloads: dict[str, list[str]] = {}
+  for name in order:
+    op = opcodes.get(name)
+    ops = operands.get(name, ())
+    if op in _ASYNC_START_OPCODES:
+      start_payloads.setdefault(name, []).extend(ops)
+    elif op == "kAsyncUpdate" and ops:
+      start_payloads.setdefault(ops[0], []).extend(ops[1:])
+    elif op in _ASYNC_DONE_OPCODES and ops:
+      src = ops[0]
+      if opcodes.get(src) == "kAsyncUpdate" and operands.get(src):
+        src = operands[src][0]
+      if opcodes.get(src) in _ASYNC_START_OPCODES:
+        done_of_start[src] = name
+
+  def _reaches(src: str, dst: str) -> bool:
+    seen: set[str] = set()
+    stack = [dst]
+    while stack:
+      cur = stack.pop()
+      if cur == src:
+        return True
+      if cur in seen:
+        continue
+      seen.add(cur)
+      stack.extend(operands.get(cur, ()))
+      stack.extend(control_preds.get(cur, ()))
+    return False
+
+  for start_name, done_name in done_of_start.items():
+    for op_name in start_payloads.get(start_name, ()):
+      slot_k = alias_slot.get(op_name)
+      if slot_k is None or slot_k >= len(root_ops):
+        continue
+      base_prod = root_ops[slot_k]
+      while (
+          opcodes.get(base_prod) in _UNARY_CARRY_ALIAS_OPCODES
+          and len(operands.get(base_prod, ())) == 1
+          and operands[base_prod][0] not in alias_slot
+          and opcodes.get(operands[base_prod][0]) != "kParameter"
+      ):
+        base_prod = operands[base_prod][0]
+      if (
+          base_prod in alias_slot
+          or base_prod in (start_name, done_name, param0)
+      ):
+        continue
+      earliest_done = (
+          max(
+              (
+                  pos_map[p]
+                  for p in (*operands.get(done_name, ()), *control_preds.get(done_name, ()))
+                  if p in pos_map
+              ),
+              default=0,
+          )
+          + 1
+      )
+      if earliest_done > pos_map.get(base_prod, -1) - 1:
+        continue
+      preds = control_preds.get(base_prod, ())
+      if done_name not in preds and not _reaches(base_prod, done_name):
+        control_preds[base_prod] = (*preds, done_name)
+
+
+def _leading_tensor_shape(instruction_text: str) -> tuple[str, int] | None:
+  """Extracts `(dtype, numel)` from a non-tuple HLO instruction text, or None."""
+  if " = " not in instruction_text:
+    return None
+  rhs = instruction_text.split(" = ", 1)[1].lstrip()
+  if rhs.startswith("("):
+    return None
+  match = _LEADING_TENSOR_SHAPE_RE.match(rhs)
+  if match is None:
+    return None
+  dtype, dims = match.group(1), match.group(2)
+  numel = math.prod(int(d) for d in dims.split(",") if d) if dims else 1
+  return (dtype, numel)
+
+
+def _collective_info_from_shapes(
+    in_shape: tuple[str, int] | None,
+    out_shape: tuple[str, int] | None,
+) -> AsyncCollectiveInfo | None:
+  """Classifies `(in_shape, out_shape)` into an `AsyncCollectiveInfo`, or None."""
+  if in_shape is None or out_shape is None:
+    return None
+  _, in_numel = in_shape
+  out_dtype, out_numel = out_shape
+  if in_numel > out_numel > 0 and in_numel % out_numel == 0:
+    return AsyncCollectiveInfo("rs", out_dtype, in_numel // out_numel, out_numel)
+  if out_numel > in_numel > 0 and out_numel % in_numel == 0:
+    return AsyncCollectiveInfo("ag", out_dtype, out_numel // in_numel, out_numel)
+  return None
+
+
+def _extract_async_collectives(
+    order: Sequence[str],
+    opcodes: Mapping[str, str],
+    operands: Mapping[str, Sequence[str]],
+    inst_texts: Mapping[str, str],
+    computations_by_name: Mapping[str, "_hlo.HloComputation"],
+) -> dict[str, AsyncCollectiveInfo]:
+  """Extracts `AsyncCollectiveInfo` for single-tensor async collective starts."""
+  done_of_start: dict[str, str] = {}
+  start_payloads: dict[str, list[str]] = {}
+  for name in order:
+    op = opcodes.get(name)
+    ops = operands.get(name, ())
+    if op in _ASYNC_START_OPCODES:
+      start_payloads.setdefault(name, []).extend(ops)
+    elif op == "kAsyncUpdate" and ops:
+      start_payloads.setdefault(ops[0], []).extend(ops[1:])
+    elif op in _ASYNC_DONE_OPCODES and ops:
+      src = ops[0]
+      if opcodes.get(src) == "kAsyncUpdate" and operands.get(src):
+        src = operands[src][0]
+      if opcodes.get(src) in _ASYNC_START_OPCODES:
+        done_of_start[src] = name
+
+  collectives: dict[str, AsyncCollectiveInfo] = {}
+  for name in order:
+    if opcodes.get(name) not in _ASYNC_START_OPCODES:
+      continue
+    info: AsyncCollectiveInfo | None = None
+    match = _CALLS_RE.search(inst_texts.get(name, ""))
+    if match is not None:
+      callee = computations_by_name.get(match.group(1).lstrip("%"))
+      if callee is not None:
+        params = [
+            p for p in callee.instructions() if p.opcode.name == "kParameter"
+        ]
+        if len(params) == 1:
+          root_inst = callee.root_instruction()
+          info = _collective_info_from_shapes(
+              _leading_tensor_shape(params[0].to_string()),
+              _leading_tensor_shape(root_inst.to_string()),
+          )
+    if info is None:
+      payloads = start_payloads.get(name, ())
+      done_name = done_of_start.get(name)
+      if len(payloads) == 1 and done_name is not None:
+        info = _collective_info_from_shapes(
+            _leading_tensor_shape(inst_texts.get(payloads[0], "")),
+            _leading_tensor_shape(inst_texts.get(done_name, "")),
+        )
+    if info is not None:
+      collectives[name] = info
+  return collectives
+
+
 def _build_graph(
     sequence: Sequence["_hlo.HloInstruction"],
     computations_by_name: Mapping[str, "_hlo.HloComputation"],
     fusion_cache: dict[str, bool],
     async_bodies: Collection[str] = (),
+    *,
+    is_while_body: bool = False,
+    data_formatting_opcodes: frozenset[str] = _DATA_FORMATTING_OPCODES,
 ) -> ScheduleGraph:
   """Builds a `ScheduleGraph` from a scheduled instruction sequence.
 
@@ -1512,6 +2042,7 @@ def _build_graph(
       a fence: a transfer left in flight across it would sit ahead of every
       transfer the loop issues on the same FIFO, and hold its buffer live for
       the whole loop.
+    is_while_body: Whether `sequence` is a `kWhile` body computation.
 
   Returns:
     The graph, with fences at the loops over `async_bodies`.
@@ -1521,16 +2052,20 @@ def _build_graph(
   operands = {inst.name: [o.name for o in inst.operands()] for inst in sequence}
 
   control_preds: dict[str, tuple[str, ...]] = {}
+  inst_texts: dict[str, str] = {}
   data_formatting: list[str] = []
   queues: dict[str, str] = {}
   fences: list[str] = []
   for inst in sequence:
     text = inst.to_string()
+    inst_texts[inst.name] = text
     control_preds[inst.name] = _parse_control_predecessors(text)
     opcode = inst.opcode.name
-    if opcode in _DATA_FORMATTING_OPCODES:
+    if opcode in data_formatting_opcodes:
       data_formatting.append(inst.name)
-    elif opcode == "kFusion" and _fusion_is_data_formatting(text, computations_by_name, fusion_cache):
+    elif opcode == "kFusion" and _fusion_is_data_formatting(
+        text, computations_by_name, fusion_cache, data_formatting_opcodes
+    ):
       data_formatting.append(inst.name)
     elif opcode == "kCustomCall" and _custom_call_is_data_formatting(text):
       data_formatting.append(inst.name)
@@ -1540,6 +2075,15 @@ def _build_graph(
         queues[inst.name] = queue
     elif opcode == "kWhile" and _while_body_name(text) in async_bodies:
       fences.append(inst.name)
+
+  collectives = _extract_async_collectives(
+      order, opcodes, operands, inst_texts, computations_by_name
+  )
+
+  if is_while_body:
+    _cap_modified_carry_async_dones(
+        order, opcodes, operands, inst_texts, control_preds
+    )
 
   return make_schedule_graph(
       order=order,
@@ -1551,6 +2095,8 @@ def _build_graph(
       glue=megascale_glue(sequence),
       serialized_queues=_SERIALIZED_QUEUES,
       fences=fences,
+      collectives=collectives,
+      is_while_body=is_while_body,
   )
 
 
@@ -1651,6 +2197,8 @@ def default_computation_filter(
 def transform_module(
     module: "_hlo.HloModule",
     computation_filter: Callable[["_hlo.HloModule"], Callable[["_hlo.HloComputation"], bool]] | None = None,
+    *,
+    allow_kor: bool = False,
 ) -> list[tuple[str, ScheduleGraph, RescheduleResult]]:
   """Rewrites the schedule of every selected computation in `module`.
 
@@ -1672,7 +2220,13 @@ def transform_module(
   filter_factory = computation_filter or default_computation_filter
   selects = filter_factory(module)
   computations_by_name = {c.name: c for c in module.computations()}
+  while_bodies = while_body_names(module)
   async_bodies = async_issuing_body_names(module)
+  data_formatting_opcodes = (
+      _DATA_FORMATTING_OPCODES | frozenset({"kOr"})
+      if allow_kor
+      else _DATA_FORMATTING_OPCODES
+  )
   fusion_cache: dict[str, bool] = {}
   results: list[tuple[str, ScheduleGraph, RescheduleResult]] = []
 
@@ -1686,7 +2240,14 @@ def transform_module(
     if not sequence:
       continue
 
-    graph = _build_graph(sequence, computations_by_name, fusion_cache, async_bodies)
+    graph = _build_graph(
+        sequence,
+        computations_by_name,
+        fusion_cache,
+        async_bodies,
+        is_while_body=(computation.name in while_bodies),
+        data_formatting_opcodes=data_formatting_opcodes,
+    )
     result = reschedule(graph)
     validate_order(graph, result.order)
 
@@ -1782,7 +2343,9 @@ def restamp_send_recv_aggregation(serialized_hlo: bytes, computation_names: Iter
   return proto.SerializeToString()
 
 
-def max_async_overlap_transform(serialized_hlo: bytes) -> bytes:
+def max_async_overlap_transform(
+    serialized_hlo: bytes, *, allow_kor: bool = False
+) -> bytes:
   """XLA post-scheduler transformation pass.
 
   Bubbles async starts as early as possible and async dones as late as possible
@@ -1797,7 +2360,7 @@ def max_async_overlap_transform(serialized_hlo: bytes) -> bytes:
   """
   from_proto = getattr(_hlo.HloModule, "from_serialized_hlo_module_proto")
   module: _hlo.HloModule = from_proto(serialized_hlo)
-  results = transform_module(module)
+  results = transform_module(module, allow_kor=allow_kor)
   return restamp_send_recv_aggregation(
       module.as_serialized_hlo_module_proto(),
       [name for name, _, _ in results],
@@ -1811,7 +2374,12 @@ def _blocker_label(graph: ScheduleGraph, blocker: str | None) -> str:
   return f"{blocker} ({graph.opcodes.get(blocker, '?')})"
 
 
-def debug_report(serialized_hlo: bytes, max_bundle_members: int = 6) -> str:
+def debug_report(
+    serialized_hlo: bytes,
+    max_bundle_members: int = 6,
+    *,
+    allow_kor: bool = False,
+) -> str:
   """Returns a human-readable trace of what the transform did.
 
   Args:
@@ -1823,7 +2391,7 @@ def debug_report(serialized_hlo: bytes, max_bundle_members: int = 6) -> str:
   """
   from_proto = getattr(_hlo.HloModule, "from_serialized_hlo_module_proto")
   module: _hlo.HloModule = from_proto(serialized_hlo)
-  results = transform_module(module)
+  results = transform_module(module, allow_kor=allow_kor)
 
   lines: list[str] = []
   for name, graph, result in results:

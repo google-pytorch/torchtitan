@@ -29,9 +29,13 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     annotate_region,
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    ATTENTION_QKV_A,
+    ATTENTION_WO,
+    FEED_FORWARD_W13,
     GATED_DELTA_CORE,
     GATED_DELTA_IN_PROJ,
     MOE_EXPERT_COUNTS,
+    MOE_SHARED_EXPERTS_W13,
     REMAT_REGION,
 )
 from torchtitan.models.common.moe import _batch_wise_load_balance_loss
@@ -469,6 +473,135 @@ class TestScanRematPolicy(unittest.TestCase):
         # 6 input projections tagged; 1 out_proj untagged.
         self.assertEqual(len(tagged_mm), 6)
         self.assertEqual(len(untagged_mm), 1)
+
+    def test_saves_attention_wo_without_saving_weight_gather(self):
+        """attention.wo scan region saves wo(o) matmul while keeping FSDP gathers recomputed."""
+        from torchtitan.distributed.parallelism_context import MeshAxisName
+        from torchtitan.distributed.spmd_types import spmd_mesh_group
+        from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
+            apply_wo_with_remat_region,
+        )
+        from torchtitan.models.common.linear import RowParallelLinear
+
+        # Initialize thread-local SPMD mesh stack outside `scan` (as
+        # `LayerStack._scan_spmd_mesh_window` does).
+        spmd_mesh_group(MeshAxisName.TP)
+        # Simulate SimpleFSDP's dynamic subclass wrapper on `RowParallelLinear`.
+        wo = RowParallelLinear.Config(
+            in_features=EXPERTS, out_features=EXPERTS, bias=False
+        ).build()
+        wo.__class__ = type("SimpleFSDPRowParallelLinear", (RowParallelLinear,), {})
+
+        def _wo_term(scores: torch.Tensor) -> torch.Tensor:
+            # Downstream nonlinear op (standing in for `ffn_norm(x + wo(o))`)
+            # requires `wo(...)` output in backward unless `ATTENTION_WO` saves it.
+            return torch.tanh(
+                apply_wo_with_remat_region(wo, torch.sin(scores))
+            ).sum(dim=-1, keepdim=True)
+
+        want, legacy_captured = _run(_legacy, extra=_wo_term)
+        got, captured = _run(_saving(ATTENTION_WO), extra=_wo_term)
+        self._check_same_grads(got, want)
+        # `_body` + `_wo_term` has 3 forward matmuls (each producing 2 backward
+        # dgrad/wgrad matmuls = 6) + 3 recomputed forward matmuls = 9 under
+        # `_legacy`; saving `ATTENTION_WO` eliminates `wo`'s forward recompute
+        # (`9 -> 8` `aten.mm` ops in backward) while still recomputing `sin`.
+        legacy_ops = _ops(legacy_captured[0][1])
+        recomputed_ops = _ops(captured[0][1])
+        self.assertEqual(legacy_ops.count("aten.mm.default"), 9)
+        self.assertEqual(recomputed_ops.count("aten.mm.default"), 8)
+        self.assertIn("aten.sin.default", recomputed_ops)
+
+        # Verify FX trace tags only wo's mm (not the upstream sin op).
+        x = torch.randn(4, EXPERTS)
+        with torch.fx.traceback.preserve_node_meta():
+            gm = make_fx(lambda inp: apply_wo_with_remat_region(wo, torch.sin(inp)))(x)
+        tagged_mm = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function"
+            and "mm" in str(n.target)
+            and (n.meta.get("custom") or {}).get(REMAT_REGION) == ATTENTION_WO
+        ]
+        tagged_sin = [
+            n
+            for n in gm.graph.nodes
+            if n.op == "call_function"
+            and "sin" in str(n.target)
+            and (n.meta.get("custom") or {}).get(REMAT_REGION) == ATTENTION_WO
+        ]
+        self.assertEqual(len(tagged_mm), 1)
+        self.assertEqual(len(tagged_sin), 0)
+
+    def test_saves_qkv_a_and_ffn_w13_while_recomputing_norms_and_swiglu(self):
+        """attention.qkv_a, feed_forward.w13, and moe.shared_experts.w13 save pre-act GEMMs only."""
+        from torchtitan.distributed.parallelism_context import MeshAxisName
+        from torchtitan.distributed.spmd_types import spmd_mesh_group
+        from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
+            apply_qkv_a_with_remat_region,
+        )
+        from torchtitan.models.common.feed_forward import FeedForward
+        from torchtitan.models.common.linear import (
+            ColumnParallelLinear,
+            RowParallelLinear,
+            SharedExpertRowParallelLinear,
+        )
+
+        spmd_mesh_group(MeshAxisName.TP)
+
+        # 1. attention.qkv_a saves wq_a(x) while recomputing downstream nonlinear norm.
+        wq_a = ColumnParallelLinear.Config(
+            in_features=EXPERTS, out_features=EXPERTS, bias=False
+        ).build()
+        wq_a.__class__ = type("SimpleFSDPColumnParallelLinear", (ColumnParallelLinear,), {})
+
+        def _qkv_a_term(scores: torch.Tensor) -> torch.Tensor:
+            latent = apply_qkv_a_with_remat_region(wq_a, scores)
+            return torch.tanh(latent).sum(dim=-1, keepdim=True)
+
+        want_q, leg_q = _run(_legacy, extra=_qkv_a_term)
+        got_q, cap_q = _run(_saving(ATTENTION_QKV_A), extra=_qkv_a_term)
+        self._check_same_grads(got_q, want_q)
+        self.assertEqual(
+            _ops(leg_q[0][1]).count("aten.mm.default")
+            - _ops(cap_q[0][1]).count("aten.mm.default"),
+            1,
+        )
+
+        # 2. feed_forward.w13 & moe.shared_experts.w13 save pre-SwiGLU w13(x)
+        #    while keeping SwiGLU (silu) recomputed in backward.
+        for w2_cls, expected_region in (
+            (RowParallelLinear, FEED_FORWARD_W13),
+            (SharedExpertRowParallelLinear, MOE_SHARED_EXPERTS_W13),
+        ):
+            ffn = FeedForward.Config(
+                w13=ColumnParallelLinear.Config(
+                    in_features=EXPERTS,
+                    out_features=EXPERTS,
+                    num_linears=2,
+                    bias=False,
+                ),
+                w2=w2_cls.Config(
+                    in_features=EXPERTS, out_features=EXPERTS, bias=False
+                ),
+            ).build()
+            self.assertEqual(ffn._w13_remat_region, expected_region)
+
+            def _ffn_term(scores: torch.Tensor, _m=ffn) -> torch.Tensor:
+                return _m(scores).sum(dim=-1, keepdim=True)
+
+            want_f, leg_f = _run(_legacy, extra=_ffn_term)
+            got_f, cap_f = _run(_saving(expected_region), extra=_ffn_term)
+            self._check_same_grads(got_f, want_f)
+            # Saving w13 eliminates 1 forward `aten.mm` replay in backward while
+            # SwiGLU (`aten.silu`) is still recomputed in backward!
+            self.assertEqual(
+                _ops(leg_f[0][1]).count("aten.mm.default")
+                - _ops(cap_f[0][1]).count("aten.mm.default"),
+                1,
+                msg=expected_region,
+            )
+            self.assertIn("aten.silu.default", _ops(cap_f[0][1]))
 
 
 if __name__ == "__main__":

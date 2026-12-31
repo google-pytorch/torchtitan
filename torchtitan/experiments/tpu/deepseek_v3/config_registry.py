@@ -924,24 +924,36 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   """Turns on the scan, kernel, and SparseCore levers on the BF16 EP16 recipe.
 
   - Unified ``gmm_v2`` + fused ``w13_ED2F`` expert GMMs with full-K
-    (``num_k=1``) DeepSeek-V3 TPU7x tiles and fused BF16 RoE backward gather
-    (``ep_roe_bf16_fused_bwd_gather``).
+    (``num_k=1``) DeepSeek-V3 TPU7x tiles and fused BF16 RoE forward/backward
+    gathers (``ep_roe_bf16_fused_fwd_gather``, ``ep_roe_bf16_fused_bwd_gather``).
   - Lineage-aligned dropless Ring-of-Experts (``ep_capacity_factor=2.0``,
-    ``ep_overflow_mode="chunked"``, ``ep_chunk_dw_fp32=True``), accumulating
-    expert weight gradients in FP32 across chunk 0 and overflow tail windows to
-    avoid per-window BF16 rounding (fits within 96 GiB TPU7x HBM at both 2/core
-    and 4/core thanks to ``scan_moe_cross_layer`` host-offload headroom).
-  - Splash-attention LPT microbatch balancing (``balance_attention_window=256``).
-  - SparseCore pins: EP token all-gathers and EP token reduce-scatters on SC0;
+    ``ep_overflow_mode="chunked"``), using single-launch 2-microbatch FP32
+    ``bf16_tgmm_2mb_f32`` + FP32 overflow-tail ``dW`` accumulation
+    (``fuse_tgmm_v2_dw_accum=True``, ``ep_chunk_dw_fp32=False``) on ``<= 2``
+    sequences/core (``gbs1024``) and ``ep_chunk_dw_fp32=True``
+    (``fuse_tgmm_v2_dw_accum=False``) on ``4`` sequences/core (``gbs2048``).
+  - Splash-attention LPT microbatch balancing (``balance_attention_window=256``),
+    ``TT_MLA_SPLASH_FWD_BLOCK=512`` / ``TT_MLA_SPLASH_BWD_BLOCK=512``,
+    ``PallasCrossEntropyLoss`` ``fwd_block_sizes=(2048, 1024, 2048)``, and
+    ``xla_tpu_enable_sparse_core_reduce_scatter_padding=true``.
+  - SparseCore pins: EP token all-gathers and EP reduce-scatters on SC0;
     expert-FSDP and 512-way dense weight all-gathers and expert weight-gradient
-    reduce-scatters on SC1, with row-major layouts at the call boundary.
-  - Cross-layer 2-microbatch MoE combine carry (``scan_moe_cross_layer``) paired
-    with 3-parameter deferred grad reduce (``w13_ED2F``, ``w2_EFD``,
-    ``attention.wo.weight``), host-offloaded ``layer_input`` + ``layer_output``,
-    and ``log_required_ep_capacity_factor=False``.
+    reduce-scatters on SC1, plus ``"fsdp_rs"`` splitting deferred 512-way dense
+    FP32 reduce-scatters across SC0 (``[48, 128) MiB``) and SC1 (``>= 128 MiB``)
+    on ``<= 2`` sequences/core (``gbs1024``).
+  - Cross-layer 2-microbatch MoE combine carry (``scan_moe_cross_layer``),
+    backward EP dispatch token all-gather prefetch (``scan_backward_ep_prefetch``),
+    host-offloaded ``layer_input`` + ``layer_output``, and batch-gated deferred
+    FP32 grad reduce / selective remat (7 deferred parameters and 8 saved
+    regions on ``<= 2`` sequences/core ``gbs1024``; 3 deferred parameters and 2
+    saved regions on ``4`` sequences/core ``gbs2048`` to avoid adding HBM
+    buffers on the larger microbatch).
   - Forward and backward weight prefetch one scan step early, including
-    functionalized ``*_copy`` view chains and ``>= 1 MiB`` 1-D weight gathers
-    (required so cross-layer carry prefetches all 10 MoE / 7 dense weights).
+    functionalized ``*_copy`` view chains, ``>= 1 MiB`` 1-D weight gathers
+    (required so cross-layer carry prefetches all 10 MoE / 7 dense weights),
+    and ``max_async_overlap_allow_kor=True`` on ``<= 2`` sequences/core
+    (``gbs1024``) only (kept ``False`` on ``gbs2048`` to avoid OOM from earlier
+    weight-buffer overlap with peak activations).
   - Replicated 1-D per-layer norms (``scan_replicate_1d_params``) with their
     FP32 grad all-reduce hoisted outside the scan loop.
   - Recomputed backward MoE pipeline ties dropped, microbatch weight gradients
@@ -956,30 +968,62 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
     experts.use_fused_w13 = True
     experts.gmm_v2_tilings = _DSV3_BF16_GMM_V2_TILINGS
   config.dataloader.balance_attention_window = 256
+  is_small_batch = (
+      config.training.num_tokens_per_microbatch_per_dp_rank <= 2 * 4096
+  )
   tpu = config.tpu_config
   tpu.ep_capacity_factor = 2.0
   tpu.ep_overflow_mode = "chunked"
-  tpu.ep_chunk_dw_fp32 = True
+  # When fuse_tgmm_v2_dw_accum is active (<= 2 sequences/core), bf16_tgmm_2mb_f32
+  # accumulates dW13/dW2 across both microbatches in FP32 VMEM and outputs FP32
+  # directly; keep ep_chunk_dw_fp32=False so FX matches the bf16 -> cast(f32) chain.
+  tpu.ep_chunk_dw_fp32 = not is_small_batch
   tpu.ep_roe_bf16_fused_bwd_gather = True
+  tpu.ep_roe_bf16_fused_fwd_gather = True
   tpu.log_required_ep_capacity_factor = False
   config.compile.dual_sc_collectives = DualSparseCoreConfig(
       enabled=True,
-      pin_ops=("ag", "ep_rs", "efsdp_rs"),
+      pin_ops=(
+          ("ag", "ep_rs", "efsdp_rs", "fsdp_rs")
+          if is_small_batch
+          else ("ag", "ep_rs", "efsdp_rs")
+      ),
       ep_group_size=16,
       # The default sizes plus 512: the dense weights shard over all 512
       # ranks, and their gathers left on SC0 delay the EP token gathers.
       fsdp_group_sizes=(8, 32, 64, 128, 512),
       only_bf16=False,
-      # Below 4 MiB the router weight's 512-way gather (3.5 MiB) is also
-      # pinned, and the SparseCore compile fails on it (libtpu 0.0.51 and
-      # 0.0.55; the cause inside the compiler is not known).
+      # Below 4 MiB, 128-minor-aligned 1-D / [1, N] FSDP BF16 weight gathers
+      # >= 1 MiB (e.g. 3.5 MiB router.gate) are reshaped to 2-D on SC1.
       min_bytes=4 * 1024**2,
+      # Split deferred 512-way dense FP32 reduce-scatters >= 48 MiB across SC0
+      # and SC1: [48 MiB, 128 MiB) (shared.w2 56 MiB, wkv_b 64 MiB, shared.w13
+      # 112 MiB) serialize cleanly on SC0 without SC0 x SC1 shared Y-axis ICI
+      # contention, while [128 MiB, 1.5 GiB] (wq_b 144 MiB, dWo 448 MiB) pin to
+      # SC1 in the early sandwich window; <= 42 MiB wq_a/wkv_a/router.gate stay unpinned.
+      fsdp_rs_min_bytes=48 * 1024**2,
+      fsdp_rs_sc0_max_bytes=128 * 1024**2 if is_small_batch else 0,
       layout_pin="outer",
   )
+  # Gate HBM-adding levers (7-param deferred FP32 grad reduce and 8-region
+  # selective remat) to <= 2 sequences/core (gbs1024, ~85.5 GiB/core) so the
+  # 4 sequences/core recipe (gbs2048, ~93.2 GiB/core) stays within 96 GiB HBM.
   config.compile.scan_deferred_grad_reduce = (
-      "moe.routed_experts.inner_experts.w13_ED2F",
-      "moe.routed_experts.inner_experts.w2_EFD",
-      "attention.wo.weight",
+      (
+          "moe.routed_experts.inner_experts.w13_ED2F",
+          "moe.routed_experts.inner_experts.w2_EFD",
+          "attention.wo.weight",
+          "attention.wq_b.weight",
+          "attention.wkv_b.weight",
+          "moe.shared_experts.w13.weight",
+          "moe.shared_experts.w2.weight",
+      )
+      if is_small_batch
+      else (
+          "moe.routed_experts.inner_experts.w13_ED2F",
+          "moe.routed_experts.inner_experts.w2_EFD",
+          "attention.wo.weight",
+      )
   )
   config.compile.scan_backward_weight_prefetch = True
   config.compile.scan_forward_weight_prefetch = True
@@ -987,15 +1031,41 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.compile.scan_weight_prefetch_min_1d_bytes = 1024**2
   config.compile.scan_backward_drop_pipeline_ties = True
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
+  config.compile.scan_backward_ep_prefetch = True
+  config.compile.fuse_tgmm_v2_dw_accum = is_small_batch
+  config.compile.max_async_overlap_allow_kor = is_small_batch
   config.compile.scan_fuse_fp32_grad_accum = True
   config.compile.scan_replicate_1d_params = True
   config.compile.scan_moe_cross_layer = True
-  config.compile.save_regions = ("attention.inner_attention", "layer_output")
+  config.compile.save_regions = (
+      (
+          "attention.inner_attention",
+          "attention.wo",
+          "attention.qkv_a",
+          "feed_forward.w13",
+          "moe.shared_experts.w13",
+          "moe.routing",
+          "moe.roe_routing",
+          "layer_output",
+      )
+      if is_small_batch
+      else ("attention.inner_attention", "layer_output")
+  )
   config.compile.scan_offload = ("layer_input", "layer_output")
   config.compile.scan_offload_min_bytes = 1
+  if isinstance(config.loss, PallasCrossEntropyLoss.Config):
+    config.loss.fwd_block_sizes = (2048, 1024, 2048)
+  config.env_vars = tpu_flags.merge_flags(
+      config.env_vars,
+      {
+          "TT_MLA_SPLASH_FWD_BLOCK": "512",
+          "TT_MLA_SPLASH_BWD_BLOCK": "512",
+      },
+  )
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,
       xla_sink_broadcast_of_constant_into_while_loop=False,
+      xla_tpu_enable_sparse_core_reduce_scatter_padding=True,
   )
   return config
 

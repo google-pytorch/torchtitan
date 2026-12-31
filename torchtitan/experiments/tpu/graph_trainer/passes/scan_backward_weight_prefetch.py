@@ -61,7 +61,10 @@ from torch._inductor.fx_passes.bucketing import (
     is_all_gather_into_tensor,
     is_wait_tensor,
 )
-from torch_tpu._internal.compile.scan import SCAN_REVERSE_ANNOTATION
+try:
+    from torch_tpu._internal.compile.scan import SCAN_REVERSE_ANNOTATION
+except ImportError:
+    SCAN_REVERSE_ANNOTATION = "torch_tpu_scan_reverse"
 
 from torchtitan.experiments.tpu.graph_trainer.collectives import op_name
 from torchtitan.experiments.tpu.graph_trainer.passes.expert_all_gathers_under_splash import (

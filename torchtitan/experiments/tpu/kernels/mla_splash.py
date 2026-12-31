@@ -79,6 +79,7 @@ backward.
 """
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -735,6 +736,62 @@ def _rope_packed(q, cos, sin, dr, *, scale, interpret):
   )(q, cos, sin)
 
 
+def _delta_kernel(o_ref, do_ref, d_ref, *, heads):
+  """``sum_d(do * o)`` in f32 per token and head on one ``[rows, heads * 128]``
+  block, written straight to ``d [heads, 1, rows]``."""
+  for h in range(heads):
+    cols = slice(h * NUM_LANES, (h + 1) * NUM_LANES)
+    d_h = jnp.sum(
+        do_ref[:, cols].astype(jnp.float32) * o_ref[:, cols].astype(jnp.float32),
+        axis=-1,
+        keepdims=True,
+    )
+    d_ref[h] = jnp.transpose(
+        jnp.broadcast_to(d_h, (d_h.shape[0], NUM_LANES))
+    )[:1, :]
+
+
+def _delta_blocks(s, heads, itemsize):
+  """``(rows, heads_per_step)`` for ``_delta_packed`` within VMEM limit."""
+  limit = _VMEM_LIMIT_FRACTION * (_vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES)
+  for rows in (r for r in (1024, 512, 256, 128) if s % r == 0):
+    for hp in (16, 8, 4, 2, 1):
+      if heads % hp == 0 and rows * hp * NUM_LANES * (4 * itemsize + 8) <= limit:
+        return rows, hp
+  raise ValueError(
+      f"no delta block of 128 to 1024 rows fits {limit / 2**20:.0f} MiB of "
+      f"VMEM at S={s}, H={heads}, {itemsize}-byte o/do")
+
+
+def _delta_packed(o, do, *, interpret):
+  """``d = sum(do * o, axis=-1)`` as ``[B, H, 1, S]`` f32 from packed ``[B, S, H*128]``.
+
+  A Pallas kernel rather than ``jnp.sum``: XLA's reduction to ``[S, H]{1,0}``
+  demands ``{3,2,1,0:T(8,128)}`` on ``[S//8, 8, H, 128]``, inserting a 256 MiB
+  f32 materialization + ``{3,1,2,0}->{3,2,1,0}`` copy on ``do`` and a 128 MiB
+  ``{3,1,2,0}->{3,2,1,0}`` copy on saved ``o`` per microbatch per layer.
+  """
+  b, s, width = o.shape
+  h = width // NUM_LANES
+  rows, hp = _delta_blocks(s, h, o.dtype.itemsize)
+  cap = _vmem_capacity_bytes()
+  return pl.pallas_call(
+      functools.partial(_delta_kernel, heads=hp),
+      grid=(b, s // rows, h // hp),
+      in_specs=[
+          pl.BlockSpec((None, rows, hp * NUM_LANES), lambda b_, r, g: (b_, r, g)),
+          pl.BlockSpec((None, rows, hp * NUM_LANES), lambda b_, r, g: (b_, r, g)),
+      ],
+      out_specs=pl.BlockSpec((None, hp, 1, rows), lambda b_, r, g: (b_, g, 0, r)),
+      out_shape=jax.ShapeDtypeStruct((b, h, 1, s), jnp.float32),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "parallel", "parallel"),
+          vmem_limit_bytes=(None if cap is None
+                            else int(_VMEM_LIMIT_FRACTION * cap))),
+      interpret=interpret, name="mla_delta_d",
+  )(o, do)
+
+
 def _round_up(x, m):
   return -(-x // m) * m
 
@@ -808,20 +865,34 @@ def _rope_blocks(s, heads, dr, itemsize):
       f"VMEM at S={s}, H={heads}, Dr={dr}, {itemsize}-byte q")
 
 
-def forward_tiles(s, heads, dr):
+def forward_tiles(s, heads, dr, *, max_block=None):
   """``(block_q, block_kv, heads_per_step)`` for ``mla_splash_fwd``."""
-  return _fit_block(s, 1024), _fit_block(s, 1024), _heads_per_step(heads, dr, 4)
+  if max_block is None:
+    env_blk = os.environ.get("TT_MLA_SPLASH_FWD_BLOCK", "")
+    max_block = int(env_blk) if env_blk else 1024
+  return (
+      _fit_block(s, max_block),
+      _fit_block(s, max_block),
+      _heads_per_step(heads, dr, 4),
+  )
 
 
-def backward_tiles(s, heads, dr, itemsize=2):
+def backward_tiles(s, heads, dr, itemsize=2, *, max_block=None):
   """``(block_q, block_kv, heads_per_step, split)`` for ``mla_splash_bwd``.
 
-  The fused backward at 4 heads x 1024 / 512 when it fits, else at 2 heads x
+  The fused backward at 4 heads x 1024 / 512 when it fits (capped by
+  ``max_block`` or ``TT_MLA_SPLASH_BWD_BLOCK`` when set), else at 2 heads x
   1024 / 1024, else the split backward at 4 heads x 1024 / 1024 (the fastest
   of each on TPU7x for S 2K-32K, H 128).
   """
+  if max_block is None:
+    env_blk = os.environ.get("TT_MLA_SPLASH_BWD_BLOCK", "")
+    max_block = int(env_blk) if env_blk else 1024
   cap = _vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES
-  for most, bq, bkv in ((4, 1024, 512), (2, 1024, 1024)):
+  for most, bq, bkv in (
+      (4, min(1024, max_block), min(512, max_block)),
+      (2, min(1024, max_block), min(1024, max_block)),
+  ):
     try:
       hp = _heads_per_step(heads, dr, most)
     except ValueError:  # Cannot pack q, e.g. 2 heads at Dr 32 / 96.
@@ -830,7 +901,8 @@ def backward_tiles(s, heads, dr, itemsize=2):
     if (_fused_bwd_vmem_bytes(s, bq, bkv, hp, dr, itemsize)
         <= _FUSED_BWD_VMEM_BUDGET * cap):
       return bq, bkv, hp, False
-  return (_fit_block(s, 1024), _fit_block(s, 1024),
+  return (_fit_block(s, min(1024, max_block)),
+          _fit_block(s, min(1024, max_block)),
           _heads_per_step(heads, dr, 4), True)
 
 
@@ -1024,9 +1096,7 @@ def mla_splash_bwd(q, kv, k_pe, cos, sin, segment_ids, o, lse, do, *,
   width = 2 * NUM_LANES
   qw = heads * (dn + dr)
   segment_ids = segment_ids.astype(jnp.int32)
-  d = jnp.einsum("bshd,bshd->bhs",
-                 do.reshape(b, s, h, NUM_LANES).astype(jnp.float32),
-                 o.reshape(b, s, h, NUM_LANES).astype(jnp.float32))[:, :, None, :]
+  d = _delta_packed(o, do, interpret=interpret)
   cap = _vmem_capacity_bytes()
   if split is None:
     split = cap is not None and _fused_bwd_vmem_bytes(

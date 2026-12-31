@@ -179,6 +179,17 @@ def register_parallel_meshes(world_mesh, global_meshes, single_axis_meshes) -> N
 
 
 _LAYOUT_PIN_MODES = ("off", "outer", "both")
+# Minimum input byte size for pinning sub-`min_bytes` rank>=2 EP reduce-scatters
+# when `pin_ep_rs` is enabled (matches XLA's 16 KiB SC RS offload floor).
+_SMALL_EP_RS_MIN_BYTES = 16 * 1024
+# Minimum gathered byte size for reshaping and pinning sub-`min_bytes` 1-D or
+# degenerate `[1, N]` FSDP BF16 weight all-gathers (e.g. 3.5 MiB `router.gate`
+# `bf16[3584] -> bf16[1835008]`) as 128-column-aligned 2-D `SC1` collectives
+# (matches `scan_weight_prefetch_min_1d_bytes = 1 MiB`).
+_SMALL_FSDP_BF16_AG_MIN_BYTES = 1024 * 1024
+# Upper bound for manual `sparseoffload` FSDP reduce-scatters (SparseCore rejects
+# >= 2 GiB single-tensor collectives such as 3.45 GiB `f32[129280, 7168]` vocab grads).
+_FSDP_RS_MAX_BYTES = 1536 * 1024 * 1024
 _LAYOUT_SKIP_REASONS = (
     "layout_skip_dtype",
     "layout_skip_rank",
@@ -198,11 +209,14 @@ class DualScPinConfig:
   fsdp_group_sizes: frozenset[int] = frozenset({8, 32, 64, 128})
   fsdp_group_sizes_auto: bool = False
   min_bytes: int = 262144
+  fsdp_rs_min_bytes: int = 48 * 1024 * 1024
+  fsdp_rs_sc0_max_bytes: int = 0
   only_bf16: bool = True
   pin_ag: bool = True
   pin_rs: bool = True
   pin_ep_rs: bool = False
   pin_efsdp_rs: bool = False
+  pin_fsdp_rs: bool = False
   offload_small_ep_rs: bool = False
   layout_pin: str = "off"
   layout_pin_min_bytes: int = 2 * 1024 * 1024
@@ -222,11 +236,14 @@ class DualScPinConfig:
         fsdp_group_sizes=frozenset(config.fsdp_group_sizes),
         fsdp_group_sizes_auto=config.fsdp_group_sizes_auto,
         min_bytes=config.min_bytes,
+        fsdp_rs_min_bytes=getattr(config, "fsdp_rs_min_bytes", 48 * 1024 * 1024),
+        fsdp_rs_sc0_max_bytes=getattr(config, "fsdp_rs_sc0_max_bytes", 0),
         only_bf16=config.only_bf16,
         pin_ag="ag" in ops,
         pin_rs="rs" in ops,
         pin_ep_rs="ep_rs" in ops,
         pin_efsdp_rs="efsdp_rs" in ops,
+        pin_fsdp_rs="fsdp_rs" in ops,
         offload_small_ep_rs=config.offload_small_ep_rs,
         layout_pin=config.layout_pin,
         layout_pin_min_bytes=config.layout_pin_min_bytes,
@@ -837,8 +854,8 @@ def _annotate_donated_inputs_ir(
     main_op.arg_attrs = ir.ArrayAttr.get(existing)
 
 
-def _tensor_type_nbytes(ir, ty) -> tuple[int, str] | None:
-  """Returns ``(nbytes, dtype_str)`` for static or bounded ``RankedTensorType``."""
+def _tensor_type_dims(ir, ty) -> tuple[list[int], str] | None:
+  """Returns ``(dims, dtype_str)`` for static or bounded ``RankedTensorType``."""
   if not isinstance(ty, ir.RankedTensorType):
     return None
   rt = ir.RankedTensorType(ty)
@@ -875,6 +892,15 @@ def _tensor_type_nbytes(ir, ty) -> tuple[int, str] | None:
       dims.append(bounds[idx])
     else:
       return None
+  return dims, dtype
+
+
+def _tensor_type_nbytes(ir, ty) -> tuple[int, str] | None:
+  """Returns ``(nbytes, dtype_str)`` for static or bounded ``RankedTensorType``."""
+  parsed = _tensor_type_dims(ir, ty)
+  if parsed is None:
+    return None
+  dims, dtype = parsed
   return math.prod(dims) * _DTYPE_BYTES[dtype], dtype
 
 
@@ -910,6 +936,7 @@ def _empty_stats(pin_config: DualScPinConfig) -> dict[str, int]:
       "sc_small_ep_rs": 0,
       "ep_sized_non_ep": 0,
       "skipped_small_or_dtype": 0,
+      "skipped_unaligned_ag": 0,
       "skipped_unmatched_group": 0,
       "skipped_unparsed": 0,
   }
@@ -981,6 +1008,110 @@ def _layout_pin_skip_reason(
   if any(d != 1 for dims in (in_dims, out_dims) for d in dims[:coll_dim]):
     return "layout_skip_leading_dims"
   return None
+
+
+def _is_sc_ag_rank_supported(ir, op) -> bool:
+  """Checks XLA SparseCore AllGather effective-rank requirements.
+
+  XLA's SparseCore ``PartitionAllGather`` rejects 1-D and degenerate ``[1, N]``
+  all-gathers (effective rank < 2, e.g. flattened ``router.gate``
+  ``bf16[3584] -> bf16[1835008]`` or ``bf16[1, 3584] -> bf16[1, 1835008]``)
+  when manually outlined into a ``sparseoffload`` region below 4 MiB. Unlike
+  reduce-scatter, 2-D all-gathers with ``in_dims[-2] % 8 != 0`` (e.g. ``wkv_a``
+  ``bf16[14, 576]``) and bounded 2-D dynamic all-gathers remain supported.
+  """
+  in_parsed = _tensor_type_dims(ir, op.operands[0].type)
+  out_parsed = _tensor_type_dims(ir, op.results[0].type)
+  if in_parsed is None or out_parsed is None:
+    return False
+  in_dims, _ = in_parsed
+  out_dims, _ = out_parsed
+  if len(in_dims) < 2 or len(out_dims) != len(in_dims):
+    return False
+  if any(d <= 0 for d in in_dims) or any(d <= 0 for d in out_dims):
+    return False
+  if sum(1 for d in out_dims if d > 1) < 2:
+    return False
+  return True
+
+
+def _small_fsdp_bf16_ag_2d_shapes(
+    ir, op, group_size: int
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+  """Returns 128-minor-aligned 2-D `(in_shape, out_shape)` for 1-D/`[1, N]` BF16 AGs.
+
+  Flattened FSDP BF16 weight gathers such as 3.5 MiB ``router.gate``
+  (``bf16[3584] -> bf16[1835008]`` or ``bf16[1, 3584] -> bf16[1, 1835008]``)
+  cannot be outlined directly at rank 1 / ``[1, N]`` and otherwise fall back to
+  XLA auto-offload as ``bf16[1, 3584] -> bf16[1, 1835008]`` + ``kReduce`` on
+  ``SC0`` in Forward. Reshaping ``N_in = R * 128`` (with ``R >= 8``, e.g.
+  ``[28, 128] -> [14336, 128]``) lowers both outer reshapes to zero-cost
+  ``kBitcast``s on TensorCore while letting ``SC1`` execute a valid rank-2
+  ``OFFLOAD_MANUAL`` ``all-gather``.
+  """
+  in_ty = op.operands[0].type
+  out_ty = op.results[0].type
+  if not isinstance(in_ty, ir.RankedTensorType) or not isinstance(
+      out_ty, ir.RankedTensorType
+  ):
+    return None
+  in_rt = ir.RankedTensorType(in_ty)
+  out_rt = ir.RankedTensorType(out_ty)
+  if str(in_rt.element_type) != "bf16" or str(out_rt.element_type) != "bf16":
+    return None
+  dyn_size = ir.ShapedType.get_dynamic_size()
+  in_dims = list(in_rt.shape)
+  out_dims = list(out_rt.shape)
+  if any(d == dyn_size or d <= 0 for d in in_dims + out_dims):
+    return None
+  try:
+    coll_dim = int(ir.IntegerAttr(op.attributes["all_gather_dim"]).value)
+  except (KeyError, TypeError, ValueError):
+    return None
+  if len(in_dims) == 1 and len(out_dims) == 1 and coll_dim == 0:
+    n_in, n_out = int(in_dims[0]), int(out_dims[0])
+  elif (
+      len(in_dims) == 2
+      and len(out_dims) == 2
+      and in_dims[0] == 1
+      and out_dims[0] == 1
+      and coll_dim == 1
+  ):
+    n_in, n_out = int(in_dims[1]), int(out_dims[1])
+  else:
+    return None
+  if group_size <= 1 or n_out != group_size * n_in:
+    return None
+  if n_in % 128 != 0 or n_in // 128 < 8:
+    return None
+  in_rows = n_in // 128
+  return ((in_rows, 128), (group_size * in_rows, 128))
+
+
+def _is_sc_fsdp_rs_supported(ir, op) -> bool:
+  """Checks row-major (8, 128)-tile-aligned >=2D FSDP reduce-scatter requirements."""
+  in_parsed = _tensor_type_dims(ir, op.operands[0].type)
+  out_parsed = _tensor_type_dims(ir, op.results[0].type)
+  if in_parsed is None or out_parsed is None:
+    return False
+  in_dims, _ = in_parsed
+  out_dims, _ = out_parsed
+  rank = len(in_dims)
+  if rank < 2 or len(out_dims) != rank:
+    return False
+  if any(d <= 0 for d in in_dims) or any(d <= 0 for d in out_dims):
+    return False
+  if any(dims[-1] % 128 or dims[-2] % 8 for dims in (in_dims, out_dims)):
+    return False
+  try:
+    coll_dim = ir.IntegerAttr(op.attributes["scatter_dimension"]).value
+  except (KeyError, TypeError, ValueError):
+    return False
+  if not 0 <= coll_dim < rank:
+    return False
+  if any(d != 1 for dims in (in_dims, out_dims) for d in dims[:coll_dim]):
+    return False
+  return True
 
 
 def _layout_constraint(ir, value):
@@ -1073,6 +1204,7 @@ def _rewrite_dual_sc_collectives_ir(
         and not pin_config.pin_rs
         and not pin_config.pin_ep_rs
         and not pin_config.pin_efsdp_rs
+        and not pin_config.pin_fsdp_rs
         and not can_small_ep_rs
     ):
       continue
@@ -1105,6 +1237,8 @@ def _rewrite_dual_sc_collectives_ir(
     )
 
     efsdp_rs_pinned = False
+    fsdp_rs_pinned = False
+    ag_2d_shapes: tuple[tuple[int, int], tuple[int, int]] | None = None
     if is_small_ep_rs:
       core_ids = [0, 1]
       core_id_mutability = True
@@ -1121,21 +1255,71 @@ def _rewrite_dual_sc_collectives_ir(
           and efsdp_size is not None
           and group_size == efsdp_size
       )
+      is_fsdp_rs = (
+          pin_config.pin_fsdp_rs
+          and op_kind == "reduce_scatter"
+          and not is_ep
+          and not is_efsdp_rs
+          and group_size in fsdp_sizes
+          and max_bytes >= max(pin_config.min_bytes, pin_config.fsdp_rs_min_bytes)
+          and max_bytes <= _FSDP_RS_MAX_BYTES
+          and _is_sc_fsdp_rs_supported(ir, op)
+      )
       if op_kind == "reduce_scatter" and not (
           pin_config.pin_rs
           or (pin_config.pin_ep_rs and is_ep)
           or is_efsdp_rs
+          or is_fsdp_rs
       ):
         continue
-      if max_bytes < pin_config.min_bytes or (
-          pin_config.only_bf16 and dtype != "bf16"
+      # Exempt rank>=2 EP reduce-scatters >= 16 KiB (e.g. 2.0 MiB RoE router
+      # score-grad `f32[65536, 8] -> f32[4096, 8]`) from `min_bytes` (4 MiB)
+      # when `ep_rs` is explicitly pinned, so XLA auto-offload never assigns
+      # mid-layer EP score-grad RS onto `SC1` ahead of `mla_splash_bwd`.
+      is_pin_small_ep_rs = (
+          pin_config.pin_ep_rs
+          and op_kind == "reduce_scatter"
+          and is_ep
+          and max_bytes >= _SMALL_EP_RS_MIN_BYTES
+          and _is_sc_ag_rank_supported(ir, op)
+      )
+      # Exempt >= 1 MiB 128-minor-aligned 1-D / `[1, N]` FSDP BF16 weight
+      # all-gathers (e.g. 3.5 MiB `router.gate` `bf16[3584] -> bf16[1835008]`)
+      # from `min_bytes` (4 MiB) by reshaping around the outlined `SC1` call to
+      # 2-D `[N_in // 128, 128] -> [N_out // 128, 128]`.
+      if (
+          op_kind == "all_gather"
+          and not is_ep
+          and group_size in fsdp_sizes
+          and dtype == "bf16"
+          and max_bytes >= _SMALL_FSDP_BF16_AG_MIN_BYTES
+          and not _is_sc_ag_rank_supported(ir, op)
       ):
+        ag_2d_shapes = _small_fsdp_bf16_ag_2d_shapes(ir, op, group_size)
+      is_pin_small_fsdp_ag = ag_2d_shapes is not None
+      if (
+          not is_pin_small_ep_rs
+          and not is_pin_small_fsdp_ag
+          and max_bytes < pin_config.min_bytes
+      ) or (pin_config.only_bf16 and dtype != "bf16"):
         stats["skipped_small_or_dtype"] += 1
+        continue
+      if (
+          op_kind == "all_gather"
+          and not is_pin_small_fsdp_ag
+          and max_bytes < 4 * 1024**2
+          and not _is_sc_ag_rank_supported(ir, op)
+      ):
+        stats["skipped_unaligned_ag"] += 1
         continue
 
       if not is_ep and group_size == pin_config.ep_group_size:
         stats["ep_sized_non_ep"] += 1
-      if is_ep:
+      if is_ep or (
+          is_fsdp_rs
+          and pin_config.fsdp_rs_sc0_max_bytes > 0
+          and max_bytes < pin_config.fsdp_rs_sc0_max_bytes
+      ):
         core_id = 0
       elif is_efsdp_rs or group_size in fsdp_sizes:
         core_id = 1
@@ -1144,6 +1328,7 @@ def _rewrite_dual_sc_collectives_ir(
         continue
 
       efsdp_rs_pinned = is_efsdp_rs
+      fsdp_rs_pinned = is_fsdp_rs
       core_ids = [core_id]
       core_id_mutability = False
       tag = "ag" if op_kind == "all_gather" else "rs"
@@ -1153,22 +1338,76 @@ def _rewrite_dual_sc_collectives_ir(
 
     pin_outer = False
     if pin_config.layout_pin != "off":
-      skip_reason = _layout_pin_skip_reason(ir, op, max_bytes, pin_config)
-      if skip_reason is None:
-        pin_outer = True
-        stats["layout_pinned"] += 1
+      if ag_2d_shapes is not None:
+        stats["layout_skip_rank"] += 1
       else:
-        stats[skip_reason] += 1
+        skip_reason = _layout_pin_skip_reason(ir, op, max_bytes, pin_config)
+        if skip_reason is None:
+          pin_outer = True
+          stats["layout_pinned"] += 1
+        else:
+          stats[skip_reason] += 1
     pin_inner = pin_outer and pin_config.layout_pin == "both"
-    # efsdp_rs can also pin dense weight-gradient reduce-scatters (same group
-    # size as the expert ones; see ``is_efsdp_rs``). XLA computes some of
+    # efsdp_rs / fsdp_rs can also pin dense weight-gradient reduce-scatters
+    # (see ``is_efsdp_rs`` / ``is_fsdp_rs``). XLA computes some of
     # those column-major (e.g. f32[7168,576]{0,1}) and then fuses the
     # relayout copy into the SparseCore program, which the SC compiler rejects
     # ("window being smaller than the corresponding tile dimension").
     # Row-major at the call boundary keeps that copy on the TensorCore, as
     # XLA's own SC offload does; row-major operands (the expert gradients) are
     # unchanged.
-    pin_outer = pin_outer or efsdp_rs_pinned
+    pin_outer = pin_outer or efsdp_rs_pinned or fsdp_rs_pinned
+
+    backend_cfg_json = json.dumps(
+        {
+            "sparse_core_config": {
+                "core_ids": core_ids,
+                "core_id_mutability": core_id_mutability,
+            }
+        }
+    )
+    if ag_2d_shapes is not None:
+      in_2d, out_2d = ag_2d_shapes
+      elem_ty = ir.RankedTensorType(operand.type).element_type
+      in_2d_ty = ir.RankedTensorType.get(list(in_2d), elem_ty)
+      out_2d_ty = ir.RankedTensorType.get(list(out_2d), elem_ty)
+      ag_attrs = dict(_iter_op_attributes(op))
+      ag_attrs["all_gather_dim"] = ir.IntegerAttr.get(
+          ir.IntegerType.get_signless(64), 0
+      )
+      fn_type = ir.FunctionType.get([in_2d_ty], [out_2d_ty])
+      with ir.InsertionPoint(module.body), op.location:
+        helper = func.FuncOp(fn_name, fn_type, visibility="private")
+        entry = helper.add_entry_block(arg_locs=[op.location])
+        with ir.InsertionPoint(entry):
+          ag_op = ir.Operation.create(
+              "stablehlo.all_gather",
+              results=[out_2d_ty],
+              operands=[entry.arguments[0]],
+              attributes=ag_attrs,
+          )
+          func.ReturnOp([ag_op.results[0]])
+      with ir.InsertionPoint(op), op.location:
+        reshaped_in = ir.Operation.create(
+            "stablehlo.reshape",
+            results=[in_2d_ty],
+            operands=[operand],
+        ).results[0]
+        call = func.CallOp(helper, [reshaped_in])
+        call.operation.attributes["mhlo.frontend_attributes"] = ir.DictAttr.get(
+            {
+                "_xla_compute_type": ir.StringAttr.get("sparseoffload"),
+                "backend_config": ir.StringAttr.get(backend_cfg_json),
+            }
+        )
+        call_out = ir.Operation.create(
+            "stablehlo.reshape",
+            results=[result.type],
+            operands=[call.results[0]],
+        ).results[0]
+      result.replace_all_uses_with(call_out)
+      op.erase()
+      continue
 
     fn_type = ir.FunctionType.get([operand.type], [result.type])
     with ir.InsertionPoint(module.body), op.location:
@@ -1185,14 +1424,6 @@ def _rewrite_dual_sc_collectives_ir(
           helper_out = _layout_constraint(ir, helper_out)
         func.ReturnOp([helper_out])
 
-    backend_cfg_json = json.dumps(
-        {
-            "sparse_core_config": {
-                "core_ids": core_ids,
-                "core_id_mutability": core_id_mutability,
-            }
-        }
-    )
     with ir.InsertionPoint(op), op.location:
       call_in = _layout_constraint(ir, operand) if pin_outer else operand
       call = func.CallOp(helper, [call_in])

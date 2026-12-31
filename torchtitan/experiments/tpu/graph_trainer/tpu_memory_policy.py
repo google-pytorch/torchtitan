@@ -39,10 +39,14 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_host_offload import (
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    ATTENTION_QKV_A,
+    ATTENTION_WO,
+    FEED_FORWARD_W13,
     FEED_FORWARD_W2,
     MOE_EP_DISPATCH,
     MOE_ROE_ROUTING,
     MOE_ROUTING,
+    MOE_SHARED_EXPERTS_W13,
     REMAT_REGION,
 )
 
@@ -101,7 +105,12 @@ def select_route_permutations(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
     up in the logged candidate counts and logical bytes.
     """
     return [
-        node for node in _forward_call_nodes(gm) if _in_remat_region(node, MOE_ROUTING)
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, MOE_ROUTING)
+        and not matches_module_fqn_pattern(
+            _ROUTER_FQN_PATTERN, _get_module_fqn(node)
+        )
     ]
 
 
@@ -381,6 +390,60 @@ INDEXER_MASK_REGION = SaveRegion(
 )
 
 
+def select_attention_wo(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the attention output-projection nodes marked with ``ATTENTION_WO``."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, ATTENTION_WO)
+    ]
+
+
+ATTENTION_WO_REGION = SaveRegion(
+    name=ATTENTION_WO, select=select_attention_wo
+)
+
+
+def select_attention_qkv_a(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the MLA ``wq_a`` / ``wkv_a`` projection nodes marked with ``ATTENTION_QKV_A``."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, ATTENTION_QKV_A)
+    ]
+
+
+ATTENTION_QKV_A_REGION = SaveRegion(
+    name=ATTENTION_QKV_A, select=select_attention_qkv_a
+)
+
+
+def select_ffn_w13(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return the FFN pre-SwiGLU ``w13`` projection nodes marked with ``FEED_FORWARD_W13``."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, FEED_FORWARD_W13)
+    ]
+
+
+FFN_W13_REGION = SaveRegion(name=FEED_FORWARD_W13, select=select_ffn_w13)
+
+
+def select_moe_shared_experts_w13(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
+    """Return shared-expert pre-SwiGLU ``w13`` nodes marked with ``MOE_SHARED_EXPERTS_W13``."""
+    return [
+        node
+        for node in _forward_call_nodes(gm)
+        if _in_remat_region(node, MOE_SHARED_EXPERTS_W13)
+    ]
+
+
+MOE_SHARED_EXPERTS_W13_REGION = SaveRegion(
+    name=MOE_SHARED_EXPERTS_W13, select=select_moe_shared_experts_w13
+)
+
+
 # Qualified-name prefixes of the Tokamax KDA/GDN custom ops (forward, residual
 # and backward). Module-level so tests can point it at a test-only namespace.
 GATED_DELTA_OP_PREFIXES: tuple[str, ...] = (
@@ -417,6 +480,10 @@ SAVE_REGIONS: dict[str, SaveRegion] = {
         ROE_ROUTING_REGION,
         GATED_DELTA_REGION,
         INDEXER_MASK_REGION,
+        ATTENTION_WO_REGION,
+        ATTENTION_QKV_A_REGION,
+        FFN_W13_REGION,
+        MOE_SHARED_EXPERTS_W13_REGION,
     )
 }
 

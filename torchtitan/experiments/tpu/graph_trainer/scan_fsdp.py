@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "ScanFSDPSpec",
     "check_grad_reduce_deferrable",
+    "fence_deferred_carry_grad_init",
     "configure_simple_fsdp_shard_dims",
     "gather_like",
     "gather_slice",
@@ -456,6 +457,15 @@ def gathered_shape(shard_shape: torch.Size, spec: ScanFSDPSpec) -> torch.Size:
     return torch.Size(shape)
 
 
+def _deferred_carry_shape(shape: torch.Size, gather_dim: int) -> torch.Size:
+    """Move ``gather_dim`` to axis 0 so deferred RS carries need no loop transpose."""
+    if gather_dim == 0 or gather_dim >= len(shape):
+        return torch.Size(shape)
+    return torch.Size(
+        (shape[gather_dim], *shape[:gather_dim], *shape[gather_dim + 1 :])
+    )
+
+
 class _GatherGradToCarry(torch.autograd.Function):
     """``gather_slice``'s forward; the gradient goes to ``pending``, unreduced.
 
@@ -467,7 +477,8 @@ class _GatherGradToCarry(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, shard, pending, spec):
-        del ctx, pending
+        del pending
+        ctx.gather_dim = spec.gather_dim if spec.sharded else 0
         # Dynamo traces this inside the scan body: see `gather_slice`.
         with spmd.traceback_filtering("off"):
             return spmd.all_gather(
@@ -481,6 +492,8 @@ class _GatherGradToCarry(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
+        if ctx.gather_dim != 0:
+            grad = grad.movedim(ctx.gather_dim, 0).contiguous()
         return None, grad, None
 
 
@@ -491,31 +504,42 @@ class _ReduceCarriedGrad(torch.autograd.Function):
     backward runs, with the same dtypes (``bw_op_dtype`` in, the shard's dtype
     out), so the reduced gradient is the in-step one, one scan step later. The
     carry is in ``bw_op_dtype`` too, so it does not round a gradient the
-    in-step reduce-scatter would get unrounded.
+    in-step reduce-scatter would get unrounded. Carries with ``gather_dim != 0``
+    (e.g. ``attention.wo``) store ``gather_dim`` at axis 0 across the ``while``
+    back-edge so XLA folds the transpose into the producer matmul instead of
+    emitting a 448 MiB HBM transpose copy before ``reduce-scatter``.
     """
 
     @staticmethod
     def forward(ctx, receiver, spec, shape):
+        gather_dim = spec.gather_dim if spec.sharded else 0
+        carry_shape = _deferred_carry_shape(shape, gather_dim)
         ctx.spec = spec
         ctx.shard_dtype = receiver.dtype
-        return receiver.new_zeros(
-            shape, dtype=spec.reduce_dtype or spec.param_dtype or receiver.dtype
+        ctx.gather_dim = gather_dim
+        return torch.zeros(
+            carry_shape,
+            dtype=spec.reduce_dtype or spec.param_dtype or receiver.dtype,
+            device=receiver.device,
         )
 
     @staticmethod
     def backward(ctx, grad):
         spec = ctx.spec
+        d = ctx.gather_dim
         # Dynamo traces this backward with the scan body: see `gather_slice`.
         with spmd.traceback_filtering("off"):
             reduced = spmd.reduce_scatter(
                 grad,
                 spec.group,
                 src=spmd.P,
-                dst=spmd.S(spec.gather_dim),
-                scatter_dim=spec.gather_dim,
+                dst=spmd.S(0),
+                scatter_dim=0,
                 op_dtype=spec.reduce_dtype or spec.param_dtype or ctx.shard_dtype,
                 out_dtype=ctx.shard_dtype,
             )
+            if d != 0:
+                reduced = reduced.movedim(0, d)
         return reduced, None, None
 
 
@@ -541,6 +565,54 @@ def pending_grad(
     used.
     """
     return _ReduceCarriedGrad.apply(receiver, spec, shape)
+
+
+class _FenceDeferredCarryInit(torch.autograd.Function):
+    """Drops ``pending`` outputs in forward; fences zero grad-carries on TPU.
+
+    Without an ``optimization_barrier`` on the zero initial backward carries,
+    XLA's ``WhileLoopFusibleSinking::TryRewritingBroadcastAsAllocateBuffer``
+    replaces each initial ``broadcast(0)`` carry outside ``while`` with
+    ``AllocateBuffer`` and sinks ``select(iter == 0, 0, carry)`` into the
+    ``while`` body. Because ``_ReduceCarriedGrad`` consumes ``carry`` in a
+    non-fusible ``reduce-scatter`` collective, that sunken ``select``
+    materializes a full-tensor HBM read+write on every backward layer (e.g.
+    3.06 GiB x 2 per layer = 144.9 ms/step on DeepSeek-V3 671B). Wrapping the
+    zero initial backward carries in ``optimization_barrier`` keeps the
+    one-time zero initialization outside the backward ``while`` loop while
+    leaving forward and backward values bit-identical.
+    """
+
+    @staticmethod
+    def forward(ctx, carry: torch.Tensor, *pending_tensors: torch.Tensor):
+        ctx.specs = [(t.shape, t.dtype) for t in pending_tensors]
+        return carry.view_as(carry)
+
+    @staticmethod
+    def backward(ctx, grad_carry: torch.Tensor):
+        zeros = [
+            grad_carry.new_zeros(shape, dtype=dtype)
+            for shape, dtype in ctx.specs
+        ]
+        tpu_mod = getattr(torch, "tpu", None)
+        tpu_ops = getattr(tpu_mod, "ops", None)
+        barrier = getattr(tpu_ops, "optimization_barrier", None)
+        if (
+            barrier is not None
+            and zeros
+            and grad_carry.device.type == "tpu"
+        ):
+            zeros = list(barrier(zeros))
+        return (grad_carry, *zeros)
+
+
+def fence_deferred_carry_grad_init(
+    carry: torch.Tensor, pending: dict[str, torch.Tensor]
+) -> torch.Tensor:
+    """Drops ``pending`` in forward and fences its zero backward init on TPU."""
+    if not pending:
+        return carry
+    return _FenceDeferredCarryInit.apply(carry, *pending.values())
 
 
 def plan_stacked_gathers(holder: nn.Module) -> dict[str, ScanFSDPSpec]:

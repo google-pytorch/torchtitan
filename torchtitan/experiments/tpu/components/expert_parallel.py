@@ -53,6 +53,7 @@ def use_expert_parallel(
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
+    roe_bf16_fused_fwd_gather: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -186,6 +187,8 @@ def use_expert_parallel(
         ep_experts.pack_routing_all_gather = pack_routing_all_gather
       if roe_bf16_fused_bwd_gather is not None:
         ep_experts.roe_bf16_fused_bwd_gather = roe_bf16_fused_bwd_gather
+      if roe_bf16_fused_fwd_gather is not None:
+        ep_experts.roe_bf16_fused_fwd_gather = roe_bf16_fused_fwd_gather
       # Routing weights before W2 pass `row_scale_R`, which only the Pallas
       # grouped matmuls accept (stock `GroupedExperts` has no such argument).
       # Fail at config time, not in the first forward, and leave the kernel
@@ -208,6 +211,16 @@ def use_expert_parallel(
         raise ValueError(
             "roe_bf16_fused_bwd_gather requires scale_before_down_proj=True"
             " and use_gmm_v2=True on TpuGroupedExperts"
+        )
+      if ep_experts.roe_bf16_fused_fwd_gather and not (
+          ep_experts.scale_before_down_proj
+          and isinstance(inner, TpuGroupedExperts.Config)
+          and inner.use_gmm_v2
+          and inner.use_fused_w13
+      ):
+        raise ValueError(
+            "roe_bf16_fused_fwd_gather requires scale_before_down_proj=True,"
+            " use_gmm_v2=True, and use_fused_w13=True on TpuGroupedExperts"
         )
 
     if paired_grouped_mm is False:
@@ -331,6 +344,9 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       ),
       roe_bf16_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_bf16_fused_bwd_gather", None
+      ),
+      roe_bf16_fused_fwd_gather=getattr(
+          tpu_cfg, "ep_roe_bf16_fused_fwd_gather", None
       ),
   )
 

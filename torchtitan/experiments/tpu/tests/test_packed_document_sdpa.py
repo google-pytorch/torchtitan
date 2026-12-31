@@ -17,7 +17,7 @@ import torch
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry as deepseek_v3_recipes
 from torchtitan.experiments.tpu.llama3 import config_registry as llama3_recipes
 from torchtitan.experiments.tpu.qwen3 import config_registry as qwen3_recipes
-from torchtitan.models.common.attention import ScaledDotProductInnerAttention
+from torchtitan.experiments.tpu.components.attention import ScaledDotProductInnerAttention
 
 # Recipes that train on packed documents with SDPA and no Splash patch.
 _RECIPES_WITHOUT_SPLASH = (
@@ -76,9 +76,12 @@ class PackedDocumentSdpaTest(parameterized.TestCase):
     x_doc0_perturbed[:3] += 10.0
 
     with torch.no_grad():
-      out = attention(x, None, positions=positions)
+      attn_meta = model_config.layers[
+          0
+      ].attention.inner_attention.build_attention_metadata(positions)
+      out = attention(x, attn_meta, positions=positions)
       out_doc0_perturbed = attention(
-          x_doc0_perturbed, None, positions=positions
+          x_doc0_perturbed, attn_meta, positions=positions
       )
 
     torch.testing.assert_close(out_doc0_perturbed[3:], out[3:])

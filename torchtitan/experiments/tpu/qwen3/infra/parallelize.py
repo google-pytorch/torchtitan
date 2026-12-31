@@ -17,7 +17,9 @@ from torchtitan.experiments.tpu.graph_trainer.simple_fsdp import (
 from torchtitan.experiments.tpu.qwen3_sharding import (
     configure_qwen_simple_fsdp_shard_dims,
 )
+from torchtitan.experiments.tpu.components.compile import apply_compile
 from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
+from torchtitan.experiments.tpu.parallelize import parallelize_without_fsdp
 from torchtitan.distributed.local_compile import LocalCompileConfig
 
 
@@ -25,29 +27,36 @@ def parallelize_qwen3(
     model: nn.Module,
     *,
     parallelism_context: torchtitan.distributed.ParallelismContext,
-    training: torchtitan.config.TrainingConfig,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config",
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    activation_remat: "torchtitan.distributed.activation_remat.ActivationRematConfig | None" = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
-  """Parallelizes the Qwen3 model, optionally applying Simple FSDP.
-
-  This wrapper delegates to the upstream Qwen3 parallelize function. If
-  `--parallelism.use_simple_fsdp` is set, it skips upstream Data Parallelism
-  and instead applies the TPU-specific Simple FSDP implementation.
-  """
+  """Parallelizes the Qwen3 model, optionally applying Simple FSDP."""
+  del training, kwargs
   assert parallelism_context is not None
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile if local_compile is not None else LocalCompileConfig()
+  effective_ac = activation_remat if activation_remat is not None else ac_config
   compile_mode = tpu_compile_mode
+  compile_enabled = bool(getattr(compile_config, "enable", False))
   effective_compile_config = compile_config
   if parallelism_context.cp_enabled:
     # Ulysses CP's all-to-alls are collectives that core SelectiveAC saves,
     # which torch-tpu cannot compile; see TPUSelectiveAC.
-    ac_config = tpu_selective_ac_config(ac_config)
-  if effective_compile_config.enable and hasattr(model, "layers"):
+    effective_ac = tpu_selective_ac_config(effective_ac)
+  if compile_mode in ("fullgraph", "aot_fx_trace") and compile_enabled:
+    effective_compile_config = dataclasses.replace(compile_config, enable=False)
+  if getattr(effective_compile_config, "enable", False) and hasattr(model, "layers"):
     from torchtitan.models.common.moe import MoE
 
     for layer in model.layers.values():
@@ -55,45 +64,38 @@ def parallelize_qwen3(
       if not has_moe:
         apply_spmd_safe(layer)
 
-  if compile_mode in ("fullgraph", "aot_fx_trace") and compile_config.enable:
-    effective_compile_config = dataclasses.replace(compile_config, enable=False)
-
-  if parallelism.use_simple_fsdp:
-    # Apply all other parallelisms but skip data parallelism
-    model.parallelize(
-        ac_config=ac_config,
-        compile_config=effective_compile_config,
-        dump_folder=dump_folder,
-        parallelism_context=parallelism_context,
-        parallelism=parallelism,
-        skip_dp=True,
-        training=training,
-    )
-
-    # Configure expert sharding after upstream parallelization has installed
-    # any wrappers, but before SimpleFSDP selects parameter shard dimensions.
-    configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
-    model = apply_simple_fsdp(
+  if parallelism.use_simple_fsdp or skip_dp:
+    parallelize_without_fsdp(
         model,
         parallelism_context=parallelism_context,
-        training=training,
+        local_compile=effective_compile_config,
+        activation_remat=effective_ac,
     )
-    # Creates process groups, so every rank runs it here, right after sharding.
-    for holder in model.modules():
-      if hasattr(holder, "build_split_meshes"):
-        holder.build_split_meshes()
-    install_tpu_replicate_computation(model)
+    apply_compile(model, effective_compile_config)
+    if parallelism.use_simple_fsdp and not skip_dp:
+      # Configure expert sharding after upstream parallelization has installed
+      # any wrappers, but before SimpleFSDP selects parameter shard dimensions.
+      configure_qwen_simple_fsdp_shard_dims(model, parallelism_context)
+      model = apply_simple_fsdp(
+          model,
+          parallelism_context=parallelism_context,
+          precision=precision,
+      )
+      # Creates process groups, so every rank runs it here, right after sharding.
+      for holder in model.modules():
+        if hasattr(holder, "build_split_meshes"):
+          holder.build_split_meshes()
+      install_tpu_replicate_computation(model)
   else:
     model.parallelize(
-        ac_config=ac_config,
-        compile_config=effective_compile_config,
+        activation_remat=effective_ac,
+        local_compile=effective_compile_config,
         dump_folder=dump_folder,
         parallelism_context=parallelism_context,
         parallelism=parallelism,
-        skip_dp=skip_dp,
-        training=training,
+        precision=precision,
     )
-  if compile_mode == "fullgraph":
+  if compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")
   return model

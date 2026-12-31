@@ -8,7 +8,9 @@ import copy
 import importlib
 import logging
 import math
-import os as os
+import os
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, MISSING
 from fractions import Fraction
 from typing import Any
@@ -24,24 +26,29 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.integrations.flex_attention import flex_attention_forward
 from transformers.modeling_utils import AttentionInterface, PreTrainedModel
 
-from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
+from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.batch_invariant import is_in_batch_invariant_mode
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.distributed.utils import is_in_batch_invariant_mode
+from torchtitan.models.base.model import BaseModel, FlopsEstimator
+from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.attention import (
     create_attention_mask,
     get_causal_mask_mod,
     get_document_mask_mod,
 )
-from torchtitan.models.utils import quadratic_attention_flops_per_token
-from torchtitan.protocols.model import BaseModel
-from torchtitan.protocols.module import Module, ModuleDict
+from torchtitan.models.common.flops import quadratic_attention_flops
 
 from .parallelize import parallelize_hf_transformers
 from .pipeline import pipeline_hf_transformers
 
 
 logger = logging.getLogger(__name__)
+
+# HF's own _init_weights, captured before _patch_hf_llama_like replaces it, so the
+# patched version can delegate modules whose init it does not reimplement.
+_hf_init_weights = PreTrainedModel._init_weights
 
 
 class HFFlexKernel(Module):
@@ -152,13 +159,6 @@ _TT_SPECIFIC_ATTRIBUTES = [
     "attn_mask_type",
 ]
 
-# NOTE: This backend instantiates model classes from the installed
-# ``transformers`` package. When a model repo ships an older remote config
-# implementation, mixing that remote config with the newer local model code can
-# drop compatibility attrs the local model expects. Prefer the local
-# ``transformers`` config/model pair for denylisted model types.
-_REMOTE_CONFIG_DENYLIST = frozenset({"deepseek_v2", "deepseek_v3"})
-
 
 def _get_moe_attr_name(layer: nn.Module) -> str | None:
     """Return the attribute name holding the MoE block on a decoder layer.
@@ -178,7 +178,7 @@ def _get_moe_attr_name(layer: nn.Module) -> str | None:
 # routes attention through ``_flex_attention_torchtitan`` -- bypassing HF's
 # per-model ``_supports_flex_attn`` gate. A causal or document/packing BlockMask
 # is applied via the titan-built mask (is_causal alone cannot express
-# cross-sample masking); see ``get_attention_masks``.
+# cross-sample masking); see ``get_attention_metadata``.
 _ATTN_IMPLEMENTATION = "flex_torchtitan"
 
 
@@ -203,9 +203,13 @@ class HFTransformerModel(BaseModel):
     def parallelize(
         self,
         *,
-        parallelism_context: ParallelismContext,
+        parallelism_context: ParallelismContext | None = None,
+        parallel_dims: ParallelismContext | None = None,
         **kwargs,
     ):
+        if parallelism_context is None:
+            assert parallel_dims is not None
+            parallelism_context = parallel_dims
         return parallelize_hf_transformers(
             self,
             parallelism_context=parallelism_context,
@@ -226,7 +230,7 @@ class HFTransformerModel(BaseModel):
         self,
         *,
         parallelism_context: ParallelismContext,
-        training: TrainingConfig,
+        precision: PrecisionConfig,
         parallelism: ParallelismConfig,
     ) -> None:
         from torchtitan.distributed.fsdp import (
@@ -236,17 +240,20 @@ class HFTransformerModel(BaseModel):
 
         from .parallelize import apply_fsdp
 
+        # TODO: Shard with parallelism.storage_sharding, as Decoder._apply_fsdp
+        # does. Until then this backend always uses FSDP2 with its options from
+        # that config, and FlexShardConfig rejects it.
         dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
         edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
         apply_fsdp(
             self,
             dp_mesh,
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
             pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=training.enable_cpu_offload,
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
+            cpu_offload=parallelism.storage_sharding.enable_cpu_offloading,
+            reshard_after_forward_policy=parallelism.storage_sharding.reshard_after_forward,
+            symm_mem_scope=parallelism.storage_sharding.symm_mem_scope,
             ep_degree=parallelism_context.ep,
             dp_mod_ep_mesh=edp_mesh,
             dp_mesh_dims=dp_mesh_dims,
@@ -279,6 +286,12 @@ class HFTransformerModel(BaseModel):
         label2id: dict | None = field(init=False, default=None)
         problem_type: str | None = field(init=False, default=None)
 
+        def __post_init__(self, **kwargs) -> None:
+            # Configurable.Config.__post_init__ is ahead of PretrainedConfig
+            # in the MRO and takes no extra arguments. HF passes leftover
+            # kwargs, including attn_implementation, to self.__post_init__.
+            PretrainedConfig.__post_init__(self, **kwargs)
+
         def __init__(
             self,
             model_config,
@@ -289,13 +302,18 @@ class HFTransformerModel(BaseModel):
             PretrainedConfig.__init__(
                 self, attn_implementation=_ATTN_IMPLEMENTATION, **kwargs
             )
-            # Set param_init and sharding_config before Module.Config.build()
-            # accesses them. PretrainedConfig.__getattribute__ doesn't
-            # recognize slots inherited from Module.Config.
+            # Set param_init, sharding_config and preserve_dtype_params before
+            # Module.Config.build() accesses them. PretrainedConfig.__getattribute__
+            # doesn't recognize slots inherited from Module.Config.
             self.param_init = (
                 None  # noqa: this sets Config.param_init, not Module._param_init
             )
             self.sharding_config = None
+            self.preserve_dtype_params = ()
+            # HF modules run eager; the loss and the swapped-in TorchTitan MoE (SwiGLU) can compile.
+            self.local_compile = LocalCompileConfig(
+                regions=["loss", "fused_binary_activation"]
+            )
 
             assert model_config is not None, "model_config is required"
 
@@ -396,7 +414,7 @@ class HFTransformerModel(BaseModel):
             Routes attention through the flex HOP so a causal or document/packing
             BlockMask can be applied -- is_causal alone cannot express
             cross-sample (packed)
-            masking. The titan-built BlockMask (see ``get_attention_masks``)
+            masking. The titan-built BlockMask (see ``get_attention_metadata``)
             rides HF's normal ``attention_mask`` argument (HF returns an
             already-4D/BlockMask mask as-is), so no custom mask plumbing is
             needed. The custom impl name only exists to bypass HF's per-model
@@ -465,15 +483,11 @@ class HFTransformerModel(BaseModel):
             deterministic: bool,
         ) -> None:
             """Populate this config from the selected Hugging Face model."""
-            config_dict, _ = PretrainedConfig.get_config_dict(hf_model_id)
-            trust_remote_code = (
-                config_dict.get("model_type", "") not in _REMOTE_CONFIG_DENYLIST
-            )
             # Load HF config (overwrites our HF attributes)
             hf_model_config = AutoConfig.from_pretrained(
                 hf_model_id,
                 attn_implementation=self.attn_implementation,
-                trust_remote_code=trust_remote_code,
+                trust_remote_code=False,
             )
 
             # For composite (VL) models, use the nested text config so we
@@ -546,6 +560,8 @@ class HFTransformerModel(BaseModel):
                     if i < self.num_hidden_layers
                 }
 
+            self.max_context_length = max_context_length
+            # Aliases HF's max_position_embeddings.
             self.max_seq_len = max_context_length
             self.deterministic = deterministic
 
@@ -604,8 +620,8 @@ class HFTransformerModel(BaseModel):
 
             return self
 
-        def get_nparams_and_flops(
-            self, model: nn.Module, seq_len: int
+        def _parameter_counts(
+            self, model: nn.Module, *, include_embeddings: bool
         ) -> tuple[int, int]:
             assert isinstance(model, HFTransformerModel)
             named_parameters = list(model.named_parameters())
@@ -614,24 +630,25 @@ class HFTransformerModel(BaseModel):
                 id(param): Fraction(1) for _, param in named_parameters
             }
 
-            lm_head = getattr(model, "lm_head", None)
-            lm_head_parameter_ids = (
-                {id(param) for param in lm_head.parameters()}
-                if isinstance(lm_head, nn.Module)
-                else set()
-            )
-            for module in model.modules():
-                if isinstance(module, nn.Embedding):
-                    for param in module.parameters(recurse=False):
-                        if id(param) not in lm_head_parameter_ids:
-                            parameter_weights[id(param)] = Fraction(0)
+            if not include_embeddings:
+                lm_head = getattr(model, "lm_head", None)
+                lm_head_parameter_ids = (
+                    {id(param) for param in lm_head.parameters()}
+                    if isinstance(lm_head, nn.Module)
+                    else set()
+                )
+                for module in model.modules():
+                    if isinstance(module, nn.Embedding):
+                        for param in module.parameters(recurse=False):
+                            if id(param) not in lm_head_parameter_ids:
+                                parameter_weights[id(param)] = Fraction(0)
 
             for layer in model.layers.values():
-                moe_config = getattr(layer, "_native_moe_config", None)
-                if moe_config is None:
+                moe_params = getattr(layer, "_native_moe_params", None)
+                if moe_params is None:
                     continue
                 active_expert_ratio = Fraction(
-                    moe_config.router.top_k, moe_config.num_experts
+                    moe_params["top_k"], moe_params["num_experts"]
                 )
                 if getattr(layer, "_layer_level_moe", False):
                     moe_block = layer
@@ -652,7 +669,17 @@ class HFTransformerModel(BaseModel):
                 for _, param in named_parameters
             )
             assert nparams_for_matmul.denominator == 1
-            active_nparams = nparams_for_matmul.numerator
+            return nparams, nparams_for_matmul.numerator
+
+        def get_parameter_counts(self, model: nn.Module) -> tuple[int, int]:
+            return self._parameter_counts(model, include_embeddings=True)
+
+        def build_flops_estimator(
+            self, model: nn.Module, *, seq_len: int
+        ) -> FlopsEstimator:
+            # Attention cost comes from each microbatch's positions.
+            del seq_len
+            _, active_nparams = self._parameter_counts(model, include_embeddings=False)
 
             if all(
                 hasattr(self, name)
@@ -686,7 +713,9 @@ class HFTransformerModel(BaseModel):
                         ["full_attention"] * (len(model.layers) - len(layer_types))
                     )
 
-            attention_op_flops = 0
+            # Number of layers for each (qk_head_dim, v_head_dim,
+            # sliding_window_size) attention shape.
+            attention_shapes: Counter[tuple[int, int, int | None]] = Counter()
             unsupported_layer_types = set()
             # Attention-free models (Mamba) have no attention heads and so no
             # attention term; their matmuls are counted in 6 * active_nparams.
@@ -716,13 +745,9 @@ class HFTransformerModel(BaseModel):
                         layer_qk_head_dim = global_head_dim
                         layer_v_head_dim = global_head_dim
 
-                attention_op_flops += quadratic_attention_flops_per_token(
-                    num_heads=self.n_heads,
-                    qk_head_dim=layer_qk_head_dim,
-                    v_head_dim=layer_v_head_dim,
-                    seq_len=seq_len,
-                    sliding_window_size=sliding_window_size,
-                )
+                attention_shapes[
+                    (layer_qk_head_dim, layer_v_head_dim, sliding_window_size)
+                ] += 1
 
             if unsupported_layer_types:
                 logger.warning(
@@ -731,12 +756,34 @@ class HFTransformerModel(BaseModel):
                     "approximating them as full attention."
                 )
 
-            num_flops_per_token = 6 * active_nparams + attention_op_flops
-            logger.info(
-                f"Total parameter count: {nparams:,}, "
-                f"active parameters: {active_nparams:,}"
+            document_masked = (
+                getattr(self, "attn_mask_type", "causal") == "block_causal"
             )
-            return nparams, num_flops_per_token
+
+            def estimate(input_dict: Mapping[str, Any]) -> int:
+                # A causal query at position p attends to p + 1 keys. positions
+                # restart at each document, which only "block_causal" masks
+                # follow. Padding does no useful work, so it is not counted.
+                positions = input_dict["positions"]
+                if not document_masked:
+                    positions = torch.arange(positions.shape[0])
+                num_keys = positions[~input_dict["padding_mask"]] + 1
+                flops = 6 * active_nparams * num_keys.numel()
+                for shape, num_layers in attention_shapes.items():
+                    layer_qk_head_dim, layer_v_head_dim, sliding_window_size = shape
+                    flops += num_layers * quadratic_attention_flops(
+                        num_heads=self.n_heads,
+                        qk_head_dim=layer_qk_head_dim,
+                        v_head_dim=layer_v_head_dim,
+                        num_keys=(
+                            num_keys
+                            if sliding_window_size is None
+                            else num_keys.clamp(max=sliding_window_size)
+                        ),
+                    )
+                return flops
+
+            return estimate
 
     def __init__(self, config: Config):
         super().__init__()
@@ -897,9 +944,9 @@ class HFTransformerModel(BaseModel):
                     layer._layer_level_moe = True
 
         if config.is_moe:
-            from .moe_replacement import prepare_native_moe_configs
+            from .moe_replacement import probe_native_moe_params
 
-            prepare_native_moe_configs(self, config)
+            probe_native_moe_params(self, config)
 
     def _build_hf_model(self, model_cls, config):
         """Construct the wrapped HF model; a subclass may prepare or retry."""
@@ -1144,6 +1191,13 @@ class HFTransformerModel(BaseModel):
                 if hasattr(module, "bias") and module.bias is not None:
                     module.bias.data.zero_()
 
+            elif "RotaryEmbedding" in module.__class__.__name__:
+                # HF rotary modules compute their inv_freq buffers in __init__, which
+                # meta init + to_empty() leaves uninitialized. HF's _init_weights
+                # recomputes them for every rope_type, so delegate instead of
+                # reimplementing its rope dispatch.
+                _hf_init_weights(self, module)
+
         decoder_layer_cls.__init__ = _decoder_layer_init_patched
         PreTrainedModel._init_weights = _init_weights_patched
         PreTrainedModel._initialize_weights = _initialize_weights_patched
@@ -1275,26 +1329,34 @@ class HFTransformerModel(BaseModel):
         parallelism_context: ParallelismContext,
         parallelism: ParallelismConfig,
         max_num_documents: int | None = None,
-        max_context_length: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        global_routing_token_counts: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any]]:
         """Build the attention mask (when positions are present), CP-shard, return."""
-        del max_num_documents, max_context_length
+        del max_num_documents, global_routing_token_counts
         # Function-local import avoids a circular import.
         from torchtitan.distributed import context_parallel
         from torchtitan.distributed.spmd_types import annotate_input_spmd_types
-        from torchtitan.models.common.cp_attention import (
-            KVAllGatherCPFlexInnerAttention,
+        from torchtitan.models.common.attention.cp_attention import (
+            AllGatherKVFlexInnerAttention,
         )
-        from torchtitan.models.common.decoder_sharding import decoder_input_sharding
+        from torchtitan.models.common.decoder_sharding import (
+            decoder_input_sharding,
+            loss_kwarg_sharding,
+        )
 
         input_shardings = decoder_input_sharding()
+        loss_kwargs = input_dict.pop("loss_kwargs", {})
+        input_shardings.update(
+            loss_kwarg_sharding(loss_kwargs, input_shardings["labels"])
+        )
+        input_dict.update(loss_kwargs)
         input_dict.pop("padding_mask", None)
-        if "attention_masks" not in input_dict:
+        if "attention_metadata" not in input_dict:
             positions = input_dict.get("positions")
             if positions is not None:
-                masks = self.get_attention_masks(positions=positions)
+                masks = self.get_attention_metadata(positions=positions)
                 if masks is not None:
-                    input_dict["attention_masks"] = masks
+                    input_dict["attention_metadata"] = masks
 
         if parallelism_context.cp_enabled:
             load_balancer_config = parallelism.context_parallel_load_balancer
@@ -1303,7 +1365,7 @@ class HFTransformerModel(BaseModel):
                     seq_len=context_parallel.get_cp_input_seq_len(
                         input_dict, input_shardings=input_shardings
                     ),
-                    attention_metadata=input_dict.get("attention_masks"),
+                    attention_metadata=input_dict.get("attention_metadata"),
                 )
                 if load_balancer_config is not None
                 else None
@@ -1313,11 +1375,11 @@ class HFTransformerModel(BaseModel):
                 if load_balancer is not None
                 else None
             )
-            if "attention_masks" in input_dict:
+            if "attention_metadata" in input_dict:
                 input_dict[
-                    "attention_masks"
-                ] = KVAllGatherCPFlexInnerAttention.prepare_cp_metadata(
-                    input_dict["attention_masks"],
+                    "attention_metadata"
+                ] = AllGatherKVFlexInnerAttention.prepare_cp_metadata(
+                    input_dict["attention_metadata"],
                     permutation=permutation,
                 )
             input_dict = context_parallel.shard_tensors(
@@ -1334,11 +1396,12 @@ class HFTransformerModel(BaseModel):
             input_shardings,
         )
         input_dict.update(annotated)
+        loss_kwargs = {name: input_dict.pop(name) for name in loss_kwargs}
         inputs = input_dict.pop("input")
         labels = input_dict.pop("labels")
-        return inputs, labels, input_dict
+        return inputs, labels, input_dict, loss_kwargs
 
-    def get_attention_masks(self, positions: torch.Tensor):
+    def get_attention_metadata(self, positions: torch.Tensor):
         """Build a flex BlockMask (causal or document-causal).
 
         ``forward`` (or the trainer under CP) calls this and passes the result
@@ -1402,7 +1465,7 @@ class HFTransformerModel(BaseModel):
 
     def forward(self, *args, **kwargs):
         positions = kwargs.pop("positions", None)
-        attention_masks = kwargs.pop("attention_masks", None)
+        attention_metadata = kwargs.pop("attention_metadata", None)
         model_args = (args[0].unsqueeze(0), *args[1:])
 
         if positions is not None:
@@ -1413,7 +1476,7 @@ class HFTransformerModel(BaseModel):
             # arange would use the wrong positions.
             #
             # The BlockMask is prebuilt in ``preprocess_inputs`` and passed
-            # in via ``attention_masks``.
+            # in via ``attention_metadata``.
             kwargs["position_ids"] = positions.unsqueeze(0)
         else:
             local_seq_len = args[0].shape[0]
@@ -1421,11 +1484,11 @@ class HFTransformerModel(BaseModel):
                 local_seq_len, device=args[0].device
             ).unsqueeze(0)
 
-        if attention_masks is not None:
+        if attention_metadata is not None:
             # HF returns an already-4D mask / BlockMask as-is (see
             # masking_utils._preprocess_mask_arguments), so the titan-built
             # BlockMask flows straight through to the flex attention function.
-            kwargs["attention_mask"] = attention_masks
+            kwargs["attention_mask"] = attention_metadata
 
         output = self.model.model(*model_args, **kwargs)
         hidden_states = output.last_hidden_state.squeeze(0)
@@ -1505,21 +1568,6 @@ class HFTransformerModel(BaseModel):
         for module in self.model.modules():
             if isinstance(module, RoutedExperts):
                 module._init_self_buffers(buffer_device=buffer_device)
-
-        # HF rotary embeddings compute their `inv_freq` buffer in __init__, not in
-        # `_init_weights`. With meta-device init + `to_empty()`, that buffer is
-        # left uninitialized (zeros), which silently disables RoPE (no positional
-        # information -> near-random outputs). Recompute it from each rotary
-        # module's `rope_init_fn` so positions work after materialization.
-        for module in self.model.modules():
-            rope_init_fn = getattr(module, "rope_init_fn", None)
-            if rope_init_fn is not None and hasattr(module, "inv_freq"):
-                device = module.inv_freq.device
-                inv_freq, attention_scaling = rope_init_fn(module.config, device)
-                module.inv_freq.copy_(
-                    inv_freq.to(device=device, dtype=module.inv_freq.dtype)
-                )
-                module.attention_scaling = attention_scaling
 
         # TODO(3outeille): For pipeline parallel, only tie weights if both input and output embeddings are on the same device
         # Maybe better way of handling this?

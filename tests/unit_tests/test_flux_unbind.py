@@ -13,7 +13,7 @@ from torchtitan.models.flux.flavors import (
     _make_double_block_config,
     _make_single_block_config,
 )
-from torchtitan.models.flux.model.layers import (
+from torchtitan.models.flux.layers import (
     apply_rope,
     DoubleStreamBlock,
     EmbedND,
@@ -30,7 +30,7 @@ def self_attention_forward_ref(module, x: Tensor, pe: Tensor) -> Tensor:
     )
     q, k = module.norm(q, k, v)
     q, k = apply_rope(q, k, pe)
-    x = module.inner_attention(q, k, v, is_causal=False)
+    x = module.inner_attention(q, k, v, attention_metadata=None, is_causal=False)
     x = rearrange(x, "B L H D -> B L (H D)")
     x = module.proj(x)
     return x
@@ -66,7 +66,7 @@ def double_stream_block_forward_ref(
     v = torch.cat((txt_v, img_v), dim=1)
 
     q, k = apply_rope(q, k, pe)
-    attn = module.inner_attention(q, k, v, is_causal=False)
+    attn = module.inner_attention(q, k, v, attention_metadata=None, is_causal=False)
     attn = rearrange(attn, "B L H D -> B L (H D)")
 
     txt_attn, img_attn = attn[:, : txt.shape[1]], attn[:, txt.shape[1] :]
@@ -100,7 +100,7 @@ def single_stream_block_forward_ref(
 
     # compute attention
     q, k = apply_rope(q, k, pe)
-    attn = module.inner_attention(q, k, v, is_causal=False)
+    attn = module.inner_attention(q, k, v, attention_metadata=None, is_causal=False)
     attn = rearrange(attn, "B L H D -> B L (H D)")
 
     # compute activation in mlp stream, cat again and run second linear layer
@@ -137,16 +137,22 @@ class TestFluxRearrangeEquivalence(unittest.TestCase):
         self.txt = torch.randn(self.bsz, self.txt_len, self.hidden_size)
         self.vec = torch.randn(self.bsz, self.hidden_size)
 
-        self.double_cfg = _make_double_block_config(
-            hidden_size=self.hidden_size,
-            num_heads=self.num_heads,
-            mlp_ratio=4.0,
-            qkv_bias=True,
+        from torchtitan.experiments.tpu.components.attention import use_tpu_sdpa
+
+        self.double_cfg = use_tpu_sdpa(
+            _make_double_block_config(
+                hidden_size=self.hidden_size,
+                num_heads=self.num_heads,
+                mlp_ratio=4.0,
+                qkv_bias=True,
+            )
         )
-        self.single_cfg = _make_single_block_config(
-            hidden_size=self.hidden_size,
-            num_heads=self.num_heads,
-            mlp_ratio=4.0,
+        self.single_cfg = use_tpu_sdpa(
+            _make_single_block_config(
+                hidden_size=self.hidden_size,
+                num_heads=self.num_heads,
+                mlp_ratio=4.0,
+            )
         )
 
     def test_rearrange_vs_unbind_standalone(self):
@@ -172,7 +178,7 @@ class TestFluxRearrangeEquivalence(unittest.TestCase):
         attn_opt = self.double_cfg.img_attn.build()
 
         out_ref = self_attention_forward_ref(attn_opt, self.x, self.pe)
-        out_opt = attn_opt(self.x, self.pe)
+        out_opt = attn_opt(self.x, self.pe, attention_metadata=None)
 
         torch.testing.assert_close(out_ref, out_opt, atol=0.0, rtol=0.0)
 
@@ -183,7 +189,9 @@ class TestFluxRearrangeEquivalence(unittest.TestCase):
         img_ref, txt_ref = double_stream_block_forward_ref(
             block_opt, self.img, self.txt, self.vec, self.pe
         )
-        img_opt, txt_opt = block_opt(self.img, self.txt, self.vec, self.pe)
+        img_opt, txt_opt = block_opt(
+            self.img, self.txt, self.vec, self.pe, attention_metadata=None
+        )
 
         torch.testing.assert_close(img_ref, img_opt, atol=0.0, rtol=0.0)
         torch.testing.assert_close(txt_ref, txt_opt, atol=0.0, rtol=0.0)
@@ -195,7 +203,7 @@ class TestFluxRearrangeEquivalence(unittest.TestCase):
         out_ref = single_stream_block_forward_ref(
             block_opt, self.x, self.vec, self.pe
         )
-        out_opt = block_opt(self.x, self.vec, self.pe)
+        out_opt = block_opt(self.x, self.vec, self.pe, attention_metadata=None)
 
         torch.testing.assert_close(out_ref, out_opt, atol=0.0, rtol=0.0)
 

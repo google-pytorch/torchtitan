@@ -34,7 +34,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INNER_ATTENTION,
     annotate_region,
 )
-from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
 
 logger = logging.getLogger(__name__)
 
@@ -798,6 +798,12 @@ class SplashAttention(nn.Module):
       cp_rank: Optional[torch.Tensor] = None,
       **kwargs,
   ) -> torch.Tensor:
+    attention_metadata = kwargs.pop("attention_metadata", None)
+    if attention_metadata is not None:
+      if segment_ids is None:
+        segment_ids = getattr(attention_metadata, "segment_ids", None)
+      if positions is None:
+        positions = getattr(attention_metadata, "positions", None)
     was_3d = q.dim() == 3
     seq_len = q.shape[0] if was_3d else q.shape[1]
     causal = is_causal if is_causal is not None else self.is_causal
@@ -863,7 +869,7 @@ class SplashAttention(nn.Module):
     if was_3d:
       q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
     if segment_ids is not None and segment_ids.dim() == 1:
-      segment_ids = segment_ids.unsqueeze(0)
+      segment_ids = segment_ids.reshape(q.shape[0], -1)
 
     unflattened_slots = False
     orig_seq_len = seq_len

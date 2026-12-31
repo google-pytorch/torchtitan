@@ -99,7 +99,7 @@ class JobConfigVocabSizeTest(absltest.TestCase):
     with _fake_tp_mesh(tp):
       loss, _ = loss_fn(local_logits, labels)
       self.assertEqual(loss.shape, ())
-      with self.assertRaisesRegex(ValueError, "expected local vocab size"):
+      with self.assertRaisesRegex(ValueError, "Expected local vocab size"):
         stale_loss_fn(local_logits, labels)
 
   def test_derived_recipe_overriding_vocab_is_seen_by_the_loss_under_tp(self):

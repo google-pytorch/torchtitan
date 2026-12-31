@@ -25,8 +25,8 @@ patches if a run enables them.
 
 from torchtitan.config import derive
 from torchtitan.experiments.tpu.muse_glimmer.attention import SlidingWindowScaledDotProductInnerAttention
-from torchtitan.models.common.attention import ScaledDotProductInnerAttention
-from torchtitan.protocols.module import Module
+from torchtitan.experiments.tpu.components.attention import ScaledDotProductInnerAttention
+from torchtitan.models.base.module import Module
 
 __all__ = ["use_packed_document_sdpa"]
 

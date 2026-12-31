@@ -41,6 +41,7 @@ import unittest
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -50,30 +51,24 @@ from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
 )
 from torch.distributed.tensor import distribute_tensor, DTensor
-from torch.nn.attention.flex_attention import and_masks
 
 from torchtitan.components.checkpointer import CheckpointManager
-from torchtitan.components.loss import compute_logprobs, IGNORE_INDEX
-from torchtitan.config import CommConfig, TORCH_DTYPE_MAP
-from torchtitan.distributed import ParallelismContext, utils as dist_utils
-from torchtitan.distributed.spmd_types import (
-    dtensor_to_plain_tensor_state_dict,
-    plain_tensor_to_dtensor_state_dict,
-    spmd_mesh_group,
+from torchtitan.components.loss import (
+    compute_kept_set_logprobs,
+    compute_logprobs,
+    IGNORE_INDEX,
 )
-from torchtitan.distributed.utils import (
+from torchtitan.config import apply_overrides, CommConfig, TORCH_DTYPE_MAP
+from torchtitan.distributed import ParallelismContext, utils as dist_utils
+from torchtitan.distributed.batch_invariant import (
     is_in_batch_invariant_mode,
     set_batch_invariance,
 )
-from torchtitan.models.common.attention import (
-    create_attention_mask,
-    FlexInnerAttention,
-    get_causal_mask_mod,
-    get_document_mask_mod,
-)
+from torchtitan.distributed.spmd_types import spmd_mesh_group
+from torchtitan.models.common.attention import FlexInnerAttention
 from torchtitan.observability.logging import init_logger
-from torchtitan.rl.controller import Controller
-from torchtitan.rl.model.vllm_registry import (
+from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.generator.vllm.registry import (
     register_to_vllm,
     TORCHTITAN_CONFIG_FORMAT,
     TORCHTITAN_WORKER_CLS,
@@ -81,10 +76,13 @@ from torchtitan.rl.model.vllm_registry import (
 )
 from torchtitan.tools import utils
 from torchtitan_recipes.rl.alphabet_sort import (
-    rl_grpo_gpt_oss_debug_varlen_batch_invariant,
     rl_grpo_qwen3_0_6b_flex_batch_invariant,
     rl_grpo_qwen3_0_6b_varlen_batch_invariant,
     rl_grpo_qwen3_5_9b_varlen_batch_invariant,
+)
+from torchtitan_recipes.tests.rl.alphabet_sort import (
+    rl_grpo_gpt_oss_debug_varlen_batch_invariant,
+    rl_grpo_kimi_k3_debug_varlen_batch_invariant,
     rl_grpo_qwen3_5_debug_varlen_batch_invariant,
     rl_grpo_qwen3_moe_debug_varlen_batch_invariant,
 )
@@ -112,15 +110,13 @@ def build_trainer_model(
 
     Mirrors Trainer._build_model() without the Monarch actor framework.
     """
-    assert config.model is not None
-    model_config = copy.deepcopy(config.model)
+    model_config = copy.deepcopy(config.trainer.model)
     hf_assets_path = config.hf_assets_path
 
     device = utils.get_local_device()
     utils.device_module.set_device(device)
 
     parallelism = config.trainer.parallelism
-    model_config.set_sharding_(parallelism)
     parallelism_context = ParallelismContext(
         dp_shard=parallelism.data_parallel_shard_degree,
         dp_replicate=parallelism.data_parallel_replicate_degree,
@@ -143,16 +139,16 @@ def build_trainer_model(
     with (
         parallelism_context.activate_spmd(),
         torch.device("meta"),
-        utils.set_default_dtype(TORCH_DTYPE_MAP[trainer_config.training.dtype]),
+        utils.set_default_dtype(TORCH_DTYPE_MAP[config.precision.dtype]),
     ):
         model = model_config.build()
 
     model = model.parallelize(
         parallelism_context=parallelism_context,
-        training=trainer_config.training,
+        precision=config.precision,
         parallelism=parallelism,
-        compile_config=config.compile,
-        ac_config=trainer_config.activation_checkpoint,
+        local_compile=model_config.local_compile,
+        activation_remat=trainer_config.activation_remat,
         dump_folder=config.dump_folder,
     )
     with parallelism_context.activate_spmd():
@@ -181,11 +177,11 @@ def build_trainer_model(
     return model, device, parallelism_context
 
 
-# TODO: directly testing against VLLMGenerator with debug model to avoid OOM
+# TODO: directly testing against Generator with debug model to avoid OOM
 def _set_generator_determinism(debug) -> None:
     """Apply deterministic flags for the generator side.
 
-    Mirrors VLLMGenerator._set_determinism() — the generator doesn't use
+    Mirrors Generator._set_determinism() — the generator doesn't use
     torchtitan's ParallelismContext, so we apply the flags directly.
     """
     if debug.deterministic:
@@ -200,17 +196,32 @@ def _set_generator_determinism(debug) -> None:
         torch.manual_seed(debug.seed)
 
 
+def clear_dtensor_sharding_caches() -> None:
+    """Clear DTensor's sharding-propagation caches before building a generator.
+
+    The caches match meshes by equality, not identity. A process that already built
+    other meshes (a parity test's trainer, or an earlier test's engine) holds equal but
+    separate mesh objects, and the generator's params can pick them up:
+      a parity test's trainer mesh   -> fully_shard fails its mesh identity check
+      an earlier test's engine mesh  -> its process groups are gone after vLLM's
+                                        shutdown, so DTensor collectives fail
+    No production impact: production builds one generator per process.
+    """
+    # TODO: delete this helper once DTensor's sharding-propagation caches drop the
+    # entries of meshes whose process groups were destroyed; needs a PyTorch change.
+    torch._C._clear_DTensor_sharding_propagator_cache()
+    DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding.cache_clear()
+
+
 def build_inference_engine(config: Controller.Config) -> LLMEngine:
     """Create a vLLM LLMEngine with torchtitan model from the RL config."""
     gen_config = config.generator
 
-    assert config.model is not None
-    attention_backend = config.model.first_full_attention_backend
+    attention_backend = gen_config.model.first_full_attention.inner_attention
     use_flex = isinstance(attention_backend, FlexInnerAttention.Config)
 
-    # Mirror the production VLLMGenerator so the test exercises the same
-    # batch-invariant path (v2 runner is required for the logprob-kernel patch).
-    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
+    # Mirror the production Generator so the test exercises the same
+    # batch-invariant path.
     if use_flex:
         os.environ["VLLM_ATTENTION_BACKEND"] = "FLEX_ATTENTION"
         backend_enum = AttentionBackendEnum.FLEX_ATTENTION
@@ -218,14 +229,13 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         os.environ["VLLM_ATTENTION_BACKEND"] = "CUSTOM"
         if gen_config.debug.batch_invariant:
             set_batch_invariance(True)
-            # The v2 logprob Triton kernel bypasses the aten overrides. Apply the
-            # same generator-side patch the production VLLMGenerator does.
-            from torchtitan.rl.model.batch_invariance import (
-                force_logprobs_fn_for_batch_invariance,
-            )
-
-            force_logprobs_fn_for_batch_invariance()
         backend_enum = AttentionBackendEnum.CUSTOM
+    if gen_config.debug.batch_invariant:
+        from torchtitan.rl.generator.vllm.batch_invariance import (
+            force_trainer_logprobs_for_batch_invariance,
+        )
+
+        force_trainer_logprobs_for_batch_invariance()
 
     _set_generator_determinism(gen_config.debug)
 
@@ -236,41 +246,33 @@ def build_inference_engine(config: Controller.Config) -> LLMEngine:
         # Build the model config from torchtitan's model config via the custom
         # parser registered by register_to_vllm, instead of reading config.json.
         config_format=TORCHTITAN_CONFIG_FORMAT,
-        dtype=gen_config.model_dtype,
+        dtype=config.precision.param_dtype,
         tensor_parallel_size=gen_config.parallelism.tensor_parallel_degree,
         data_parallel_size=gen_config.parallelism.data_parallel_degree,
         enable_expert_parallel=enable_ep,
         worker_cls=TORCHTITAN_WORKER_CLS,
         distributed_executor_backend="external_launcher",
         gpu_memory_utilization=gen_config.gpu_memory_limit,
-        enforce_eager=gen_config.cuda_graph.mode == "NONE",
+        enforce_eager=gen_config.engine.cuda_graph.mode == "NONE",
         hf_overrides={"architectures": [VLLM_MODEL_NAME]},
         attention_config=AttentionConfig(backend=backend_enum),
         disable_log_stats=True,
+        # As VLLMEngine: logprobs of the distribution vLLM samples from (after temperature
+        # and top-k/top-p). Unlike VLLMEngine, allow any number of them per request.
+        logprobs_mode="processed_logprobs",
+        max_logprobs=gen_config.model.vocab_size,
     )
 
-    from torchtitan.tools.utils import has_cuda_capability
-
-    if not has_cuda_capability(9, 0) and not use_flex:
-        engine_kwargs["block_size"] = 256  # set blocksize to be 256 to align with FA2
-
-    engine_kwargs["max_model_len"] = config.model.max_context_length
-    # Mirror Controller.setup_async for a single engine: derive from active rollout concurrency
-    # (the active-buffer capacity num_group_workers, or the validation pass).
-    async_loop = config.async_loop
-    gen_dp = max(gen_config.parallelism.data_parallel_degree, 1)
-    num_group_workers = async_loop.max_active_rollout_groups
-    rollout_concurrency = max(
-        num_group_workers * async_loop.num_samples_per_prompt,
-        async_loop.validation.num_samples,
+    engine_kwargs["max_model_len"] = gen_config.model.max_context_length
+    max_num_seqs = gen_config.resolve_max_num_seqs(
+        config.avg_num_seqs_per_generator_dp_rank
     )
-    max_num_seqs = min((rollout_concurrency + gen_dp - 1) // gen_dp, 512)
     engine_kwargs["max_num_seqs"] = max_num_seqs
     expert_sequence_parallel_size = gen_config.parallelism.expert_sequence_parallel_size
-    vllm_compilation_config = gen_config.cuda_graph.get_vllm_compilation_config(
+    vllm_compilation_config = gen_config.engine.cuda_graph.get_vllm_compilation_config(
         max_num_seqs=max_num_seqs,
+        max_model_len=gen_config.model.max_context_length,
         expert_sequence_parallel_size=expert_sequence_parallel_size,
-        enable_sequence_parallel=gen_config.parallelism.enable_sequence_parallel,
     )
     if vllm_compilation_config is not None:
         engine_kwargs["compilation_config"] = vllm_compilation_config
@@ -284,15 +286,14 @@ def _sync_trainer_weights_to_vllm(trainer_model, engine) -> None:
     """Copy the trainer model's weights into the vLLM model in-process."""
 
     wrapper = engine.model_executor.driver_worker.get_model()
-    vllm_model = wrapper.model
     trainer_sd = trainer_model.state_dict()
-    vllm_sd = vllm_model.state_dict()
-    vllm_sd = plain_tensor_to_dtensor_state_dict(
-        vllm_sd,
-        state_dict_layouts=wrapper.get_state_dict_layouts(),
-        parallelism_context=wrapper.parallelism_context,
-    )
+    # As a model state dict load: fill the pinned CPU copy, then load from it.
+    vllm_sd = wrapper.model_state_dict_loader.prefetched_model_state_dict
 
+    trainer_buffers = {name for name, _ in trainer_model.named_buffers()}
+    trainer_preserve_dtype_params = {
+        name for name, _ in trainer_model.named_preserve_dtype_params()
+    }
     missing = []
     for name, vparam in vllm_sd.items():
         tparam = trainer_sd.get(name)
@@ -300,6 +301,14 @@ def _sync_trainer_weights_to_vllm(trainer_model, engine) -> None:
             missing.append(name)
             continue
         full = tparam.full_tensor() if isinstance(tparam, DTensor) else tparam
+        # Weight sync over RDMA copies bytes, so the receive dtype is what the trainer sends:
+        # parameters in the generator dtype (precision.param_dtype), buffers and
+        # preserve_dtype_params in their own.
+        if name in trainer_buffers or name in trainer_preserve_dtype_params:
+            sent_dtype = full.dtype
+        else:
+            sent_dtype = engine.model_config.dtype
+        assert vparam.dtype == sent_dtype, (name, vparam.dtype, sent_dtype)
         with torch.inference_mode():
             if isinstance(vparam, DTensor):
                 vparam.copy_(
@@ -308,9 +317,13 @@ def _sync_trainer_weights_to_vllm(trainer_model, engine) -> None:
             else:
                 vparam.copy_(full)
 
-    vllm_model.load_state_dict(
-        dtensor_to_plain_tensor_state_dict(vllm_sd), strict=False
-    )
+    def fetch(state_dict: dict[str, torch.Tensor]) -> list[str]:
+        with torch.no_grad():
+            for key, tensor in state_dict.items():
+                tensor.copy_(vllm_sd[key])
+        return list(state_dict)
+
+    wrapper.model_state_dict_loader.load(fetch)
 
     if dist.get_rank() == 0 and missing:
         logger.warning("vLLM params not present in trainer state_dict: %s", missing)
@@ -331,8 +344,8 @@ def _flex_prefill_logprobs(model, input_tensors, seq_lens, device):
 
     Mirrors the trainer's flex attention path: pack documents into a single
     row, pad each document to block-aligned boundaries in batch-invariant
-    mode, create a BlockMask via ``get_document_mask_mod`` +
-    ``get_causal_mask_mod``, and extract per-document logprobs.
+    mode, build backend-specific attention metadata, and extract per-document
+    logprobs.
     """
     inner_attn = model.config.layers[0].attention.inner_attention
     assert isinstance(inner_attn, FlexInnerAttention.Config)
@@ -358,19 +371,11 @@ def _flex_prefill_logprobs(model, input_tensors, seq_lens, device):
     packed_ids = torch.cat(parts)
     positions = torch.cat(pos_parts)
 
-    mask_mods = [get_causal_mask_mod(), get_document_mask_mod(positions)]
+    attention_metadata = model._get_attention_metadata(positions)
 
-    attention_masks = create_attention_mask(
-        and_masks(*mask_mods),
-        1,
-        None,
-        positions.shape[0],
-        positions.shape[0],
-        BLOCK_SIZE=block_size,
-        separate_full_blocks=not batch_invariant,
+    logits = model(
+        packed_ids, attention_metadata=attention_metadata, positions=positions
     )
-
-    logits = model(packed_ids, attention_masks=attention_masks, positions=positions)
 
     # Build pre-shifted labels matching the trainer convention:
     # labels[i] = packed_ids[i+1] for valid positions, IGNORE_INDEX otherwise.
@@ -395,19 +400,24 @@ def _flex_prefill_logprobs(model, input_tensors, seq_lens, device):
     return results
 
 
-def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
-    """Compute per-sequence logprobs using packed variable-length segments."""
+def varlen_prefill_logits(model, input_tensors, device):
+    """``[sum of lengths, V]`` logits of one packed variable-length prefill of the
+    ``input_tensors`` (one 1-D token tensor per sequence)."""
     packed_ids = torch.cat(input_tensors)
     positions = torch.cat(
-        [torch.arange(seq_len, device=device) for seq_len in seq_lens]
+        [torch.arange(ids.shape[0], device=device) for ids in input_tensors]
     )
-
     # Explicit positions avoid dynamic rope_cache[0:seqlen] slice in RoPE,
     # which can break torch.compile with symbolic shapes.
     # Hybrid models may require different metadata for each attention type.
-    attention_masks = model.get_attention_masks(positions)
+    attention_metadata = model._get_attention_metadata(positions)
+    return model(packed_ids, attention_metadata=attention_metadata, positions=positions)
 
-    logits = model(packed_ids, attention_masks=attention_masks, positions=positions)
+
+def _varlen_prefill_logprobs(model, input_tensors, seq_lens, device):
+    """Compute per-sequence logprobs using packed variable-length segments."""
+    packed_ids = torch.cat(input_tensors)
+    logits = varlen_prefill_logits(model, input_tensors, device)
 
     # Build pre-shifted labels matching the trainer convention:
     # labels[i] = packed_ids[i+1] within each segment, IGNORE_INDEX otherwise.
@@ -514,6 +524,8 @@ def vllm_prefill(engine, all_prompt_ids):
 
 def vllm_generate(engine, all_prompt_ids, max_tokens):
     """Generate tokens and return (generated_ids, decode_logprobs) per sequence."""
+    # TODO(https://github.com/pytorch/torchtitan/pull/5928): add a temperature 0.8 arm.
+    # Greedy skips vLLM's temperature kernel, so this GPU test never runs that patch.
     params = SamplingParams(
         temperature=0.0,
         top_p=1.0,
@@ -559,7 +571,7 @@ _FILLER_TEXT = (
 )
 
 
-def _make_prompt_tokens(batch_size, prompt_length, tokenizer):
+def make_prompt_tokens(batch_size, prompt_length, tokenizer):
     """Create token ID sequences of the given prompt_length.
 
     For batch_size > 1, varies lengths across the batch (first seq at max,
@@ -668,12 +680,14 @@ class BitwiseParityTestBase(unittest.TestCase):
                 initial_load_path=config.hf_assets_path,
             )
 
+        if config.override.imports:
+            apply_overrides(config.override, config)
         register_to_vllm(
-            config.model,
+            config.generator.model,
             parallelism=config.generator.parallelism,
-            local_compile_config=config.compile,
+            precision=config.precision,
             checkpointer_config=generator_checkpointer,
-            override=config.generator.override,
+            model_state_dict_load_mode="cpu_prefetch",
         )
 
         # Test runs trainer and generator in the same process, so limit
@@ -681,12 +695,14 @@ class BitwiseParityTestBase(unittest.TestCase):
         config.generator.gpu_memory_limit = 0.5
 
         cls.model, cls.device, cls.parallelism_context = build_trainer_model(config)
+
+        clear_dtensor_sharding_caches()
         cls.engine = build_inference_engine(config)
         if cls.sync_weights_from_trainer:
             _sync_trainer_weights_to_vllm(cls.model, cls.engine)
 
         tokenizer = cls.engine.get_tokenizer()
-        cls.prompt_ids = _make_prompt_tokens(
+        cls.prompt_ids = make_prompt_tokens(
             cls.BATCH_SIZE, cls.PROMPT_LENGTH, tokenizer
         )
 
@@ -824,59 +840,8 @@ class BitwiseParityTestBase(unittest.TestCase):
                     "2ndPrefill",
                 )
 
-
-class TestBitwiseParityVarlen(BitwiseParityTestBase):
-    """Bitwise parity tests using varlen attention."""
-
-    __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
-    attn_backend = "varlen"
-
-
-class TestBitwiseParityFlex(BitwiseParityTestBase):
-    """Bitwise parity tests using flex attention."""
-
-    __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_0_6b_flex_batch_invariant)
-    attn_backend = "flex"
-
-
-class TestBitwiseParityQwen35Varlen(BitwiseParityTestBase):
-    """Test Qwen3.5 trainer/generator parity with head-sharded GDN at TP=2."""
-
-    __test__ = True
-    config_fn = staticmethod(rl_grpo_qwen3_5_9b_varlen_batch_invariant)
-    attn_backend = "varlen"
-    min_world_size = 2
-
-
-def _qwen3_5_debug_bitwise_config() -> Controller.Config:
-    """Build a two-GPU random-weight Qwen3.5 parity configuration."""
-    config = rl_grpo_qwen3_5_debug_varlen_batch_invariant()
-    config.trainer = dataclasses.replace(
-        config.trainer,
-        parallelism=dataclasses.replace(
-            config.trainer.parallelism,
-            data_parallel_shard_degree=1,
-        ),
-    )
-    return config
-
-
-class TestBitwiseParityQwen35DebugVarlen(BitwiseParityTestBase):
-    """Qwen3.5 GDN parity with random weights and matched TP=2."""
-
-    __test__ = True
-    config_fn = staticmethod(_qwen3_5_debug_bitwise_config)
-    attn_backend = "varlen"
-    min_world_size = 2
-    sync_weights_from_trainer = True
-    BATCH_SIZE = 3
-    PROMPT_LENGTH = 64
-    MAX_GEN_TOKENS = 16
-
-    def test_vllm_prefill_and_decode_batch_invariance(self):
-        """vLLM prefill and decode must not depend on batch composition."""
+    def _check_vllm_prefill_and_decode_batch_invariance(self):
+        """Check that vLLM prefill and decode do not depend on batch composition."""
         single_prompt = self.prompt_ids[:1]
 
         single_prefill_lps = vllm_prefill(self.engine, single_prompt)
@@ -909,6 +874,249 @@ class TestBitwiseParityQwen35DebugVarlen(BitwiseParityTestBase):
                 "bsz=1",
                 "bsz=3",
             )
+
+
+class TestBitwiseParityVarlen(BitwiseParityTestBase):
+    """Bitwise parity tests using varlen attention."""
+
+    __test__ = True
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_varlen_batch_invariant)
+    attn_backend = "varlen"
+
+    def test_trainer_vs_vllm_kept_set_logprobs(self):
+        """Top-k/top-p sampling: vLLM's sampled logprobs and top-k rows (each token's kept set,
+        padded with -inf) equal the trainer's ``compute_kept_set_logprobs`` over the same
+        ids, bitwise, so the loss's replayed ratios are exactly 1."""
+        from torchtitan.rl.generator.types import RequestSampling
+        from torchtitan.rl.generator.vllm.engine import (
+            _build_sampling_params,
+            _finished_request,
+        )
+
+        top_k, temperature = 4, 0.8
+        sampling = RequestSampling(
+            temperature=temperature,
+            top_k=top_k,
+            top_p=0.9,
+            max_tokens=self.MAX_GEN_TOKENS,
+            seed=0,
+            stop_token_ids=[],
+            num_topk_logprobs=top_k,
+        )
+        results = [
+            _finished_request(output)
+            for output in _run_engine(
+                self.engine,
+                "kept_set",
+                self.prompt_ids,
+                _build_sampling_params(sampling),
+            )
+        ]
+        sequences = [
+            torch.tensor(prompt + result.token_ids, device=self.device)
+            for prompt, result in zip(self.prompt_ids, results, strict=True)
+        ]
+        # Packed rows: position p of a sequence predicts its token p + 1, so a completion's
+        # rows start at its prompt length - 1.
+        num_tokens = sum(len(ids) for ids in sequences)
+        labels = torch.zeros(num_tokens, dtype=torch.long, device=self.device)
+        kept_token_ids = torch.zeros(
+            num_tokens, top_k, dtype=torch.long, device=self.device
+        )
+        kept_mask = torch.zeros(num_tokens, top_k, dtype=torch.bool, device=self.device)
+        completion_rows = []
+        offset = 0
+        for ids, prompt, result in zip(
+            sequences, self.prompt_ids, results, strict=True
+        ):
+            start = offset + len(prompt) - 1
+            rows = slice(start, start + len(result.token_ids))
+            labels[rows] = torch.tensor(result.token_ids, device=self.device)
+            kept_token_ids[rows] = torch.from_numpy(result.topk_token_ids).long()
+            kept_mask[rows] = torch.from_numpy(np.isfinite(result.topk_logprobs))
+            completion_rows.append(rows)
+            offset += len(ids)
+        with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+            logits = varlen_prefill_logits(self.model, sequences, self.device)
+            trainer_sampled, trainer_kept = compute_kept_set_logprobs(
+                logits,
+                kept_token_ids,
+                kept_mask,
+                labels=labels,
+                vocab_parallel_group=spmd_mesh_group("tp"),
+                global_vocab_size=self.model.config.lm_head.out_features,
+                temperature=torch.full((num_tokens,), temperature, device=self.device),
+            )
+        if dist.get_rank() != 0:
+            return
+        num_padded = 0
+        for i, (result, rows) in enumerate(zip(results, completion_rows, strict=True)):
+            num_padded += int((~kept_mask[rows]).sum())
+            self._assert_logprobs_equal(
+                f"seq {i}: trainer vs vLLM sampled logprobs (kept set)",
+                trainer_sampled[rows],
+                result.token_logprobs,
+                "Trainer",
+                "vLLM",
+            )
+            self._assert_logprobs_equal(
+                f"seq {i}: trainer vs vLLM kept-set rows",
+                trainer_kept[rows].flatten(),
+                torch.from_numpy(result.topk_logprobs).flatten(),
+                "Trainer",
+                "vLLM",
+            )
+        # Top-p 0.9 cut some kept sets below top_k, so padding was exercised.
+        self.assertGreater(num_padded, 0)
+
+
+class TestBitwiseParityFlex(BitwiseParityTestBase):
+    """Bitwise parity tests using flex attention."""
+
+    __test__ = True
+    config_fn = staticmethod(rl_grpo_qwen3_0_6b_flex_batch_invariant)
+    attn_backend = "flex"
+
+
+class TestBitwiseParityQwen35Varlen(BitwiseParityTestBase):
+    """Test Qwen3.5 trainer/generator parity with head-sharded GDN at TP=2."""
+
+    __test__ = True
+    config_fn = staticmethod(rl_grpo_qwen3_5_9b_varlen_batch_invariant)
+    attn_backend = "varlen"
+    min_world_size = 2
+
+
+def qwen3_5_debug_bitwise_config() -> Controller.Config:
+    """Build a two-GPU random-weight Qwen3.5 parity configuration."""
+    config = rl_grpo_qwen3_5_debug_varlen_batch_invariant()
+    config.trainer = dataclasses.replace(
+        config.trainer,
+        parallelism=dataclasses.replace(
+            config.trainer.parallelism,
+            data_parallel_shard_degree=1,
+        ),
+    )
+    return config
+
+
+class TestBitwiseParityQwen35DebugVarlen(BitwiseParityTestBase):
+    """Qwen3.5 GDN parity with random weights and matched TP=2."""
+
+    __test__ = True
+    config_fn = staticmethod(qwen3_5_debug_bitwise_config)
+    attn_backend = "varlen"
+    min_world_size = 2
+    sync_weights_from_trainer = True
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 16
+
+    def test_vllm_prefill_and_decode_batch_invariance(self):
+        """vLLM prefill and decode must not depend on batch composition."""
+        self._check_vllm_prefill_and_decode_batch_invariance()
+
+    def test_reload_after_generate(self):
+        """Reload changed weights after generation has replayed the captured graphs."""
+        engine = self.engine
+
+        def reload() -> None:
+            _sync_trainer_weights_to_vllm(self.model, engine)
+            # As the generator does after a load: drop KV computed with the old weights.
+            engine.reset_prefix_cache(reset_running_requests=True)
+
+        vllm_generate(engine, self.prompt_ids, self.MAX_GEN_TOKENS)
+        before_lps = vllm_prefill(engine, self.prompt_ids)
+        params = list(self.model.parameters())
+        originals = [p.detach().clone() for p in params]
+        # Every rank runs every collective before rank 0 asserts, so a mismatch
+        # fails instead of hanging the other rank.
+        try:
+            with torch.no_grad():
+                for p in params:
+                    p.mul_(0.5)
+            reload()
+            with type(self).parallelism_context.activate_spmd(), torch.no_grad():
+                trainer_lps = compute_trainer_prefill_logprobs(
+                    self.model,
+                    self.prompt_ids,
+                    self.device,
+                    attn_backend=self.attn_backend,
+                )
+            vllm_lps = vllm_prefill(engine, self.prompt_ids)
+            gen_ids, decode_lps = vllm_generate(
+                engine, self.prompt_ids, self.MAX_GEN_TOKENS
+            )
+            prefill_2nd_lps = vllm_2nd_pass_prefill(engine, self.prompt_ids, gen_ids)
+        finally:
+            with torch.no_grad():
+                for p, original in zip(params, originals):
+                    p.copy_(original)
+            reload()
+
+        if dist.get_rank() == 0:
+            self.assertNotEqual(before_lps[0], vllm_lps[0])
+            for i in range(len(self.prompt_ids)):
+                self._assert_logprobs_equal(
+                    f"seq {i}: Trainer prefill vs vLLM prefill after reload",
+                    trainer_lps[i],
+                    vllm_lps[i],
+                    "Trainer",
+                    "vLLM",
+                )
+                self._assert_logprobs_equal(
+                    f"seq {i}: vLLM decode vs 2nd-pass prefill after reload",
+                    decode_lps[i],
+                    prefill_2nd_lps[i],
+                    "Decode",
+                    "2ndPrefill",
+                )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.version.hip is None
+    and torch.cuda.get_device_capability() >= (9, 0),
+    "Batch-invariant Attention Gym KDA uses fixed-tile TMA kernels (SM90+)",
+)
+class KimiK3BitwiseParityTestBase(BitwiseParityTestBase):
+    """Run Kimi K3 parity checks with the trainer in training mode."""
+
+    __test__ = False
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.model.train()
+
+
+def kimi_k3_debug_bitwise_config() -> Controller.Config:
+    """Build a one-GPU random-weight Kimi K3 parity configuration."""
+    config = rl_grpo_kimi_k3_debug_varlen_batch_invariant()
+    config.trainer = dataclasses.replace(
+        config.trainer,
+        parallelism=dataclasses.replace(
+            config.trainer.parallelism,
+            data_parallel_shard_degree=1,
+        ),
+    )
+    return config
+
+
+class TestBitwiseParityKimiK3DebugVarlen(KimiK3BitwiseParityTestBase):
+    """Kimi K3 KDA/MLA parity with random weights and matched TP=1."""
+
+    __test__ = True
+    config_fn = staticmethod(kimi_k3_debug_bitwise_config)
+    attn_backend = "varlen"
+    sync_weights_from_trainer = True
+    BATCH_SIZE = 3
+    PROMPT_LENGTH = 64
+    MAX_GEN_TOKENS = 128
+
+    def test_vllm_prefill_and_decode_batch_invariance(self):
+        """vLLM prefill and decode must not depend on batch composition."""
+        self._check_vllm_prefill_and_decode_batch_invariance()
 
 
 class TestBitwiseParityMoEEP(BitwiseParityTestBase):

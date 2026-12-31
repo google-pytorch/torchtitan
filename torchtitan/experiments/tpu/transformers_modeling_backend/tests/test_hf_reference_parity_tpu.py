@@ -88,9 +88,9 @@ def one_step_vs_reference(config_args: list[str], device: torch.device) -> dict:
   # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
   microbatch = next(iter(trainer.dataloader))
   batch = dict(microbatch.as_input_dict())
-  valid = microbatch.num_valid_tokens
+  valid = getattr(microbatch, "loss_token_counts", None)
   batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-  tokens, labels, extra = wrapper.preprocess_inputs(
+  tokens, labels, extra, _loss_kwargs = wrapper.preprocess_inputs(
       batch, parallelism_context=trainer.parallelism_context, parallelism=config.parallelism
   )
   if valid is None:

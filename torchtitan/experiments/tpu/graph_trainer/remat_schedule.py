@@ -22,8 +22,8 @@ from torchtitan.experiments.graph_trainer.common_utils import (
     PARAMETER_GRADIENT_FQNS_META,
 )
 from torchtitan.experiments.graph_trainer.fsdp_patterns import (
-    _fsdp_param_fqns,
     find_fsdp_reduce_grad_input,
+    fsdp_param_fqns as _fsdp_param_fqns,
     is_all_gather_into_tensor,
 )
 from torchtitan.experiments.graph_trainer.fsdp_passes import (
@@ -38,9 +38,16 @@ _TPU_REMAT_REGION_ID_META = "tpu_remat_region_id"
 _TPU_REMAT_LAYER_ENTRY_ANCHOR_META = "tpu_remat_layer_entry_anchor"
 _TPU_FSDP_RS_DEADLINE_META = "tpu_fsdp_rs_deadline_waits"
 # Where the routed experts' parameters live in the module tree. Upstream
-# d771abb0 interposed `RoutedExperts`, moving them down from `.moe.experts.`.
-_EXPERT_FQN_INFIX = ".moe.routed_experts.inner_experts."
+# moved `layer.moe` to `layer.feed_forward`; keep `.moe.` for models such as
+# Gemma4 that retain a sibling `layer.moe`.
+_INNER_EXPERT_FQN_INFIXES = (
+    ".feed_forward.routed_experts.inner_experts.",
+    ".moe.routed_experts.inner_experts.",
+)
 _EXPERT_FQN_INFIXES = (
+    ".feed_forward.routed_experts.inner_experts.",
+    ".feed_forward.routed_experts.w13.",
+    ".feed_forward.routed_experts.w2.",
     ".moe.routed_experts.inner_experts.",
     ".moe.routed_experts.w13.",
     ".moe.routed_experts.w2.",
@@ -82,7 +89,9 @@ def _is_fsdp_unshard_all_gather(node: torch.fx.Node) -> bool:
         return False
     parameter_fqns = _fsdp_param_fqns(node)
     return bool(parameter_fqns) and not any(
-        _EXPERT_FQN_INFIX in f".{fqn}." for fqn in parameter_fqns
+        infix in f".{fqn}."
+        for fqn in parameter_fqns
+        for infix in _INNER_EXPERT_FQN_INFIXES
     )
 
 

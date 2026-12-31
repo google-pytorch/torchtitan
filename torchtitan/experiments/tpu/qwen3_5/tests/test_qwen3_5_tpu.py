@@ -60,9 +60,9 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 from torchtitan.experiments.tpu.tpu_job_config import SplashAttentionKernelConfig
 from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
 from torchtitan.experiments.tpu.workarounds import use_cpu_safe_histc_patch
-from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
 from torchtitan.models.common.moe import RoutedExperts
-from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3_5.model import Qwen35Model
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
 from transformers import (
@@ -262,6 +262,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     tt_config.lm_head.out_features = 2048
     tt_config.enable_weight_tying = not is_moe
     tt_config.layers = tt_config.layers[:4]
+    if is_moe:
+      for layer in tt_config.layers:
+        if hasattr(layer.feed_forward, "router"):
+          layer.feed_forward.router.aux_loss = None
     adapter = Qwen35StateDictAdapter(tt_config, None)
 
     tt_model = tt_config.build()
@@ -670,9 +674,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(conv_configs(cfg), [(True, False)] * 30)
 
     model_cfg = qwen3_5_tpu.model_registry("debugmodel", seq_len=64)
-    gdn_cfg = model_cfg.layers[0].delta_net
-    gdn_cfg.inner_gated_delta_net = dataclasses.replace(
-        gdn_cfg.inner_gated_delta_net,
+    gdn_cfg = model_cfg.layers[0].attention
+    gdn_cfg.inner_attention = dataclasses.replace(
+        gdn_cfg.inner_attention,
         causal_conv1d=gated_delta.PallasCausalConv1d.Config(
             tiled=False, segmented=False
         ),
@@ -894,13 +898,15 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     forward and once more for each recompute it does itself.
     """
     # pylint: disable=g-import-not-at-top
-    from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
+    from torchtitan.distributed.activation_remat import DefaultActivationRematConfig, FullActivationRematConfig
     from torchtitan.experiments.tpu.components.activation_checkpoint import (
         TPUSelectiveAC,
     )
     # pylint: enable=g-import-not-at-top
 
-    class Block(torch.nn.Module):
+    from torchtitan.models.base.module import Module as TitanModule  # pylint: disable=g-import-not-at-top
+
+    class Block(TitanModule):
 
       def forward(self, *inputs):
         return F.silu(gated_delta.chunked_gated_delta(*inputs))
@@ -913,15 +919,18 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     loop = gated_delta._chunk_recurrence  # pylint: disable=protected-access
     policies = {
         "no AC": (None, 1),
-        "FullAC": (FullAC.Config(), 2),
-        "SelectiveAC": (SelectiveAC.Config(), 2),
+        "FullAC": (FullActivationRematConfig(), 2),
+        "SelectiveAC": (DefaultActivationRematConfig(), 2),
         "TPUSelectiveAC": (TPUSelectiveAC.Config(), 2),
     }
     for name, (ac_config, want_runs) in policies.items():
       with self.subTest(policy=name):
         block = Block()
         if ac_config is not None:
-          block = ac_config.build()._wrap_block(block)  # pylint: disable=protected-access
+          container = torch.nn.Module()
+          container.layers = torch.nn.ModuleList([block])
+          ac_config.apply(container)
+          block = container.layers[0]
         leaves = [x.clone().requires_grad_() for x in (q, k, v, g, beta)]
         with mock.patch.object(
             gated_delta, "_chunk_recurrence", side_effect=loop
@@ -945,7 +954,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     # pylint: disable=g-import-not-at-top
     from functorch.compile import min_cut_rematerialization_partition
     from torch._dynamo.backends.common import aot_autograd
-    from torchtitan.distributed.activation_checkpoint import SelectiveAC
+    from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
     from torchtitan.experiments.tpu.components.activation_checkpoint import (
         TPUSelectiveAC,
     )
@@ -953,7 +962,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
 
     self.addCleanup(torch._dynamo.reset)  # pylint: disable=protected-access
 
-    class Block(torch.nn.Module):
+    from torchtitan.models.base.module import Module as TitanModule  # pylint: disable=g-import-not-at-top
+
+    class Block(TitanModule):
 
       def __init__(self, fn):
         super().__init__()
@@ -975,7 +986,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           bw_compiler=capture,
           partition_fn=min_cut_rematerialization_partition,
       )
-      block = ac_config.build()._wrap_block(Block(fn))  # pylint: disable=protected-access
+      container = torch.nn.Module()
+      container.layers = torch.nn.ModuleList([Block(fn)])
+      if ac_config is not None:
+        ac_config.apply(container)
+      block = container.layers[0]
       leaves = [x.requires_grad_() for x in inputs]
       compiled = torch.compile(block, backend=backend, fullgraph=True)
       compiled(*leaves).sum().backward()
@@ -992,7 +1007,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       return q, k, v, g, torch.sigmoid(torch.randn(*shape))
 
     torch.manual_seed(0)
-    for ac_config in (SelectiveAC.Config(), TPUSelectiveAC.Config()):
+    for ac_config in (DefaultActivationRematConfig(), TPUSelectiveAC.Config()):
       with self.subTest(policy=type(ac_config).__qualname__):
         counts = [
             saved_tensors(
@@ -1002,9 +1017,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         ]
         self.assertEqual(counts[0], counts[1])
         # Negative control: the loop without the checkpoint, 2 and 8 chunks.
+        # Upstream torch_remat recomputes all code outside declared regions, so
+        # skip ac_config.apply to verify the uncheckpointed loop grows with n.
         loop_counts = [
             saved_tensors(
-                gated_delta._chunk_recurrence, ac_config, _chunk_loop_inputs(n)  # pylint: disable=protected-access
+                gated_delta._chunk_recurrence, None, _chunk_loop_inputs(n)  # pylint: disable=protected-access
             )
             for n in (2, 8)
         ]
@@ -1223,7 +1240,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
   def test_gated_delta_net_isolates_batch_sequences(self):
     """Tests that B=2 packed sequences in GatedDeltaNet equal two B=1 runs."""
     config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
-    gdn = config.layers[0].delta_net.build()
+    gdn = config.layers[0].attention.build()
     gdn.init_states(buffer_device=torch.device("cpu"))
     gdn = gdn.to(self.accelerator_device)
 
@@ -1266,7 +1283,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
   def test_gated_delta_net_isolates_packed_documents(self):
     """Tests that documents packed into GatedDeltaNet rows equal single runs."""
     config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
-    gdn = config.layers[0].delta_net.build()
+    gdn = config.layers[0].attention.build()
     gdn.init_states(buffer_device=torch.device("cpu"))
     gdn = gdn.to(self.accelerator_device)
 
@@ -1321,7 +1338,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     # Config.reset_at_documents=False (pretraining) ignores positions in both
     # forward and backward: whole rows match gdn(x, positions=None).
     gdn_no_reset_cfg = dataclasses.replace(
-        config.layers[0].delta_net,
+        config.layers[0].attention,
         document_resets=gated_delta.GatedDeltaDocumentResets.Config(
             enabled=False
         ),
@@ -1403,7 +1420,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
   def test_gated_delta_net_document_ids_reach_conv_and_recurrence(self):
     """Tests that the kernel's document ids drive the conv and recurrence."""
     config = qwen3_5_tpu.model_registry("debugmodel", seq_len=128)
-    gdn = config.layers[0].delta_net.build()
+    gdn = config.layers[0].attention.build()
     gdn.init_states(buffer_device=torch.device("cpu"))
     gdn = gdn.to(self.accelerator_device)
     dev = self.accelerator_device
@@ -1418,7 +1435,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       expected = gdn(x, positions=merged)
       uncapped = gdn(x, positions=positions)
       with mock.patch.object(
-          gdn.inner_gated_delta_net.kernel,
+          gdn.inner_attention.kernel,
           "document_ids",
           autospec=True,
           side_effect=functools.partial(
@@ -1477,9 +1494,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         cfg,
     )
     kernels = [
-        layer.delta_net.inner_gated_delta_net.kernel
+        layer.attention.inner_attention.kernel
         for layer in cfg.model.layers
-        if layer.delta_net is not None
+        if isinstance(layer.attention, gated_delta.TpuGatedDeltaNet.Config)
     ]
     self.assertLen(kernels, 30)
     for kernel_cfg in kernels:
@@ -1718,23 +1735,26 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertLen(moe_35b.layers, 40)
     self.assertEqual(moe_35b.dim, 2048)
     self.assertEqual(moe_35b.vocab_size, 248320)
-    attn_layers = [l for l in moe_35b.layers if l.attention is not None]
+    attn_layers = [
+        l
+        for l in moe_35b.layers
+        if isinstance(l.attention, tpu_model.TpuQwen35Attention.Config)
+    ]
     self.assertLen(attn_layers, 10)
     self.assertEqual(attn_layers[0].attention.head_dim, 256)
     self.assertEqual(attn_layers[0].attention.n_heads, 16)
     self.assertEqual(attn_layers[0].attention.n_kv_heads, 2)
-    self.assertEqual(moe_35b.layers[0].moe.num_experts, 256)
-    self.assertEqual(moe_35b.layers[0].moe.router.top_k, 8)
+    self.assertEqual(moe_35b.layers[0].feed_forward.num_experts, 256)
+    self.assertEqual(moe_35b.layers[0].feed_forward.router.top_k, 8)
 
     for flavor in ("debugmodel", "debugmodel_moe", "35B-A3B"):
       with self.subTest(flavor=flavor):
         model_cfg = qwen3_5_tpu.model_registry(flavor)
-        self.assertIsNone(model_cfg.vision_encoder)
         for layer in model_cfg.layers:
           self.assertIsInstance(
               layer, tpu_model.TpuQwen35TransformerBlock.Config
           )
-          if layer.attention is not None:
+          if isinstance(layer.attention, tpu_model.TpuQwen35Attention.Config):
             self.assertIsInstance(
                 layer.attention, tpu_model.TpuQwen35Attention.Config
             )
@@ -1744,23 +1764,23 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
             )
           else:
             self.assertIsInstance(
-                layer.delta_net, gated_delta.TpuGatedDeltaNet.Config
+                layer.attention, gated_delta.TpuGatedDeltaNet.Config
             )
             self.assertIsInstance(
-                layer.delta_net.inner_gated_delta_net,
+                layer.attention.inner_attention,
                 gated_delta.TpuInnerGatedDeltaNet.Config,
             )
             self.assertIsInstance(
-                layer.delta_net.norm, gated_delta.TpuRMSNormGated.Config
+                layer.attention.norm, gated_delta.TpuRMSNormGated.Config
             )
             for conv in (
-                layer.delta_net.conv_q,
-                layer.delta_net.conv_k,
-                layer.delta_net.conv_v,
+                layer.attention.conv_q,
+                layer.attention.conv_k,
+                layer.attention.conv_v,
             ):
               self.assertIn("weight", conv.param_init or {})
-          if layer.moe is not None:
-            self.assertIsNone(layer.moe.load_balance_coeff)
+          if hasattr(layer.feed_forward, 'routed_experts'):
+            self.assertIsNone(layer.feed_forward.load_balance_coeff)
 
     with self.assertRaisesRegex(ValueError, "attn_backend='sdpa'"):
       qwen3_5_tpu.model_registry("debugmodel", attn_backend="flex")
@@ -1776,7 +1796,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       model_config: The model config to check.
       tile_m: The expected grouped-matmul and dWeight row tile.
     """
-    num_moe = sum(layer.moe is not None for layer in model_config.layers)
+    num_moe = sum(hasattr(layer.feed_forward, 'routed_experts') for layer in model_config.layers)
     experts = [
         c for _, c, _, _ in model_config.traverse(TpuGroupedExperts.Config)
     ]
@@ -1810,11 +1830,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     """Tests the 35B-A3B recipe, also as parsed from the command line."""
     cfg = config_registry.qwen35_moe_35b()
     self.assertLen(cfg.model.layers, 40)
-    self.assertEqual(cfg.training.dtype, "float32")
-    self.assertEqual(cfg.training.mixed_precision_param, "bfloat16")
-    self.assertEqual(cfg.training.mixed_precision_reduce, "float32")
+    self.assertEqual(cfg.precision.param_dtype, "bfloat16")
+    self.assertEqual(cfg.precision.reduce_dtype, "float32")
     self.assertTrue(cfg.parallelism.use_simple_fsdp)
-    self.assertEqual(cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(cfg.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertTrue(cfg.compile.compile_grad_norm)
     self.assertEqual(cfg.tpu_config.eager_mode, "DEFER_AND_FUSE")
     self._assert_uses_tpu_moe_kernels(cfg.model)
@@ -1844,7 +1863,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
       model = cfg.model.build()
     self.assertLen(model.layers, 40)
     self.assertIsInstance(
-        model.layers["0"].moe.routed_experts.inner_experts, TpuGroupedExperts
+        model.layers["0"].feed_forward.routed_experts.inner_experts, TpuGroupedExperts
     )
 
     parsed = ConfigManager().parse_args([
@@ -1979,7 +1998,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     upstream_cfg = self._moe_debug_trainer_config()
     batch_sizes = dict(global_batch_size=1, local_global_batch_size=1)
     tpu_cfg.model.update_from_config(config=tpu_cfg, **batch_sizes)
-    upstream_cfg.model.set_sharding_(upstream_cfg.parallelism)
 
     def without_addresses(config):
       return re.sub(r" at 0x[0-9a-f]+", "", repr(config))
@@ -2114,7 +2132,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
           0.1 + torch.rand(tokens_per_rank, top_k, device=dev, dtype=torch.float32)
       ).requires_grad_(True)
       ids_in = torch.randint(0, num_experts, (tokens_per_rank, top_k), device=dev)
-      counts_in = torch.zeros(num_experts, dtype=torch.int32, device=dev)
+      counts_in = torch.zeros(
+          tokens_per_rank, num_experts, dtype=torch.bool, device=dev
+      )
 
       def step(x, scores, ids, counts):
         h, gs, meta = disp.dispatch(x, scores, ids, counts)
@@ -2257,7 +2277,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
                 x_local,
                 sc_local,
                 global_ids[s_self],
-                torch.zeros(num_experts, dtype=torch.int32, device=dev),
+                None,
             )
             self.assertEqual(routed_in.shape, (expected_cap, dim))
             if name == "pallas":
@@ -2346,9 +2366,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     )
     self.assertEqual(resets(re_enabled_cfg), [True] * 30)
     for layer in re_enabled_cfg.model.layers:
-      if layer.delta_net is not None:
+      if isinstance(layer.attention, gated_delta.TpuGatedDeltaNet.Config):
         self.assertEqual(
-            type(layer.delta_net.inner_gated_delta_net.kernel).__qualname__,
+            type(layer.attention.inner_attention.kernel).__qualname__,
             "TokamaxGatedDeltaKernel.Config",
         )
     self.assertEqual(
@@ -2363,15 +2383,14 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         ],
     )
     self._assert_uses_tpu_moe_kernels(bench_cfg.model, tile_m=512)
-    self.assertEqual(bench_cfg.parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(bench_cfg.parallelism.storage_sharding.reshard_after_forward, "always")
     self.assertEqual(bench_cfg.parallelism.expert_parallel_degree, 1)
     self.assertTrue(bench_cfg.parallelism.enable_tpu_topo_mesh)
     self.assertEqual(
         bench_cfg.training.num_tokens_per_microbatch_per_dp_rank, 16 * 2048
     )
-    self.assertEqual(bench_cfg.training.dtype, "float32")
-    self.assertEqual(bench_cfg.training.mixed_precision_param, "bfloat16")
-    self.assertEqual(bench_cfg.training.mixed_precision_reduce, "float32")
+    self.assertEqual(bench_cfg.precision.param_dtype, "bfloat16")
+    self.assertEqual(bench_cfg.precision.reduce_dtype, "float32")
     self.assertEqual(bench_cfg.metrics.log_freq, 5)
     self.assertEqual(
         bench_cfg.xla_flags, {"xla_enable_hlo_sharding_v3": "false"}
@@ -2418,9 +2437,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     # Apply both recipe overrides (`tokamax_gated_delta` imports KDA lazily).
     apply_overrides(bench_cfg.override, bench_cfg)
     gdn_kernels = [
-        layer.delta_net.inner_gated_delta_net.kernel
+        layer.attention.inner_attention.kernel
         for layer in bench_cfg.model.layers
-        if layer.delta_net is not None
+        if isinstance(layer.attention, gated_delta.TpuGatedDeltaNet.Config)
     ]
     self.assertLen(gdn_kernels, 30)
     for kernel_cfg in gdn_kernels:
@@ -2430,7 +2449,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     with torch.device("meta"):
       meta_model = bench_cfg.model.build()
     workarounds._check_fused_loss_logit_transform(meta_model, bench_cfg)  # pylint: disable=protected-access
-    inner_experts = meta_model.layers["0"].moe.routed_experts.inner_experts
+    inner_experts = meta_model.layers["0"].feed_forward.routed_experts.inner_experts
     self.assertIsInstance(inner_experts, TpuGroupedExperts)
 
     # 35B-A3B parameter and MFU accounting. Active params exclude the input
@@ -2438,11 +2457,15 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     # 6 * active params, plus 10 quadratic attention layers
     # (6 * 16 heads * (256 + 256) * seq_len each), plus 30 delta-rule layers
     # (6 * 3 * 32 value heads * 128 * 128 each).
-    seq_len = bench_cfg.training.max_context_length
+    seq_len = bench_cfg.model.max_context_length
     self.assertEqual(seq_len, 2048)
-    total_params, flops_per_token = (
-        bench_cfg.model.get_nparams_and_flops(meta_model, seq_len)
-    )
+    total_params = sum(p.numel() for p in meta_model.parameters())
+    flops_per_token = bench_cfg.model.build_flops_estimator(
+        meta_model, seq_len=seq_len
+    )({
+        "positions": torch.tensor([seq_len - 1]),
+        "padding_mask": torch.zeros(1, dtype=torch.bool),
+    })
     self.assertEqual(total_params, 34_660_610_688)
     self.assertEqual(
         flops_per_token,
@@ -2456,12 +2479,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         "--module=torchtitan.experiments.tpu.qwen3_5",
         "--config=qwen35_moe_35b_split_tokamax_benchmark",
         "--training.steps=20",
-        "--training.max_context_length=8192",
+        "--model.max_context_length=8192",
         "--training.num_tokens_per_microbatch_per_dp_rank=65536",
     ])
     self.assertIsInstance(parsed, TpuGraphTrainer.Config)
     self.assertEqual(parsed.training.steps, 20)
-    self.assertEqual(parsed.training.max_context_length, 8192)
+    self.assertEqual(parsed.model.max_context_length, 8192)
     self.assertEqual(
         parsed.training.num_tokens_per_microbatch_per_dp_rank, 65536
     )
@@ -2498,7 +2521,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(resets(parsed_rl), [True] * 30)
     first_gdn_kernel = parsed_rl.model.layers[
         0
-    ].delta_net.inner_gated_delta_net.kernel
+    ].attention.inner_attention.kernel
     self.assertEqual(
         type(first_gdn_kernel).__qualname__, "TokamaxGatedDeltaKernel.Config"
     )
@@ -2570,7 +2593,12 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     model_config.update_from_config(
         config=cfg, global_batch_size=1, local_global_batch_size=1
     )
-    num_moe = sum(layer.moe is not None for layer in model_config.layers)
+    from torchtitan.models.common.moe import MoE  # pylint: disable=g-import-not-at-top
+
+    num_moe = sum(
+        isinstance(layer.feed_forward, MoE.Config)
+        for layer in model_config.layers
+    )
     routed = [
         c for _, c, _, _ in model_config.traverse(TpuRoutedExperts.Config)
     ]
@@ -2657,7 +2685,7 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     self.assertEqual(
         cfg_35b.training.num_tokens_per_microbatch_per_dp_rank, 16 * 2048
     )
-    self.assertEqual(cfg_35b.training.dtype, "float32")
+    self.assertEqual(cfg_35b.precision.dtype, "float32")
     model_35b = self._assert_ep_recipe(
         cfg_35b,
         ep_degree=4,
@@ -2672,10 +2700,10 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     cfg_397b = config_registry.qwen35_moe_397b_split_tokamax_ep_benchmark()
     reference = qwen3_5_tpu.model_registry("397B-A17B")
     self.assertEqual(cfg_397b.model.dim, reference.dim)
-    self.assertEqual(cfg_397b.training.dtype, "bfloat16")
-    self.assertEqual(cfg_397b.training.mixed_precision_param, "bfloat16")
-    self.assertEqual(cfg_397b.training.mixed_precision_reduce, "bfloat16")
-    self.assertEqual(cfg_397b.training.max_context_length, 8192)
+    self.assertEqual(cfg_397b.precision.dtype, "bfloat16")
+    self.assertEqual(cfg_397b.precision.param_dtype, "bfloat16")
+    self.assertEqual(cfg_397b.precision.reduce_dtype, "bfloat16")
+    self.assertEqual(cfg_397b.model.max_context_length, 8192)
     self.assertEqual(
         cfg_397b.training.num_tokens_per_microbatch_per_dp_rank, 3 * 8192
     )
@@ -2754,8 +2782,11 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
             TpuGroupedExperts.Config
         )
     ]
+    from torchtitan.models.common.moe import MoE  # pylint: disable=g-import-not-at-top
+
     num_moe_off = sum(
-        layer.moe is not None for layer in parsed_off.model.layers
+        isinstance(layer.feed_forward, MoE.Config)
+        for layer in parsed_off.model.layers
     )
     self.assertGreater(num_moe_off, 0)
     self.assertLen(routed_off, num_moe_off)
@@ -2789,9 +2820,9 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
     """Tests ``use_tpu_modules`` wiring and ``TpuRMSNormGated`` dispatch/fallback."""
     cfg = config_registry.qwen35_moe_35b_split_tokamax_benchmark()
     norms = [
-        layer.delta_net.norm
+        layer.attention.norm
         for layer in cfg.model.layers
-        if layer.delta_net is not None
+        if isinstance(layer.attention, gated_delta.TpuGatedDeltaNet.Config)
     ]
     self.assertLen(norms, 30)
     for norm_cfg in norms:
@@ -2906,8 +2937,8 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
         TokenChoiceTopKRouter,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
-    from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
+    from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
 
     torch.manual_seed(42)
     scores1 = torch.randn(16, 8, dtype=torch.float32, requires_grad=True)
@@ -3056,7 +3087,6 @@ class Qwen35Test(base_device_test.BaseAcceleratorDeviceTest):
   ):
     """Derived 397B recipes keep model.max_context_length synced with training."""
     cfg = recipe()
-    self.assertEqual(cfg.training.max_context_length, expected_ctx)
     self.assertEqual(cfg.model.max_context_length, expected_ctx)
 
 

@@ -47,11 +47,19 @@ class _WithContextParallelism:
     cp_inner_attention = tpu_cp_inner_attention(
         inner_attention._owner, self.strategy
     )
+    from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import CPTpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+    from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+
+    inner_attention_map = {inner_attention._owner: cp_inner_attention}
+    if any(True for _ in config.model.traverse(TpuInnerGatedDeltaNet.Config)):
+      inner_attention_map[TpuInnerGatedDeltaNet] = CPTpuInnerGatedDeltaNet
     self.start_trainer(
         apply_transforms(
             config,
             [
-                ContextParallelTransform(inner_attention=cp_inner_attention),
+                ContextParallelTransform(
+                    inner_attention_map=inner_attention_map
+                ),
                 GatedDeltaNetContextParallelTransform(
                     load_balancer=load_balancer
                 ),
@@ -162,7 +170,7 @@ class TpuGraphTrainerContextParallelTest(
               config="graph_trainer_llama3_debugmodel",
               strategy=strategy,
               args=[
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
               ],
           )
@@ -209,7 +217,7 @@ class TpuGraphTrainerContextParallelTest(
               start_scan_from_loop=True,
               args=[
                   "--splash_attention_kernel.use_splash_attention_kernel",
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
               ],
           )
@@ -226,7 +234,7 @@ class TpuGraphTrainerContextParallelTest(
               strategy=strategy,
               loss_rtol=_MOE_LOSS_RTOL,
               args=[
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
               ],
           )
@@ -244,7 +252,7 @@ class TpuGraphTrainerContextParallelTest(
               strategy=strategy,
               loss_rtol=_MOE_LOSS_RTOL,
               args=[
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
                   "--parallelism.expert_parallel_degree=2",
               ],
@@ -266,7 +274,7 @@ class TpuGraphTrainerContextParallelTest(
               start_scan_from_loop=True,
               args=[
                   "--splash_attention_kernel.use_splash_attention_kernel",
-                  "--training.max_context_length=256",
+                  "--model.max_context_length=256",
                   "--training.num_tokens_per_microbatch_per_dp_rank=1024",
                   "--parallelism.expert_parallel_degree=2",
               ],
@@ -340,7 +348,8 @@ class TpuGraphTrainerContextParallelTest(
     self.assertEmpty(weights["loop"][2]["stacks"])
     for name, stack in stacks.items():
       with self.subTest(stack=name):
-        self.assertEqual(stack["mesh_dim_names"][-1], "fsdp")
+        expected_fsdp_axis = "dp_shard_cp" if cp_degree > 1 else "dp_shard"
+        self.assertEqual(stack["mesh_dim_names"][-1], expected_fsdp_axis)
         self.assertEqual(stack["mesh_shape"][-1], fsdp_degree)
         dim = stack["shard_dims"][-1]
         if dim is not None:

@@ -1,3 +1,4 @@
+from torchtitan.components.optim.optimizer import default_adamw
 # Copyright 2026 Google LLC
 """TPU job configurations for Mamba-3 models."""
 
@@ -10,7 +11,7 @@ from torchtitan.components import optim as optimizer
 from torchtitan.components.optim import lr_scheduler
 from torchtitan.config import configs
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed import activation_checkpoint
+from torchtitan.distributed import activation_remat
 from torchtitan.experiments.tpu import tpu_job_config
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
 from torchtitan.components.optim import Optim
@@ -44,8 +45,10 @@ def model_registry(
     seq_len: int | None = None,
     **kwargs,
 ) -> model.Mamba3Config:
-  del seq_len
-  return mamba3_configs[flavor](ssm_backend=ssm_backend, **kwargs)
+  cfg = mamba3_configs[flavor](ssm_backend=ssm_backend, **kwargs)
+  if seq_len is not None:
+    cfg.max_context_length = seq_len
+  return cfg
 
 
 def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
@@ -53,10 +56,10 @@ def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
       loss=loss.CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       metrics=metrics.MetricsProcessor.Config(log_freq=1),
-      model=model_registry("2.7B"),
+      model=model_registry("2.7B", seq_len=262144),
       dataloader=c4_test_dataloader(),
       optim=Optim.Config(
-          optimizer=optimizer.default_adamw(lr=3e-4, implementation="foreach"),
+          optimizer=default_adamw(lr=3e-4, implementation="foreach"),
           lr_scheduler=lr_scheduler.LRSchedulersContainer.Config(
               warmup_steps=100,
               decay_ratio=0.8,
@@ -66,10 +69,9 @@ def mamba3_2_7b_256k() -> tpu_job_config.TPUTrainerConfig:
       ),
       training=configs.TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 262144,
-          max_context_length=262144,
           steps=1000,
       ),
       parallelism=ParallelismConfig(expert_parallel_degree=1),
       checkpointer=None,
-      activation_checkpoint=activation_checkpoint.FullAC.Config(),
+      activation_remat=activation_remat.FullActivationRematConfig(),
   )

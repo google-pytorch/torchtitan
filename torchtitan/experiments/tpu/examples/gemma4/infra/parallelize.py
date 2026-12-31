@@ -7,39 +7,35 @@ from torch import nn
 import torchtitan.config
 from torchtitan.config.parallelism import ParallelismConfig
 import torchtitan.distributed
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.experiments.tpu.components.compile import maybe_regional_inductor_backend
 from torchtitan.distributed.local_compile import LocalCompileConfig
-from torchtitan.distributed.fsdp import (
-    apply_fsdp_to_decoder,
-    resolve_fsdp_mesh,
-    resolve_sparse_fsdp_mesh,
-)
+from torchtitan.experiments.tpu.parallelize import apply_storage_sharding_to_decoder
 from torchtitan.experiments.graph_trainer.common_utils import (
     apply_simple_fsdp,
 )
-from torchtitan.experiments.tpu.components.activation_checkpoint import TPUSelectiveAC
-from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExperts
-from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
-from torchtitan.models.common.moe import (
-    GroupedExperts,
-    MoE,
-    configure_moe_aux_loss_reduction,
+from torchtitan.experiments.tpu.components.activation_checkpoint import (
+    tpu_selective_ac_config,
 )
+from torchtitan.experiments.tpu.distributed.spmd_utils import apply_spmd_safe
+from torchtitan.experiments.tpu.components.grouped_experts import (
+    GroupedExperts,
+    TpuGroupedExperts,
+)
+from torchtitan.models.common.moe import MoE
 
 logger = logging.getLogger(__name__)
 
 
 def _apply_ac_gemma4(
     model: nn.Module,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config",
+    ac_config: ActivationRematConfig | None,
     dump_folder: str,
 ) -> None:
-  if isinstance(ac_config, SelectiveAC.Config):
-    # Avoids saving un-waited AsyncCollectiveTensors across forward/backward.
-    TPUSelectiveAC(ac_config, dump_folder=dump_folder).apply(model)
-  else:
-    ac_config.build(dump_folder=dump_folder).apply(model)
+  del dump_folder
+  if ac_config is None:
+    return
+  tpu_selective_ac_config(ac_config).apply(model)
 
 
 def _apply_compile_gemma4(
@@ -70,25 +66,29 @@ def _parallelize_gemma4(
     model: nn.Module,
     *,
     parallelism_context: torchtitan.distributed.ParallelismContext,
-    training: torchtitan.config.TrainingConfig,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
     compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config | None",
+    ac_config: "ActivationRematConfig | None",
     dump_folder: str,
     skip_dp: bool = False,
 ) -> nn.Module:
   """Apply DTensor/SPMD TP, EP, AC, compile, and FSDP to Gemma4."""
+  del training
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
   if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Gemma4 on TPU yet."
     )
-  model_compile_enabled = (
-      compile_config.enable and "model" in compile_config.components
+  model_compile_enabled = bool(
+      getattr(compile_config, "enable", False)
+      and "model" in getattr(compile_config, "components", ())
   )
 
   model._parallelize(parallelism_context)
 
-  configure_moe_aux_loss_reduction(model, parallelism_context)
 
   if ac_config is not None:
     _apply_ac_gemma4(model, ac_config, dump_folder=dump_folder)
@@ -99,26 +99,11 @@ def _parallelize_gemma4(
   if skip_dp:
     return model
 
-  dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
-  edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-
-  apply_fsdp_to_decoder(
+  apply_storage_sharding_to_decoder(
       model,
-      dp_mesh,
-      param_dtype=torchtitan.config.TORCH_DTYPE_MAP[
-          training.mixed_precision_param
-      ],
-      reduce_dtype=torchtitan.config.TORCH_DTYPE_MAP[
-          training.mixed_precision_reduce
-      ],
-      pp_enabled=parallelism_context.pp_enabled,
-      cpu_offload=training.enable_cpu_offload,
-      reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-      ep_degree=parallelism_context.ep,
-      edp_mesh=edp_mesh,
-      dp_mesh_dims=dp_mesh_dims,
-      edp_mesh_dims=edp_mesh_dims,
-      symm_mem_scope=parallelism.fsdp_symm_mem_scope,
+      parallelism_context=parallelism_context,
+      precision=precision,
+      parallelism=parallelism,
   )
 
   return model
@@ -197,31 +182,40 @@ def parallelize_gemma4(
     model: nn.Module,
     *,
     parallelism_context: torchtitan.distributed.ParallelismContext,
-    training: torchtitan.config.TrainingConfig,
+    training: torchtitan.config.TrainingConfig | None = None,
+    precision: torchtitan.config.PrecisionConfig | None = None,
     parallelism: ParallelismConfig,
-    compile_config: LocalCompileConfig,
-    ac_config: "torchtitan.distributed.activation_checkpoint.ActivationCheckpointing.Config | None",
-    dump_folder: str,
+    compile_config: LocalCompileConfig | None = None,
+    local_compile: LocalCompileConfig | None = None,
+    ac_config: "ActivationRematConfig | None" = None,
+    activation_remat: "ActivationRematConfig | None" = None,
+    dump_folder: str = "",
     skip_dp: bool = False,
     tpu_compile_mode: str = "layer",
     **kwargs,
 ) -> nn.Module:
   """Parallelizes the Gemma4 model, optionally applying Simple FSDP."""
+  del training, kwargs
   assert parallelism_context is not None
+  if precision is None:
+    precision = torchtitan.config.PrecisionConfig()
+  if compile_config is None:
+    compile_config = local_compile if local_compile is not None else LocalCompileConfig()
+  effective_ac = activation_remat if activation_remat is not None else ac_config
   if parallelism_context.cp_enabled:
     raise NotImplementedError(
         "Context parallelism is not supported for Gemma4 on TPU yet."
     )
   compile_mode = tpu_compile_mode
+  compile_enabled = bool(getattr(compile_config, "enable", False))
   effective_compile_config = compile_config
-  if effective_compile_config.enable and hasattr(model, "layers"):
+  if compile_mode in ("fullgraph", "aot_fx_trace") and compile_enabled:
+    effective_compile_config = dataclasses.replace(compile_config, enable=False)
+  if getattr(effective_compile_config, "enable", False) and hasattr(model, "layers"):
     for layer in model.layers.values():
       has_moe = any(isinstance(m, MoE) for m in layer.modules())
       if not (has_moe and parallelism_context.ep_enabled):
         apply_spmd_safe(layer)
-
-  if compile_mode in ("fullgraph", "aot_fx_trace") and compile_config.enable:
-    effective_compile_config = dataclasses.replace(compile_config, enable=False)
 
   if parallelism.use_simple_fsdp:
     # SimpleFSDP wraps tok_embeddings with a read-only `weight` property, which
@@ -232,44 +226,47 @@ def parallelize_gemma4(
           "model_registry(..., enable_weight_tying=False)."
       )
 
+    disabled_compile = (
+        dataclasses.replace(effective_compile_config, enable=False)
+        if hasattr(effective_compile_config, "enable")
+        else effective_compile_config
+    )
     _parallelize_gemma4(
         model,
         ac_config=None,
-        compile_config=dataclasses.replace(
-            effective_compile_config, enable=False
-        ),
+        compile_config=disabled_compile,
         dump_folder=dump_folder,
         parallelism_context=parallelism_context,
         parallelism=parallelism,
         skip_dp=True,
-        training=training,
+        precision=precision,
     )
 
     configure_gemma4_simple_fsdp_shard_dims(model, parallelism_context)
     model = apply_simple_fsdp(
         model,
         parallelism_context=parallelism_context,
-        training=training,
+        precision=precision,
     )
-    if ac_config is not None:
-      _apply_ac_gemma4(model, ac_config, dump_folder=dump_folder)
+    if effective_ac is not None:
+      _apply_ac_gemma4(model, effective_ac, dump_folder=dump_folder)
     if (
-        effective_compile_config.enable
-        and "model" in effective_compile_config.components
+        getattr(effective_compile_config, "enable", False)
+        and "model" in getattr(effective_compile_config, "components", ())
     ):
       _apply_compile_gemma4(model, effective_compile_config)
   else:
     _parallelize_gemma4(
         model,
-        ac_config=ac_config,
+        ac_config=effective_ac,
         compile_config=effective_compile_config,
         dump_folder=dump_folder,
         parallelism_context=parallelism_context,
         parallelism=parallelism,
         skip_dp=skip_dp,
-        training=training,
+        precision=precision,
     )
-  if compile_mode == "fullgraph":
+  if compile_mode == "fullgraph" and compile_enabled:
     apply_spmd_safe(model)
     model = torch.compile(model, fullgraph=True, backend="tpu")
   return model

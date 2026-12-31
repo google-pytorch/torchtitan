@@ -207,12 +207,21 @@ mla_output_op.register_autograd(
 def rope_pair_tables(
     cis: torch.Tensor, batch: int, seq: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-  """``(cos, sin)`` pair tables ``[B, S, Dr]`` f32 from complex ``cis [B*S, Dr/2]``.
+  """``(cos, sin)`` pair tables ``[B, S, Dr]`` f32 from ``cis``.
+
+  Accepts either the eager complex cache ``[B*S, Dr/2]`` or the real view
+  ``[B*S, Dr]`` with adjacent ``(cos, sin)`` pairs returned by
+  ``ComplexRoPE._reshape_cache`` under ``torch.compiler.is_compiling()``.
 
   ``cos = [c0, c0, c1, c1, ...]`` and ``sin = [-s0, s0, -s1, s1, ...]``, so the
   interleaved complex-pair rope is ``x * cos + pair_swap(x) * sin``.
   """
-  c, s = cis.real.float(), cis.imag.float()
+  if cis.is_complex():
+    c, s = cis.real.float(), cis.imag.float()
+  else:
+    # ComplexRoPE._reshape_cache returns a real (..., Dr) view with adjacent
+    # (cos, sin) pairs when torch.compiler.is_compiling().
+    c, s = cis.float().unflatten(-1, (-1, 2)).unbind(-1)
   cos = torch.stack([c, c], dim=-1).flatten(-2)
   sin = torch.stack([-s, s], dim=-1).flatten(-2)
   return cos.view(batch, seq, -1), sin.view(batch, seq, -1)

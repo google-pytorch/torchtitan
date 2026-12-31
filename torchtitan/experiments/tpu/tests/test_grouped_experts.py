@@ -32,7 +32,7 @@ from torchtitan.experiments.tpu.qwen3.config_registry import (
     qwen3_moe_30b_fsdp_only_full_ac_profile,
 )
 from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.protocols.sharding import ShardingConfig
+from torchtitan.models.base.sharding import ShardingConfig
 
 
 _FUSED_DINPUT_OVERRIDE = (
@@ -106,20 +106,25 @@ def test_model_converter_preserves_config_fields():
 def test_fsdp_recipe_preserves_global_aux_contract_and_selects_tpu_experts():
     config = qwen3_moe_30b_fsdp_only_full_ac_profile()
 
-    from torchtitan.models.common.moe import MoE
+    from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss, MoE, MoELoadBalanceAuxLoss
 
     assert config.model is not None
     moes = list(config.model.traverse(MoE.Config))
     assert moes and all(m.load_balance_coeff is None for _, m, _, _ in moes)
     assert all(
-        m.router.aux_loss is not None
-        and m.router.aux_loss.type == "batch_wise"
+        (
+            isinstance(m.router.aux_loss, BatchWiseLoadBalanceLoss.Config)
+            or (
+                isinstance(m.router.aux_loss, MoELoadBalanceAuxLoss.Config)
+                and m.router.aux_loss.type == "batch_wise"
+            )
+        )
         and m.router.aux_loss.coeff == 1e-3
         for _, m, _, _ in moes
     )
     assert config.metrics.enable_moe_routing
-    assert config.training.mixed_precision_reduce == "float32"
-    assert config.optim.optimizer.param_groups[0].optimizer_kwargs["lr"] == 3e-4
+    assert config.precision.reduce_dtype == "float32"
+    assert config.optim.optimizer.param_groups[0].optimizer_kwargs["lr"] == 8e-4
     experts = list(config.model.traverse(TpuGroupedExperts.Config))
     assert len(experts) == 48
     assert all(expert.use_pallas_grouped_mm for _, expert, _, _ in experts)
@@ -134,8 +139,8 @@ def test_fsdp_recipe_preserves_global_aux_contract_and_selects_tpu_experts():
     assert all(expert.use_kernel_native_weight_layout for _, expert, _, _ in experts)
 
     benchmark = qwen3_moe_30b_fsdp_only_full_ac_benchmark()
-    assert config.profiler.enable_profiling
-    assert not benchmark.profiler.enable_profiling
+    assert config.profiler.trace is not None
+    assert benchmark.profiler.trace is None
     assert benchmark.tpu_config.enable_mfu_benchmark
     assert benchmark.tpu_config.mfu_benchmark_start_step == 10
 
@@ -168,7 +173,7 @@ def test_pallas_dweight_is_stored_in_the_weight_dtype(weight_dtype):
 def test_unpaired_kernels_get_bf16_weights_whatever_the_param_dtype(param_dtype):
     """The dWeight store follows the kernel's weight dtype, which is always BF16.
 
-    Neither ``mixed_precision_param`` nor ``mixed_precision_reduce`` reaches the
+    Neither ``param_dtype`` nor ``reduce_dtype`` reaches the
     kernel: the experts cast to BF16 themselves, so the gradient autograd wants
     is BF16 in every configuration.
     """
@@ -202,8 +207,8 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
         use_pallas_grouped_mm=True,
     )
     model = torch.nn.Sequential(experts)
-    training = SimpleNamespace(
-        mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
+    precision = SimpleNamespace(
+        param_dtype="bfloat16", reduce_dtype="float32"
     )
     parallelism_context = SimpleNamespace(dp_shard=1, cp=1, ep_enabled=False)
 
@@ -214,7 +219,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
     ) as delegate:
         result = graph_trainer_qwen3.parallelize_qwen3(
             model,
-            training=training,
+            precision=precision,
             parallelism_context=parallelism_context,
             marker="forwarded",
         )
@@ -222,7 +227,7 @@ def test_graph_trainer_parallelize_forwards_to_the_graph_trainer():
     assert result is model
     delegate.assert_called_once_with(
         model,
-        training=training,
+        precision=precision,
         parallelism_context=parallelism_context,
         marker="forwarded",
     )
@@ -794,7 +799,7 @@ def test_grouped_linears_to_tpu_experts_converts_and_guards():
     )
     from torchtitan.models.common.linear import GroupedLinear
     from torchtitan.models.common.moe import RoutedExperts
-    from torchtitan.models.common.token_dispatcher import LocalTokenDispatcher
+    from torchtitan.models.common.moe.token_dispatcher import LocalTokenDispatcher
 
     w1_init = partial(torch.nn.init.normal_, std=0.01)
     w3_init = partial(torch.nn.init.normal_, std=0.02)

@@ -6,6 +6,8 @@
 
 from .activation import (
     BinaryActivationFn,
+    ClampedSwiGLU,
+    LimitedSwiGLU,
     Sigmoid,
     SiLU,
     SiTUGLU,
@@ -15,8 +17,11 @@ from .activation import (
     UnaryActivationFn,
 )
 from .attention import (
+    AttentionMetadata,
+    AttentionMetadataMap,
     create_attention_mask,
     create_varlen_metadata_for_document,
+    FlexAttentionMetadata,
     FlexInnerAttention,
     get_causal_mask_mod,
     get_document_mask_mod,
@@ -25,42 +30,48 @@ from .attention import (
     get_sliding_window_mask_mod,
     GQAttention,
     InnerAttention,
+    LinearAttentionMetadata,
     QKVLinear,
-    ScaledDotProductInnerAttention,
+    SlidingWindowFlexInnerAttention,
+    SlidingWindowVarlenInnerAttention,
+    VarlenAttentionMetadata,
     VarlenInnerAttention,
-    VarlenMetadata,
 )
 from .decoder import Decoder, TransformerBlock
-from .embedding import Embedding
-from .feed_forward import compute_ffn_hidden_dim, FeedForward
-from .linear import (
-    CastLinear,
-    ColumnParallelLinear,
-    GroupedLinear,
-    Linear,
-    RouterGateLinear,
-    RowParallelLinear,
-    SharedExpertRowParallelLinear,
+from .embedding import VocabParallelEmbedding
+from .feed_forward import compute_ffn_hidden_dim, DenseFeedForward, FeedForward
+from .linear import ColumnParallelLinear, GroupedLinear, Linear, RowParallelLinear
+from .linear.hi_mid_lo_linear import HiMidLoLinear
+from .moe import (
+    BatchWiseLoadBalanceLoss,
+    GroupedExperts,
+    MicrobatchWiseLoadBalanceLoss,
+    MoE,
+    MoELoadBalanceAuxLoss,
 )
-from .moe import GroupedExperts, MicrobatchWiseLoadBalanceLoss, MoE, MoELoadBalanceAuxLoss
 from .multimodal import MultimodalModel
 from .nn_modules import Conv1d, Conv2d, GELU, GroupNorm, Identity, LayerNorm, RMSNorm
 from .norm import GatedRMSNorm
 from .rope import ComplexRoPE, CosSinRoPE, RoPE
 
 __all__ = [
+    "AttentionMetadata",
+    "AttentionMetadataMap",
     "Conv1d",
     "Conv2d",
     "ComplexRoPE",
-    "CastLinear",
+    "ClampedSwiGLU",
     "ColumnParallelLinear",
     "CosSinRoPE",
     "create_attention_mask",
     "create_varlen_metadata_for_document",
     "Decoder",
-    "Embedding",
+    "DenseFeedForward",
     "FeedForward",
+    "FlexAttentionMetadata",
     "FlexInnerAttention",
+    "HiMidLoLinear",
+    "LimitedSwiGLU",
     "QKVLinear",
     "GELU",
     "GatedRMSNorm",
@@ -77,6 +88,8 @@ __all__ = [
     "InnerAttention",
     "LayerNorm",
     "Linear",
+    "LinearAttentionMetadata",
+    "BatchWiseLoadBalanceLoss",
     "MoE",
     "MicrobatchWiseLoadBalanceLoss",
     "MoELoadBalanceAuxLoss",
@@ -84,9 +97,8 @@ __all__ = [
     "RMSNorm",
     "RoPE",
     "RowParallelLinear",
-    "RouterGateLinear",
-    "SharedExpertRowParallelLinear",
-    "ScaledDotProductInnerAttention",
+    "SlidingWindowFlexInnerAttention",
+    "SlidingWindowVarlenInnerAttention",
     "Sigmoid",
     "SiLU",
     "BinaryActivationFn",
@@ -97,6 +109,7 @@ __all__ = [
     "TransformerBlock",
     "UnaryActivationFn",
     "VarlenInnerAttention",
-    "VarlenMetadata",
+    "VarlenAttentionMetadata",
+    "VocabParallelEmbedding",
     "compute_ffn_hidden_dim",
 ]

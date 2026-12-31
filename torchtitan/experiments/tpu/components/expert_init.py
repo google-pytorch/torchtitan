@@ -15,7 +15,7 @@ import inspect
 import torch
 from torch.distributed.tensor import DTensor
 
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 # Bounds this many std from the mean are never hit: one draw lands outside
 # with chance 2 * Phi(-10) ~ 1.5e-23.

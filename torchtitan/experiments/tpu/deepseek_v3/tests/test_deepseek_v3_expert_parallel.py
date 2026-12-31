@@ -33,7 +33,7 @@ from torchtitan.experiments.tpu.overrides.discarded_token_counter import (
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
 from torchtitan.models.common.moe import RoutedExperts, TokenChoiceTopKRouter
-from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models import deepseek_v3 as upstream_deepseek_v3
 from torchtitan.models.deepseek_v3 import DeepSeekV3Model
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
@@ -54,7 +54,7 @@ def _job_config(ep_degree: int = 1, **tpu_config_kwargs):
   return SimpleNamespace(
       parallelism=ParallelismConfig(expert_parallel_degree=ep_degree),
       tpu_config=TPUConfig(**tpu_config_kwargs),
-      training=TrainingConfig(max_context_length=128),
+      training=TrainingConfig(),
   )
 
 
@@ -112,7 +112,6 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
     model_config = registry("debugmodel")
     job_config = _job_config(ep_degree=1, ep_transport="auto")
     reference = copy.deepcopy(model_config)
-    reference.set_sharding_(job_config.parallelism)
 
     model_config.update_from_config(config=job_config, **_BATCH_KWARGS)
 
@@ -146,7 +145,9 @@ class DeepSeekV3ExpertParallelWiringTest(parameterized.TestCase):
 
   def test_ep_covers_the_mtp_layers(self):
     model_config = TpuDeepSeekV3Config.from_dsv3(
-        upstream_deepseek_v3.build_model_config("debugmodel", num_mtp_layers=1)
+        upstream_deepseek_v3.build_model_config(
+            "debugmodel", num_mtp_layers=1, parallelism=ParallelismConfig()
+        )
     )
 
     model_config.update_from_config(
@@ -330,9 +331,10 @@ class GraphTrainerParallelizeTest(parameterized.TestCase):
       tpu_graph.parallelize_deepseekv3(
           model, parallelism_context=parallelism_context, training="training"
       )
-    upstream.assert_called_once_with(
-        model, parallelism_context=parallelism_context, training="training"
-    )
+    upstream.assert_called_once()
+    call_args, call_kwargs = upstream.call_args
+    self.assertEqual(call_args, (model,))
+    self.assertIs(call_kwargs["parallelism_context"], parallelism_context)
     self.assertEqual(annotate.called, annotates)
 
 

@@ -26,7 +26,7 @@ from torch import nn
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.distributed import ParallelismContext
 from torchtitan.experiments.graph_trainer.simple_fsdp import (
     data_parallel,
@@ -185,7 +185,6 @@ def _run_fp8_ep_transport_parity(
     local_x = global_x[sl].detach().clone().requires_grad_(True)
     local_scores = global_scores[sl].detach().clone().requires_grad_(True)
     local_ids = global_ids[sl]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
 
     routed_ep = _build_fp8_routed_experts(
         num_experts=num_experts,
@@ -203,7 +202,12 @@ def _run_fp8_ep_transport_parity(
         scale_before_down_proj=scale_before_down_proj,
         fp8_use_gmm_v2=fp8_use_gmm_v2,
     )
-    out_ep = routed_ep(local_x, local_scores, local_ids, local_counts)
+    out_ep = routed_ep(
+        local_x,
+        local_scores,
+        local_ids,
+        torch.nn.functional.one_hot(local_ids, num_experts).sum(dim=-2),
+    )
     out_ep.backward(global_grad_out[sl])
 
     assert torch.isfinite(out_ep.float()).all(), f"{ep_transport}/{mode} out non-finite"
@@ -227,7 +231,6 @@ def _run_fp8_ep_transport_parity(
     # per-EP-rank vs global column weight scales).
     ref_x = global_x.detach().clone().requires_grad_(True)
     ref_scores = global_scores.detach().clone().requires_grad_(True)
-    global_counts = torch.bincount(global_ids.reshape(-1), minlength=num_experts)
     routed_ref = _build_fp8_routed_experts(
         num_experts=num_experts,
         top_k=top_k,
@@ -243,7 +246,12 @@ def _run_fp8_ep_transport_parity(
         scale_before_down_proj=scale_before_down_proj,
         fp8_use_gmm_v2=fp8_use_gmm_v2,
     )
-    out_ref = routed_ref(ref_x, ref_scores, global_ids, global_counts)
+    out_ref = routed_ref(
+        ref_x,
+        ref_scores,
+        global_ids,
+        torch.nn.functional.one_hot(global_ids, num_experts).sum(dim=-2),
+    )
     out_ref.backward(global_grad_out)
 
     assert _rel_err(out_ep, out_ref[sl]) < 0.08
@@ -295,7 +303,6 @@ def _run_fp8_ep_chunking_parity(device, rank, world_size):
         x = global_x[sl].detach().clone().requires_grad_(True)
         scores = global_scores[sl].detach().clone().requires_grad_(True)
         ids = global_ids[sl]
-        counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
         routed = _build_fp8_routed_experts(
             num_experts=num_experts,
             top_k=top_k,
@@ -310,7 +317,12 @@ def _run_fp8_ep_chunking_parity(device, rank, world_size):
             w3_full=w3_full,
             num_token_chunks=num_chunks,
         )
-        out = routed(x, scores, ids, counts)
+        out = routed(
+            x,
+            scores,
+            ids,
+            torch.nn.functional.one_hot(ids, num_experts).sum(dim=-2),
+        )
         out.backward(global_grad_out[sl])
         w_grads = tuple(
             getattr(routed.inner_experts, attr).grad.detach().clone()
@@ -430,8 +442,8 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     sharded = shard_expert_stacks(
         model,
         parallelism_context=pdims,
-        training=TrainingConfig(
-            mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"
+        precision=PrecisionConfig(
+            param_dtype="bfloat16", reduce_dtype="bfloat16"
         ),
     )
     assert sharded
@@ -556,7 +568,7 @@ def _run_prequantized_fp8_gather_cases(device, rank, world_size):
     assert shard_expert_stacks(
         model_u,
         parallelism_context=pdims,
-        training=TrainingConfig(mixed_precision_param="bfloat16", mixed_precision_reduce="bfloat16"),
+        precision=PrecisionConfig(param_dtype="bfloat16", reduce_dtype="bfloat16"),
     )
     assert not holder_u.layer_shapes
     plan_u = plan_stacked_gathers(holder_u)

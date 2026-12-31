@@ -25,7 +25,7 @@ from absl.testing import absltest
 from torch.distributed.tensor import DTensor, init_device_mesh, Replicate, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.graph_trainer.layer_stack import (
     with_tpu_stacked_layers,
@@ -53,9 +53,12 @@ class _FakeParallelDims:
     return self._mesh
 
   def get_optional_mesh(self, names, *, include_singleton_axes: bool = False):
+    if names == "dp_shard":
+      return self._mesh
     if names == ["dp_shard", "cp"]:
-      # `apply_simple_fsdp` must ask for the singleton `cp` axis too, so the
-      # flattened fsdp mesh covers it; fail loudly if that contract changes.
+      # `apply_simple_fsdp` requests `"dp_shard"` when CP=1 or `["dp_shard", "cp"]`
+      # with `include_singleton_axes=True` when CP is included; fail loudly if
+      # that contract changes.
       assert include_singleton_axes, (
           "apply_simple_fsdp must request ['dp_shard', 'cp'] with "
           "include_singleton_axes=True"
@@ -77,8 +80,8 @@ def _placed_235b(world: int):
     yield apply_simple_fsdp(
         model,
         parallelism_context=_FakeParallelDims(mesh, world),
-        training=TrainingConfig(
-            mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
+        precision=PrecisionConfig(
+            param_dtype="bfloat16", reduce_dtype="float32"
         ),
     )
   finally:

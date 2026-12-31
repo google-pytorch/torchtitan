@@ -24,11 +24,9 @@ from absl.testing import absltest
 import torch
 from torch.nn import functional as F
 from torchtitan.models.common.activation import Sigmoid
-from torchtitan.models.common.linear import RouterGateLinear
-from torchtitan.models.common.moe import (
-    _sequence_wise_load_balance_loss,
-    MoELoadBalanceAuxLoss,
-)
+from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
+from torchtitan.models.common.moe import MoELoadBalanceAuxLoss
+from torchtitan.models.common.moe.moe import _sequence_wise_load_balance_loss
 from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 _B, _L, _E, _K = 3, 6, 8, 2

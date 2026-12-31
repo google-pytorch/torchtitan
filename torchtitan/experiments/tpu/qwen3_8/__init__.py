@@ -15,16 +15,18 @@ experts.
 """
 
 import dataclasses
+from typing import Any
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
 from torchtitan.experiments.tpu.qwen3_5 import attn_gym_stub  # pylint: disable=unused-import,g-bad-import-order
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.experiments.tpu.components.attention import apply_tpu_converters
 from torchtitan.experiments.tpu.qwen3_5 import to_tpu_model_config
 from torchtitan.experiments.tpu.qwen3_5.model import TpuQwen35Model
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.qwen3_5 import Qwen35Model
 import torchtitan.models.qwen3_8 as upstream_qwen3_8
 from torchtitan.models.qwen3_8 import MODEL_FLAVORS as qwen3_8_configs
-from torchtitan.config.transform import ModelConfigConverter
 
 __all__ = [
     "model_registry",
@@ -107,7 +109,7 @@ def model_registry(
     *,
     seq_len: int | None = None,
     attn_backend: str = "sdpa",
-    converters: list[ModelConfigConverter.Config] | None = None,
+    converters: list[Any] | None = None,
     num_layers: int | None = None,
     num_experts: int | None = None,
 ) -> TpuQwen35Model.Config:
@@ -131,8 +133,12 @@ def model_registry(
         f"{attn_backend!r}"
     )
   model_config = upstream_qwen3_8.build_model_config(
-      flavor, seq_len=seq_len, attn_backend="sdpa", converters=converters
+      flavor,
+      parallelism=ParallelismConfig(),
+      seq_len=seq_len,
+      attn_backend="sdpa",
   )
+  model_config = apply_tpu_converters(model_config, converters)
   # `to_tpu_model_config` turns off the expert-bias balancer because HF
   # checkpoints carry no `expert_bias`. Keep upstream's: its Qwen3.8 recipes
   # train with it.

@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
 from typing import ClassVar, TypeVar
 
+import torch
+
 from torchtitan.observability import structured_logger as sl
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,9 @@ class Configurable:
 
         _owner: ClassVar[type | None] = None
 
+        def __post_init__(self) -> None:
+            """Validate this config. A second call must leave a valid config unchanged."""
+
         def to_dict(self) -> dict:
             """Serialize config to a plain dict (recursing into nested configs)."""
 
@@ -59,6 +64,8 @@ class Configurable:
                     return {k: _convert(v) for k, v in val.items()}
                 elif isinstance(val, (str, int, float, bool, type(None))):
                     return val
+                elif isinstance(val, torch.dtype):
+                    return str(val)
                 elif callable(val):
                     return repr(val)
                 else:
@@ -86,6 +93,9 @@ class Configurable:
             Recursively traverses dataclass fields, including items inside lists.
             The *fqn* mirrors the module FQN that ``build()`` would produce
             (e.g. ``"layers.0.feed_forward.w1"``).
+
+            TODO: This is not actually true, for example for vision encoders
+            building the layers at build time from a single config.
 
             *parent* and *field_name* allow replacing the config in the tree.
             They are ``None`` for the root config::

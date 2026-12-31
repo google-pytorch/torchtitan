@@ -510,21 +510,20 @@ class MTCConfigValidationTest(parameterized.TestCase):
       cfg.__post_init__()
       self.assertIsNone(
           cfg.checkpointer.build(
-              dataloader=None,
               model_parts=[_TinyModel()],
               optimizers=_FakeOptimizers(),
               lr_schedulers=_FakeSchedulers(),
-              states={},
+              ema=None,
+              extra_states={},
               sd_adapter=None,
           )
       )
       other_mgr = checkpointer.CheckpointManager.Config().build(
-          dataloader=None,
           model_parts=[_TinyModel()],
           optimizers=_FakeOptimizers(),
           lr_schedulers=_FakeSchedulers(),
           ema=None,
-          states={},
+          extra_states={},
           sd_adapter=None,
       )
       self.assertIsInstance(other_mgr, checkpointer.CheckpointManager)
@@ -1124,8 +1123,7 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
 
     class _InMemoryTextSourceConfig:
 
-      def build(self, *, dataset_iteration_policy):
-        del dataset_iteration_policy
+      def build(self):
         return _InMemoryTextSource()
 
     dl_cfg = data_loader.GrainDataLoader.Config(
@@ -1149,9 +1147,10 @@ class GrainDataLoaderReseedTest(absltest.TestCase):
     pdims = _FakeParallelDims(torch.arange(1).reshape(1, 1, 1, 1, 1))
     pdims.dp_enabled = False
     trainer_cfg = tpu_job_config.TPUTrainerConfig(
-        model=None,
+        model=types.SimpleNamespace(
+            max_context_length=8, traverse=lambda *a, **kw: ()
+        ),
         training=titan_configs.TrainingConfig(
-            max_context_length=8,
             num_tokens_per_microbatch_per_dp_rank=16,
         ),
         parallelism=titan_parallelism.ParallelismConfig(

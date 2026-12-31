@@ -1,14 +1,15 @@
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import torch
 import spmd_types as spmd
+import torch.nn as nn
 import torch.nn.functional as F
 
 from torchtitan.config import derive, override
-from torchtitan.distributed.spmd_types import spmd_mesh_size
+from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh, spmd_mesh_size
 from torchtitan.experiments.tpu.components.expert_init import init_expert_param
 from torchtitan.experiments.tpu.components.prefix_sum import int_cumsum
 from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
@@ -17,15 +18,18 @@ from torchtitan.experiments.tpu.kernels.expert_segment_matmul import (
 from torchtitan.experiments.tpu.kernels.paired_segment_matmul import (
     paired_segment_matmul_pallas_2d,
 )
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.activation import BinaryActivationFn, SwiGLU
 from torchtitan.models.common.decoder_sharding import dense_param_placement
-from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.moe_sharding import (
+from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
+from torchtitan.models.common.moe.sharding import (
     EP,
     expert_param_placement_sparse,
 )
-from torchtitan.protocols.module import Module
-from torchtitan.config.transform import ModelConfigConverter
-from torchtitan.protocols.sharding import ShardingConfig
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
+from torchtitan.models.base.sharding import ShardingConfig
 
 logger = logging.getLogger(__name__)
 
@@ -1059,15 +1063,18 @@ class TpuGroupedExperts(GroupedExperts):
             use_gmm_v2=self.fp8_use_gmm_v2,
         )
 
-class TpuGroupedExpertsConverter(ModelConfigConverter):
+class TpuGroupedExpertsConverter(Configurable, ModelConfigTransform):
     """Select the TPU grouped-expert implementation before construction."""
 
     @dataclass(kw_only=True, slots=True)
-    class Config(ModelConfigConverter.Config):
+    class Config(Configurable.Config):
         pass
 
     def __init__(self, config: Config):
         pass
+
+    def transform(self, model):
+        return self.convert(model)
 
     def convert(self, model_config):
         from torchtitan.models.common.moe import RoutedExperts
@@ -1092,6 +1099,7 @@ class TpuGroupedExpertsConverter(ModelConfigConverter):
 
         logger.info("Replaced %d GroupedExperts configuration(s) for TPU", count)
         return model_config
+
 
 
 def grouped_linears_to_tpu_experts(routed_cfg) -> bool:
@@ -1197,8 +1205,10 @@ def paired_grouped_mm_fused_dinput(
     return replace(cfg, pallas_paired_grouped_mm_fused_dinput=enabled)
 
 
+
 __all__ = [
     "GmmV2SwigluTilings",
+    "GroupedExperts",
     "RoeFusedCombine",
     "TpuGroupedExperts",
     "TpuGroupedExpertsConverter",

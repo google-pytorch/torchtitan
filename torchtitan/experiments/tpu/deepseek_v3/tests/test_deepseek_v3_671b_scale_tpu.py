@@ -18,7 +18,7 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor, init_device_mesh, Replicate, Shard
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.experiments.graph_trainer.common_utils import apply_simple_fsdp
 from torchtitan.experiments.tpu.deepseek_v3 import config_registry
 from torchtitan.experiments.tpu.deepseek_v3 import model_registry
@@ -64,8 +64,8 @@ def _placed_671b(world: int):
     yield apply_simple_fsdp(
         model,
         parallelism_context=parallelism_context,
-        training=TrainingConfig(
-            mixed_precision_param="bfloat16", mixed_precision_reduce="float32"
+        precision=PrecisionConfig(
+            param_dtype="bfloat16", reduce_dtype="float32"
         ),
     )
   finally:
@@ -104,7 +104,7 @@ class DeepSeekV3_671BScaleTest(parameterized.TestCase):
           params["layers.3.attention.wkv_a.weight"].placements[-1], Shard(1)
       )
       self.assertEqual(
-          params["layers.3.moe.router.gate.weight"].placements[-1], Shard(0)
+          params["layers.3.feed_forward.router.gate.weight"].placements[-1], Shard(0)
       )
       self.assertEqual(params["tok_embeddings.weight"].placements[-1], Shard(0))
 
@@ -118,12 +118,12 @@ class DeepSeekV3_671BScaleTest(parameterized.TestCase):
           params["layers.3.attention.wkv_a.weight"].placements[-1], Shard(1)
       )
       self.assertEqual(
-          params["layers.3.moe.router.gate.weight"].placements[-1], Shard(1)
+          params["layers.3.feed_forward.router.gate.weight"].placements[-1], Shard(1)
       )
       expert_placements = {
           name: param.placements[-1]
           for name, param in params.items()
-          if name.startswith("layers.3.moe.routed_experts.")
+          if name.startswith("layers.3.feed_forward.routed_experts.")
       }
       self.assertTrue(expert_placements)
       for name, placement in expert_placements.items():

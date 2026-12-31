@@ -375,10 +375,9 @@ gcluster job submit \
         --hf_assets_path=assets/hf/Qwen3-8B/ \
         --dataloader.dataset_path=tests/assets/c4_test \
         --metrics.enable_tensorboard \
-        --profiler.profile_freq=5 \
-        --profiler.profiler_warmup=3 \
-        --profiler.profiler_active=1 \
-        --profiler.enable_profiling'
+        --profiler.trace.freq=5 \
+        --profiler.trace.warmup=3 \
+        --profiler.trace.active=1'
 ```
 
 ---
@@ -455,7 +454,7 @@ This also enables the `--debug.print-config` option to print the full configurat
 
 ### Profile workloads using TensorBoard
 
-TorchTitan on TorchTPU integrates with a profiler to export profiling data for trained models. Use the `--profiler.enable_profiling` flag to enable profiling and the `--profiler...` flags for configuration.
+TorchTitan on TorchTPU integrates with a profiler to export profiling data for trained models. Use the `--profiler.trace.*` flags (for example `--profiler.trace.freq`, `--profiler.trace.warmup`, `--profiler.trace.active`) for configuration.
 
 Profiling data is exported to the directory specified by `--dump_folder` + `profile_trace` for each process. In the example above, this is mapped to an external Cloud Storage bucket via Cloud Storage FUSE and can be loaded directly into TensorBoard.
 

@@ -38,18 +38,18 @@ install_python() {
 
 install_pip_dependencies() {
   pushd /opt/conda
-  # Install all Python dependencies
-  pip_install -r /opt/conda/requirements-dev.txt
-  pip_install -r /opt/conda/requirements.txt
-  pip_install -r /opt/conda/requirements-flux.txt
-  pip_install -r /opt/conda/requirements-vlm.txt
-  pip_install -r /opt/conda/requirements-transformers-modeling-backend.txt
+  # Install all Python dependencies in one resolve. Installing them one file at a
+  # time first pulls the latest transformers, whose dependencies (e.g. kernels in
+  # 5.25) stay behind after the backend file downgrades transformers to its pin.
+  pip_install \
+    -r /opt/conda/requirements-dev.txt \
+    -r /opt/conda/requirements.txt \
+    -r /opt/conda/requirements-flux.txt \
+    -r /opt/conda/requirements-vlm.txt \
+    -r /opt/conda/requirements-transformers-modeling-backend.txt
   if [[ "${INSTALL_RL_DEPS:-0}" == "1" ]]; then
     pip_install -r /opt/conda/requirements-rl.txt
   fi
-  # --no-deps: jobs install their own PyTorch nightly after this layer.
-  pip_install --no-deps \
-    "git+https://github.com/meta-pytorch/torch_checkpointing.git@main"
   popd
 }
 

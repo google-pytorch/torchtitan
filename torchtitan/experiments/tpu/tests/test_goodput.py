@@ -969,7 +969,7 @@ class TrainTeardownTest(_GoodputTestCase):
     real_config_cls = train_module.TpuGraphTrainer.Config
     cfg = mock.MagicMock(spec=real_config_cls)
     cfg.model = mock.MagicMock(name="llama3")
-    cfg.training.max_context_length = 128
+    cfg.model.max_context_length = 128
     cfg.goodput = goodput.GoodputConfig(
         enable_goodput_recording=True,
         enable_goodput_monitoring=True,

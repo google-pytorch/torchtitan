@@ -48,7 +48,7 @@ import dataclasses
 import functools
 import inspect
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import torch
@@ -61,6 +61,7 @@ from torch.func import functional_call
 from torch.fx.traceback import annotate
 
 from torchtitan.config import derive
+from torchtitan.experiments.tpu.components.attention import TpuAttentionMetadata
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuEpDispatchMetadata,
     begin_routed_experts_capture,
@@ -98,7 +99,7 @@ from torchtitan.experiments.tpu.components.remat_regions import (
 )
 from torchtitan.models.common.decoder import Decoder
 from torchtitan.models.common.moe import MoE
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 logger = logging.getLogger(__name__)
 
@@ -598,12 +599,11 @@ def _prepare_moe_pipeline(
             return None
         seq_len = None
 
-    # Non-tensor args (e.g. BlockMask, VarlenMetadata, Mapping of attention
-    # masks) cannot be split by `_split_pipeline_arg`.
+    # Non-tensor args (e.g. BlockMask, VarlenMetadata, or mappings holding them)
+    # cannot be split by `_split_pipeline_arg`. Upstream `AttentionMetadataMap`
+    # dicts and `TpuAttentionMetadata` entries can.
     layer_inputs = (*args, *(kwargs or {}).values())
-    if any(
-        a is not None and not isinstance(a, torch.Tensor) for a in layer_inputs
-    ):
+    if not all(_is_splittable_pipeline_arg(a) for a in layer_inputs):
         return None
     # The CP inputs hold every CP rank's tokens, not this rank's, so
     # `_split_pipeline_arg` would hand each microbatch all of them.
@@ -662,6 +662,18 @@ def _merge_microbatches(
     return torch.cat([h_a, h_b], dim=0)
 
 
+def _is_splittable_pipeline_arg(arg: Any) -> bool:
+    if arg is None or isinstance(arg, torch.Tensor):
+        return True
+    if isinstance(arg, TpuAttentionMetadata):
+        return _is_splittable_pipeline_arg(
+            arg.segment_ids
+        ) and _is_splittable_pipeline_arg(arg.positions)
+    if isinstance(arg, Mapping):
+        return all(_is_splittable_pipeline_arg(v) for v in arg.values())
+    return False
+
+
 def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
     if (
         isinstance(arg, torch.Tensor)
@@ -669,6 +681,21 @@ def _split_pipeline_arg(arg: Any, seq_len: int | None, leading_size: int):
         and arg.shape[0] == leading_size
     ):
         return _split_for_microbatches(arg, seq_len)
+    if isinstance(arg, TpuAttentionMetadata):
+        seg_a, seg_b = _split_pipeline_arg(
+            arg.segment_ids, seq_len, leading_size
+        )
+        pos_a, pos_b = _split_pipeline_arg(arg.positions, seq_len, leading_size)
+        return (
+            TpuAttentionMetadata(segment_ids=seg_a, positions=pos_a),
+            TpuAttentionMetadata(segment_ids=seg_b, positions=pos_b),
+        )
+    if isinstance(arg, Mapping):
+        left = {}
+        right = {}
+        for k, v in arg.items():
+            left[k], right[k] = _split_pipeline_arg(v, seq_len, leading_size)
+        return left, right
     return arg, arg
 
 
@@ -696,7 +723,7 @@ def _run_attn_route_intercept(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
 ]:
     """Run unmodified block forward, intercepting ``routed.forward`` to capture its inputs."""
     slot, prev = begin_routed_experts_capture(routed)
@@ -936,15 +963,29 @@ def _run_moe_pipelined_layers(
             continue
 
         if plan.subchunks == 2:
-            from torchtitan.models.common.moe import _tokens_per_expert
+            def _split_routing_arg(
+                routing: torch.Tensor | None,
+                i0: torch.Tensor,
+                i1: torch.Tensor,
+            ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+                if routing is None:
+                    return None, None
+                if routing.ndim >= 2:
+                    r0, r1 = routing.chunk(2, dim=0)
+                    return r0, r1
+                from torchtitan.models.common.moe.moe import _tokens_per_expert
 
-            num_experts = counts_a.numel()
+                num_experts = routing.numel()
+                return (
+                    _tokens_per_expert(i0, num_experts),
+                    _tokens_per_expert(i1, num_experts),
+                )
+
             ba0, ba1 = base_a.chunk(2, dim=0)
             na0, na1 = normed_a.chunk(2, dim=0)
             sa0, sa1 = scores_a.chunk(2, dim=0)
             ia0, ia1 = ids_a.chunk(2, dim=0)
-            counts_a0 = _tokens_per_expert(ia0, num_experts)
-            counts_a1 = _tokens_per_expert(ia1, num_experts)
+            counts_a0, counts_a1 = _split_routing_arg(counts_a, ia0, ia1)
             # Stage 2: dispatch(a0) || attn_route(h_b)
             disp_a0 = routed.ep_dispatch_stage(na0, sa0, ia0, counts_a0)
             base_b, normed_b, scores_b, ids_b, counts_b = (
@@ -956,8 +997,7 @@ def _run_moe_pipelined_layers(
             nb0, nb1 = normed_b.chunk(2, dim=0)
             sb0, sb1 = scores_b.chunk(2, dim=0)
             ib0, ib1 = ids_b.chunk(2, dim=0)
-            counts_b0 = _tokens_per_expert(ib0, num_experts)
-            counts_b1 = _tokens_per_expert(ib1, num_experts)
+            counts_b0, counts_b1 = _split_routing_arg(counts_b, ib0, ib1)
             # Stage 3a: dispatch(a1) || gmm(a0)
             disp_a1 = routed.ep_dispatch_stage(na1, sa1, ia1, counts_a1)
             out_a0 = routed.ep_experts_stage(
@@ -1234,6 +1274,11 @@ def _run_moe_cross_layer_step(
     _clear_ep_dispatcher_drop_refs(routed)
     if (
         partial_b.shape != prev_partial_b.shape
+        and partial_b.numel() == prev_partial_b.numel()
+    ):
+        partial_b = partial_b.reshape(prev_partial_b.shape)
+    if (
+        partial_b.shape != prev_partial_b.shape
         or partial_b.dtype != prev_partial_b.dtype
     ):
         raise ValueError(
@@ -1266,7 +1311,7 @@ STACK_ATTR = "layer_stacks"
 # expert meshes (EP, edp_shard) while everything else stays on the dense FSDP mesh:
 # SimpleFSDP shards a module on one mesh. See `shard_expert_stacks`.
 EXPERT_STACK_ATTR = "layer_expert_stacks"
-_EXPERT_STACK_PREFIX = "moe.routed_experts."
+_EXPERT_STACK_PREFIX = ("feed_forward.routed_experts.", "moe.routed_experts.")
 
 
 class _GradToNextLayerRow(torch.autograd.Function):
@@ -1547,6 +1592,11 @@ class LayerStackHolder(Module):
         # Meshes used to view one layer of a flattened stack in its original
         # shape, keyed by (FSDP mesh, size of the first per-layer axis).
         self.split_meshes: dict[tuple[DeviceMesh, int], DeviceMesh] = {}
+
+    def _parallelize(self, parallelism_context) -> None:
+        # Stacked parameters are distributed directly by shard_expert_stacks /
+        # apply_simple_fsdp rather than per-module sharding_config.
+        del parallelism_context
 
     def flatten_for(self, degree: int) -> dict[str, torch.Size]:
         """Flattens axes 1 and 2 of stacks that can't be sharded evenly on axis 1.
@@ -2063,9 +2113,13 @@ class LayerStack:
             # mismatching layer and points to `scan_segment_lengths`.
             check_layers_are_stackable(self.layers, period=1)
         self.period = period
-        if self.moe_pipeline >= 1:
-            # Trace-time TpuRoutedExperts interception sets and restores a
-            # module-level slot symmetrically inside checkpointed scan bodies.
+        if self.moe_pipeline >= 1 or any(
+            getattr(getattr(m, "router", None), "aux_loss", None) is not None
+            for m in self.template.modules()
+        ):
+            # Trace-time interception (moe_pipeline) and aux-loss
+            # spmd_local_context("dp") push/pop module-level slots symmetrically
+            # inside checkpointed scan bodies.
             torch._dynamo.config.skip_fwd_side_effects_in_bwd_under_checkpoint = True
         check_layers_are_stackable(self.layers, self.period)
         self.balanced_moes = _balanced_moes(self.template)
@@ -2102,6 +2156,10 @@ class LayerStack:
         # no longer resolves to a parameter, and nothing walking the tree finds
         # it.
         for _, _, _, mod, attr in self._period_slots():
+            if attr in getattr(mod, "_preserve_dtype_params", ()):
+                mod._preserve_dtype_params = tuple(
+                    n for n in mod._preserve_dtype_params if n != attr
+                )
             del mod._parameters[attr]
         self._unregistered = True
 
@@ -2175,6 +2233,10 @@ class LayerStack:
                     "replaced rather than written to, so the stack never saw "
                     "the new value. `assign=True` is not supported on a "
                     "stacked model."
+                )
+            if attr in getattr(mod, "_preserve_dtype_params", ()):
+                mod._preserve_dtype_params = tuple(
+                    n for n in mod._preserve_dtype_params if n != attr
                 )
             del mod._parameters[attr]
         for holder, hidden in self._hidden:
@@ -3371,7 +3433,11 @@ class LayerStack:
 
 
 def shard_expert_stacks(
-    model: nn.Module, *, parallelism_context: Any, training: Any
+    model: nn.Module,
+    *,
+    parallelism_context: Any,
+    training: Any = None,
+    precision: Any = None,
 ) -> bool:
   """Shards the routed-expert stacks on the expert meshes, as EP + SimpleFSDP do.
 
@@ -3406,25 +3472,37 @@ def shard_expert_stacks(
         f"{_EXPERT_STACK_PREFIX!r}"
     )
   for holder in holders:
-    _shard_expert_holder(holder, parallelism_context=parallelism_context, training=training)
+    _shard_expert_holder(
+        holder,
+        parallelism_context=parallelism_context,
+        training=training,
+        precision=precision,
+    )
   return True
 
 
 def _shard_expert_holder(
-    holder: nn.Module, *, parallelism_context: Any, training: Any
+    holder: nn.Module,
+    *,
+    parallelism_context: Any,
+    training: Any = None,
+    precision: Any = None,
 ) -> None:
   """Shards one expert holder's stacks over ``ep`` (dim 1), then ``edp_shard``."""
   # pylint: disable=g-import-not-at-top
   import spmd_types as spmd
   from spmd_types import SpmdType
 
-  from torchtitan.config import TORCH_DTYPE_MAP
+  from torchtitan.config import PrecisionConfig, TORCH_DTYPE_MAP
   from torchtitan.experiments.graph_trainer.simple_fsdp import (
       data_parallel,
       MixedPrecisionPolicy,
   )
-  from torchtitan.models.common.moe_sharding import DP_REPLICATE, EDP_SHARD, EP
+  from torchtitan.models.common.moe.sharding import DP_REPLICATE, EDP_SHARD, EP
   # pylint: enable=g-import-not-at-top
+  del training
+  if precision is None:
+    precision = PrecisionConfig()
 
   replicate = parallelism_context.dp_replicate_enabled
   edp_mesh = parallelism_context.get_optional_mesh(
@@ -3464,8 +3542,8 @@ def _shard_expert_holder(
       edp_mesh,
       "hybrid_shard" if replicate else "fully_shard",
       mp_policy=MixedPrecisionPolicy(
-          param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-          reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+          param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+          reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
       ),
       shard_dim=shard_dim,
       non_dp_mesh=parallelism_context.get_optional_mesh("ep"),
@@ -3751,6 +3829,20 @@ def _stacked_model_class(
                     holder.build_split_meshes()
         return model
 
+    def get_parameter_counts(self, model: nn.Module) -> tuple[int, int]:
+        del model
+        unstacked_config = derive(self, base.Config)
+        with torch.device("meta"):
+            unstacked = unstacked_config.build()
+        return unstacked_config.get_parameter_counts(unstacked)
+
+    def build_flops_estimator(self, model: nn.Module, *, seq_len: int):
+        del model
+        unstacked_config = derive(self, base.Config)
+        with torch.device("meta"):
+            unstacked = unstacked_config.build()
+        return unstacked_config.build_flops_estimator(unstacked, seq_len=seq_len)
+
     def get_nparams_and_flops(
         self, model: nn.Module, seq_len: int
     ) -> tuple[int, int]:
@@ -3768,14 +3860,24 @@ def _stacked_model_class(
         unstacked_config = derive(self, base.Config)
         with torch.device("meta"):
             unstacked = unstacked_config.build()
-        return unstacked_config.get_nparams_and_flops(unstacked, seq_len)
+        if hasattr(unstacked_config, "get_nparams_and_flops"):
+            return unstacked_config.get_nparams_and_flops(unstacked, seq_len)
+        total_params, _ = unstacked_config.get_parameter_counts(unstacked)
+        flops_per_token = unstacked_config.build_flops_estimator(
+            unstacked, seq_len=seq_len
+        )({"input": torch.empty(1, 1)})
+        return total_params, flops_per_token
 
     name = f"{'Scanned' if use_scan else 'Stacked'}{base.__name__}"
     return model_subclass(
         base,
         base.Config,
         name,
-        config_body={"get_nparams_and_flops": get_nparams_and_flops},
+        config_body={
+            "get_parameter_counts": get_parameter_counts,
+            "build_flops_estimator": build_flops_estimator,
+            "get_nparams_and_flops": get_nparams_and_flops,
+        },
         __init__=__init__,
         parallelize=parallelize,
     )

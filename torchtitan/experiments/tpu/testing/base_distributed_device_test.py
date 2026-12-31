@@ -564,7 +564,7 @@ def config_to_input_distribution(
 
 def _apply_cpu_splash_reference_patch(model: nn.Module) -> None:
   """Makes CPU ScaledDotProductInnerAttention apply segment_ids/window masks like Splash."""
-  from torchtitan.models.common.attention import (  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.components.attention import (  # pylint: disable=g-import-not-at-top
       ScaledDotProductInnerAttention,
       segment_ids_from_positions,
   )
@@ -588,6 +588,12 @@ def _apply_cpu_splash_reference_patch(model: nn.Module) -> None:
         _window=window,
         **kwargs,
     ):
+      attn_meta = kwargs.get("attention_metadata")
+      if attn_meta is not None:
+        if segment_ids is None:
+          segment_ids = getattr(attn_meta, "segment_ids", None)
+        if positions is None:
+          positions = getattr(attn_meta, "positions", None)
       if segment_ids is None and positions is not None:
         segment_ids = segment_ids_from_positions(positions)
       if segment_ids is None and _window is None:
@@ -719,7 +725,7 @@ def _run_cpu_verification(
   # ``TpuTrainerCompileConfig.__post_init__``).
   cpu_config.compile.components = []
   if (
-      isinstance(cpu_config, tpu_job_config_module.BaseTPUTrainerConfig)
+      isinstance(cpu_config, tpu_job_config_module.BaseTPUTrainerFields)
       and cpu_config.model is not None
   ):
     # A CP recipe's attention is a CP inner attention; the single-device

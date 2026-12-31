@@ -31,6 +31,22 @@ from torchtitan.models.deepseek_v3.moe import DeepSeekV3Router
 
 logger = logging.getLogger(__name__)
 
+class _DiscardedAuxLossMixin:
+  """Avoid mutating aux_loss accumulator buffers inside scan."""
+
+  def _accumulate_expert_counts(self, counts_E: torch.Tensor) -> torch.Tensor:
+    return self._reduce_token_partials(counts_E, include_dp_axis=True)
+
+  def __getattr__(self, name: str):
+    value = super().__getattr__(name)
+    if name != "instance_acc":
+      return value
+    return torch.zeros_like(value)
+
+
+_DISCARDED_AUX_LOSS_SUBCLASSES: dict[type, type] = {}
+
+
 
 class _DiscardedTokenCounterMixin:
   """Hands out a throwaway in place of a router's `tokens_per_expert_E`.
@@ -39,6 +55,21 @@ class _DiscardedTokenCounterMixin:
   differs: every parameter, buffer, and checkpoint key is inherited unchanged,
   and the output is bit-identical to the router class.
   """
+
+  def __init__(self, config):
+    super().__init__(config)
+    if self.aux_loss is not None:
+      cls = type(self.aux_loss)
+      if not issubclass(cls, _DiscardedAuxLossMixin):
+        sub_cls = _DISCARDED_AUX_LOSS_SUBCLASSES.get(cls)
+        if sub_cls is None:
+          sub_cls = type(
+              f"TpuDiscarded{cls.__name__}",
+              (_DiscardedAuxLossMixin, cls),
+              {},
+          )
+          _DISCARDED_AUX_LOSS_SUBCLASSES[cls] = sub_cls
+        self.aux_loss.__class__ = sub_cls
 
   def __getattr__(self, name: str):
     value = super().__getattr__(name)

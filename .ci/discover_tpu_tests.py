@@ -62,9 +62,6 @@ DISABLED_TESTS = {
     "torchtitan.experiments.tpu.kernels.tests.test_segment_matmul",
     # TODO: add copybara handling for this test
     "torchtitan.experiments.tpu.kernels.tests.test_kernel_name_determinism_distributed",
-    # TODO: imports torchtitan.scripts; this fork keeps scripts/ at the repo root.
-    "tests.unit_tests.cpu.test_download_hf_assets",
-    "tests.unit_tests.cpu.test_tokenizer",
     # TODO: mark_dynamic() no longer sets _dynamo_dynamic_range, so the copy assertion is stale.
     "torchtitan.experiments.graph_trainer.tests.test_trace_module",
     # Missing optional dependency renderers (upstream moved experiments/rl
@@ -74,10 +71,7 @@ DISABLED_TESTS = {
     "tests.rl.unit_tests.cpu.test_rollout_recorder",
     "tests.rl.unit_tests.cpu.test_rollout_utils",
     "tests.rl.unit_tests.cpu.test_search_r1",
-    "tests.rl.unit_tests.cpu.test_weight_sync",
     "tests.rl.unit_tests.cpu.test_dapo_math",
-    "tests.rl.unit_tests.cpu.test_muse_glimmer_renderer",
-    "tests.rl.unit_tests.cpu.test_renderer",
     "tests.rl.unit_tests.cpu.test_rollouter_pool",
     "tests.rl.unit_tests.cpu.test_rollout_worker",
     "tests.rl.unit_tests.cpu.test_token_env",
@@ -95,48 +89,18 @@ DISABLED_TESTS = {
     # Missing optional dependency verifiers
     "tests.rl.unit_tests.cpu.test_verifiers",
     "tests.rl.unit_tests.cpu.test_verifiers_example",
-    # Missing optional dependency torch_checkpointing
-    "tests.unit_tests.cpu.test_torch_checkpointing",
     # Requires CUDA; upstream runs these tests only on CUDA
     "torchtitan.experiments.graph_trainer.tests.test_passes",
     "torchtitan.experiments.graph_trainer.tests.test_profiler",
     "torchtitan.experiments.graph_trainer.tests.test_cpu_offload",
     "torchtitan.experiments.graph_trainer.tests.test_numerics",
-    # Requires optional dependency fla from requirements-vlm.txt
-    "tests.unit_tests.cpu.test_rope",
-    "tests.unit_tests.cpu.test_qwen3_5",
-    # attn-gym (CUDA/Triton kernels) is left out of the TPU image; these import
-    # torchtitan.models.qwen3_5 directly, without the TPU lane's attn_gym_stub.
-    "tests.unit_tests.cpu.test_model_td_layout",
-    "tests.unit_tests.cpu.test_skip_dp",
-    "tests.unit_tests.cpu.test_triton_offset_rmsnorm_override",
-    "tests.unit_tests.cpu.test_lora",
-    "tests.unit_tests.cpu.test_kimi_k3_pp_stage",
-    "tests.unit_tests.cpu.test_kimi_k3_pp_layout",
-    "tests.unit_tests.cpu.test_qwen3_5_moe",
-    # DeepSeek V4 attention runs through attn_gym.sparse (#4855, #4856).
-    "tests.unit_tests.cpu.test_deepseek_v4_mtp",
-    "tests.unit_tests.cpu.test_deepseek_v4_flops",
-    "tests.unit_tests.cpu.test_deepseek_v4_compressor",
-    "tests.unit_tests.cpu.test_deepseek_v4_dsa",
-    "tests.unit_tests.cpu.test_deepseek_v4_moe",
-    "tests.unit_tests.cpu.test_state_dict_adapter",
+    # Requires optional dependency fla from requirements-vlm.txt (exit code 5)
+    "tests.unit_tests.cpu.models.qwen3_5.test_qwen3_5",
     # Missing optional dependency torchvision
-    "tests.unit_tests.cpu.test_mm_dataset_checkpointing",
+    "tests.unit_tests.cpu.components.data.test_mm_dataset_checkpointing",
     "tests.unit_tests.cpu.components.data.test_qwen_multimodal_data",
-    "tests.unit_tests.cpu.test_packed_vision",
-    "tests.unit_tests.cpu.test_qwen3_6",
-    "tests.unit_tests.cpu.test_qwen3_8",
-    "tests.unit_tests.cpu.test_mm_dataset_preprocessing",
-    "tests.unit_tests.cpu.test_debug_config_defaults",
+    "tests.unit_tests.cpu.components.data.test_mm_dataset_preprocessing",
     "tests.unit_tests.cpu.test_integration_test_definitions",
-    # Needs torch's `_PipelineStageBase.fwd_cache`, newer than the image torch.
-    "tests.unit_tests.cpu.test_kimi_k3_pp_block_grads",
-    # TPUGrainDataLoader.Config overrides `dataset` as a plain str.
-    "tests.unit_tests.cpu.test_dataset_flux",
-    # set_gqa_inner_attention_local_spmd also registers the SDPA q_BLHK/k_BLHK/
-    # v_BLHV keys; the test asserts the exact varlen key set.
-    "tests.unit_tests.cpu.test_varlen_attention",
     # Image torch rejects 'reorder_for_locality' in nested compile-region options.
     "torchtitan.experiments.graph_trainer.tests.test_subgraph_regions",
     # Missing optional dependency autoparallel
@@ -144,6 +108,49 @@ DISABLED_TESTS = {
     "torchtitan.experiments.jax.tests.test_distributed",
     # TODO: get_peak_flops() rejects 'cpu', so MFU setup raises; make MFU optional.
     "torchtitan.experiments.jax.tests.test_train_distributed",
+    # --- Added in 2026-12-14 rebase (missing optional dependencies in TPU CI image) ---
+    # Missing optional dependency torchstore
+    "tests.rl.unit_tests.cpu.test_launcher",
+    "tests.rl.unit_tests.cpu.test_trainer_loop",
+    # Missing optional dependency vllm
+    "tests.rl.unit_tests.cpu.test_vllm_attention",
+    "tests.rl.unit_tests.cpu.test_kv_offload_coordination",
+    "tests.rl.unit_tests.cpu.test_mooncake_coordination",
+    "tests.rl.unit_tests.cpu.test_session_kv_offload",
+    "tests.rl.unit_tests.cpu.test_vllm_multimodal_wrapper",
+    "tests.rl.unit_tests.cpu.test_session_kv_holder",
+    "tests.rl.unit_tests.cpu.test_vllm_dist_moe_padding_mask",
+    "tests.rl.unit_tests.cpu.test_vllm_registry",
+    # Missing optional dependency monarch
+    "tests.rl.unit_tests.cpu.test_monarch_actor",
+    "tests.rl.unit_tests.cpu.test_training_batch_builder_actor",
+    "tests.rl.unit_tests.cpu.transport.test_rdma_microbatch",
+    # Missing optional dependency math_verify
+    "tests.rl.unit_tests.cpu.test_geometry3k",
+    # TODO(jerryx99): Temporary until the nightly TPU CI image includes
+    # `torch_checkpointing`.
+    # Missing optional dependency torch_checkpointing
+    "tests.unit_tests.cpu.components.checkpointer.test_torch_checkpointing",
+    "tests.unit_tests.cpu.recipes.test_muse_spark",
+    "tests.unit_tests.cpu.recipes.test_slake",
+    # Missing optional dependency cutlass
+    "tests.unit_tests.cpu.quantization.test_quantization",
+    # torchtitan.scripts is not an importable package
+    "tests.unit_tests.cpu.scripts.test_download_hf_assets",
+    # Missing optional dependency dist_moe (test_graph_pp_runner fixed upstream in #6703)
+    "torchtitan.experiments.graph_trainer.tests.test_dist_moe",
+    # All tests skipped in TPU image (pytest exit code 5) due to missing optional deps
+    "tests.rl.unit_tests.cpu.test_model_defaults",
+    "tests.rl.unit_tests.cpu.test_rl_dist_moe_recipe",
+    "tests.rl.unit_tests.cpu.test_slake",
+    "tests.rl.unit_tests.cpu.test_verifiers_terminal_bench",
+    "tests.rl.unit_tests.cpu.test_verifiers_terminal_bench_prepare_tmax",
+    "tests.unit_tests.cpu.models.common.test_dist_moe",
+    # TODO: fork-only test imports removed `make_fwd_bwd_step`; port to TPU
+    # FwdBwdOutputs or retire.
+    "tests.unit_tests.test_moe_aux_loss",
+    # Fork omits .github/scripts/check_drafts_skip_ci.py.
+    "tests.unit_tests.cpu.test_check_drafts_skip_ci",
 }
 
 # Upstream GPU-only tests; upstream runs these only on CUDA runners.
@@ -173,6 +180,16 @@ DESELECTED_TESTS = (
     "tests/unit_tests/cpu/test_moe.py::TestMoE::test_moe_without_ep_leaves_routed_weights_unsharded",
     "tests/unit_tests/cpu/test_expert_parallel.py::TestExpertParallelConfigValidation::test_model_sharding_is_resolved_from_parallelism",
     "tests/unit_tests/cpu/test_expert_parallel.py::TestExpertParallelConfigValidation::test_resolved_model_sharding_must_match_parallelism",
+    # Missing optional dependency torchvision (keep the rest of each file running).
+    "tests/rl/unit_tests/cpu/test_training_batch_builder.py::test_microbatch_encodes_each_distinct_image_once",
+    "tests/rl/unit_tests/cpu/test_training_batch_builder.py::test_image_grid_must_match_the_resized_image",
+    "tests/unit_tests/cpu/components/data/test_synthetic_multimodal_data.py::test_video_sample_processor_resizes_and_masks",
+    "tests/unit_tests/cpu/components/data/test_synthetic_multimodal_data.py::test_synthetic_loader_restores_exact_next_batch[synthetic-video-text]",
+    # Upstream test expects CPU parameter to trigger fallback when device_type
+    # is an accelerator; on a CPU-only runner device_type == "cpu".
+    "tests/unit_tests/cpu/components/optim/test_optim.py::test_optim_accelerator_graph_falls_back_for_unsupported_device[True]",
+    # Missing optional dependency torchvision (Qwen2VLImageProcessor; 5/6 pass).
+    "tests/unit_tests/cpu/models/qwen3_5/test_qwen3_5_renderer.py::test_matches_library_renderer",
 )
 
 

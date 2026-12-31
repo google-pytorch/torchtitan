@@ -102,7 +102,7 @@ class TrainerMinimal:
     if world_size > 1:
       dist_utils.init_distributed(
           job_config.comm,
-          enable_cpu_backend=job_config.training.enable_cpu_offload,
+          enable_cpu_backend=job_config.parallelism.storage_sharding.enable_cpu_offloading,
           base_folder=job_config.dump_folder,
       )
     else:
@@ -119,6 +119,9 @@ class TrainerMinimal:
         pp=parallelism_config.pipeline_parallel_degree,
         ep=parallelism_config.expert_parallel_degree,
         world_size=self.world_size,
+        enable_sequence_parallel=parallelism_config.enable_sequence_parallel,
+        enable_tpu_topo_mesh=parallelism_config.enable_tpu_topo_mesh,
+        storage_sharding=parallelism_config.storage_sharding,
     )
 
     logger.info(f"parallelism_context: {self.parallelism_context}")
@@ -178,16 +181,15 @@ class TrainerMinimal:
         dp_world_size=batch_degree,
         dp_rank=batch_rank,
         tokenizer=self.tokenizer,
-        max_context_length=job_config.training.max_context_length,
+        max_context_length=job_config.model.max_context_length,
         num_tokens_per_microbatch=(
             job_config.training.num_tokens_per_microbatch_per_dp_rank),
     )
 
     model_config = job_config.model
-    # As Trainer.__init__: set sharding, then the fork's runtime hooks
+    # As Trainer.__init__: run the fork's runtime hooks
     # (MoELoadBalanceAuxLoss batch sizes, TPU-model update_from_config) with
     # the batch mesh's degree as the data-parallel degree.
-    model_config.set_sharding_(job_config.parallelism)
     torchtitan.trainer.prepare_model_config(job_config, dp_degree=batch_degree)
     self.model_config = model_config
 
@@ -212,20 +214,32 @@ class TrainerMinimal:
         f" with {self.model_config}"
     )
 
+    if (
+        getattr(job_config.compile, "enable", False)
+        or getattr(job_config.parallelism, "use_simple_fsdp", False)
+        or getattr(getattr(job_config, "tpu", None), "use_simple_fsdp", False)
+    ):
+      from torchtitan.experiments.graph_trainer.common_utils import disable_inplace_wgrad_accum  # pylint: disable=g-import-not-at-top
+
+      disable_inplace_wgrad_accum(model_config)
     with (
         torch.device("meta"),
-        utils.set_default_dtype(TORCH_DTYPE_MAP[job_config.training.dtype]),
+        utils.set_default_dtype(TORCH_DTYPE_MAP[job_config.precision.dtype]),
     ):
       model = model_config.build()
 
     # calculate model size and flops per token
     # Upstream d771abb0 renamed training.seq_len -> training.max_context_length.
-    (
-        model_param_count,
-        _,
-    ) = model_config.get_nparams_and_flops(
-        model, job_config.training.max_context_length
-    )
+    if hasattr(model_config, "get_nparams_and_flops"):
+      model_param_count, _ = model_config.get_nparams_and_flops(
+          model, job_config.model.max_context_length
+      )
+    elif hasattr(model, "get_nparams_and_flops"):
+      model_param_count, _ = model.get_nparams_and_flops(
+          job_config.model.max_context_length
+      )
+    else:
+      model_param_count = sum(p.numel() for p in model.parameters())
 
     logger.info(
         f"Model {type(model).__name__} "
@@ -253,10 +267,10 @@ class TrainerMinimal:
       parallelize(
           model,
           parallelism_context=self.parallelism_context,
-          training=job_config.training,
+          precision=job_config.precision,
           parallelism=job_config.parallelism,
-          compile_config=job_config.compile,
-          ac_config=job_config.activation_checkpoint,
+          local_compile=job_config.compile,
+          activation_remat=job_config.activation_remat,
           dump_folder=job_config.dump_folder,
       )
 
@@ -274,11 +288,19 @@ class TrainerMinimal:
       self.model._skip_lm_head = True
 
     assert (
-        self.device.type != "tpu" or
-        job_config.optim.optimizer.implementation != "fused"
-    ), ("TODO b/45811390 - Fused optimizer not supported on TPU."
-        "You can disable this by setting --optimizer.implementation=foreach")
-    self.optimizers = job_config.optim.optimizer.build(model_parts=[self.model])
+        self.device.type != "tpu"
+        or getattr(job_config.optim.optimizer, "implementation", None)
+        != "fused"
+    ), (
+        "Fused optimizer is not supported on TPU. "
+        "You can disable this by setting --optim.optimizer.implementation=foreach"
+    )
+    from torchtitan.components.optim import OptimizersContainer
+
+    opt_cfg = job_config.optim.optimizer
+    if not isinstance(opt_cfg, OptimizersContainer.Config):
+      opt_cfg = OptimizersContainer.Config(optimizers=[opt_cfg])
+    self.optimizers = opt_cfg.build(model_parts=[self.model])
 
     # get_spmd_context sets the process-wide SPMD mesh the spmd_types
     # collectives read, so components such as ChunkedLossWrapper support loss
@@ -292,10 +314,10 @@ class TrainerMinimal:
     """Runs a simple training loop on the specified device."""
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len  # pylint: disable=g-import-not-at-top
     from torchtitan.models.common.decoder import Decoder  # pylint: disable=g-import-not-at-top
-    from torchtitan.protocols.model import BaseModel  # pylint: disable=g-import-not-at-top
+    from torchtitan.models.base.model import BaseModel  # pylint: disable=g-import-not-at-top
 
     data_iterator = iter(self.dataloader)
-    seq_len = self.job_config.training.max_context_length
+    seq_len = self.job_config.model.max_context_length
 
     try:
 
@@ -308,18 +330,44 @@ class TrainerMinimal:
       )
 
       def get_batch():
-        """One microbatch as ``(tokens, labels, forward_kwargs)``."""
+        """One microbatch as ``(tokens, labels, forward_kwargs, loss_kwargs)``."""
         batch = next(data_iterator)
+        routing_token_counts = None
         if isinstance(batch, TrainingMicrobatch):
           # Upstream ec953b36: dataloaders yield TrainingMicrobatch objects.
           input_dict = batch.as_input_dict()
           labels_raw = batch.labels
+          routing_token_counts = batch.routing_token_counts
         elif isinstance(batch, tuple):
           input_dict, labels_raw = batch
         else:
           input_dict = batch
           labels_raw = batch["labels"]
         if uses_preprocess_inputs:
+          preprocess_kwargs = {}
+          if routing_token_counts is None:
+            padding_mask = input_dict.get("padding_mask")
+            if padding_mask is not None:
+              local_count = (~padding_mask).sum().to(torch.int64)
+            else:
+              local_count = torch.tensor(
+                  input_dict["input"].numel(), dtype=torch.int64
+              )
+            num_mtp_layers = len(getattr(self.model, "mtp_layers", None) or ())
+            routing_token_counts = (
+                local_count.reshape(1).expand(1 + num_mtp_layers).clone()
+            )
+          global_routing_token_counts = routing_token_counts.to(
+              self.device, non_blocking=True
+          )
+          if self.parallelism_context.dp_enabled:
+            global_routing_token_counts = dist_utils.dist_sum_tensor(
+                global_routing_token_counts,
+                self.parallelism_context.get_mesh("dp"),
+            )
+          preprocess_kwargs["global_routing_token_counts"] = (
+              global_routing_token_counts
+          )
           batch = {
               k: v.to(self.device) if isinstance(v, torch.Tensor) else v
               for k, v in {**input_dict, "labels": labels_raw}.items()
@@ -330,7 +378,7 @@ class TrainerMinimal:
               parallelism_context=self.parallelism_context,
               parallelism=self.job_config.parallelism,
               max_num_documents=getattr(self.dataloader, "max_num_documents", None),
-              max_context_length=seq_len,
+              **preprocess_kwargs,
           )
         tokens = input_dict["input"].to(self.device)
         labels = labels_raw.to(self.device)
@@ -343,7 +391,7 @@ class TrainerMinimal:
         forward_kwargs = {}
         if isinstance(self.model, Decoder) and positions is not None:
           forward_kwargs["positions"] = positions
-        return tokens, labels, forward_kwargs
+        return tokens, labels, forward_kwargs, {}
 
       def _get_dummy_batch():
         vocab_size = getattr(self.model_config, "vocab_size", 32000)
@@ -390,7 +438,7 @@ class TrainerMinimal:
           # preprocess_inputs runs inside train_context so spmd_types
           # annotations see the mesh.
           with self.train_context():  # pytype: disable=not-callable
-            tokens, labels, forward_kwargs = get_batch()
+            tokens, labels, forward_kwargs, loss_kwargs = get_batch()
           # In distributed settings, we sum locally calculated valid tokens
           # across all data-parallel ranks to get the global token count,
           # which is used to scale the loss and gradients.
@@ -412,7 +460,9 @@ class TrainerMinimal:
           # https://docs.pytorch.org/docs/stable/distributed.tensor.parallel.html#torch.distributed.tensor.parallel.loss_parallel
           with self.train_context():  # pytype: disable=not-callable
             pred = self.model(tokens, **forward_kwargs)
-            loss, _ = self.loss_fn(pred, labels, global_valid_tokens)
+            loss, _ = self.loss_fn(
+                pred, labels, global_valid_tokens, **loss_kwargs
+            )
             # need to free pred before bwd to avoid peaking memory
             del pred
             loss.backward()
@@ -521,8 +571,10 @@ def start_trainer(config: JobConfig):
   )
   device = utils.get_local_device()
 
-  if config.optim.optimizer.implementation == "fused" and device.type == "tpu":
-    # TODO b/45811390 - Remove this once fused optimizer is supported on TPU.
+  if (
+      getattr(config.optim.optimizer, "implementation", None) == "fused"
+      and device.type == "tpu"
+  ):
     logger.warning(
         "Fused optimizer is not supported on TPU, changing to foreach."
     )
@@ -543,7 +595,7 @@ def start_trainer(config: JobConfig):
     from torchtitan.experiments.tpu.components.unflatten_shim import set_unflatten_seq_len
     # Upstream d771abb0 renamed training.seq_len ->
     # training.max_context_length.
-    with set_unflatten_seq_len(config.training.max_context_length):
+    with set_unflatten_seq_len(config.model.max_context_length):
       trainer.train()
   finally:
     if torch.distributed.is_initialized():

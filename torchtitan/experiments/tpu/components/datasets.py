@@ -25,11 +25,11 @@ from torchtitan.components.data.loader import GrainDataLoader
 from torchtitan.components.data.packing import ConcatThenSplitPackingConfig
 from torchtitan.components.data.packing import FirstFitPackingConfig
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
+from torchtitan.components.data.text_datasets import ChatProcessor
+from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.experiments.tpu.components.balanced_packing import (
     BalancedAttentionPackingConfig,
 )
-from torchtitan.hf_datasets.text_datasets import ChatProcessor
-from torchtitan.hf_datasets.text_datasets import DATASETS
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +253,7 @@ class TPUGrainDataLoader(GrainDataLoader):
               "balance_attention_window is only supported for text datasets in "
               f"DATASETS, not {config.dataset!r}."
           )
-        from torchtitan.models.flux.flux_datasets import (  # pylint: disable=g-import-not-at-top
+        from torchtitan.models.flux.data import (  # pylint: disable=g-import-not-at-top
             DATASETS as FLUX_DATASETS,
             FluxSampleProcessor,
         )

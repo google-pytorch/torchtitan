@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import cast, TYPE_CHECKING
+from typing import cast, Literal, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -48,7 +48,7 @@ class TorchFTManager(Configurable):
         Note that this is still an experimental feature.
         """
 
-        process_group: str = "gloo"
+        process_group: Literal["gloo", "nccl"] = "gloo"
         """
         The process group to use for fault tolerance. Currently, only "gloo" and "nccl" are supported.
         """
@@ -57,6 +57,16 @@ class TorchFTManager(Configurable):
         """
         The process group will abort if operations don't succeed within this duration.
         Note: This currently only works with gloo process group.
+        """
+
+        timeout_ms: int = 60000
+        """
+        Timeout for torchft manager operations, including process group
+        reconfiguration. Keep it below comm.train_timeout_seconds: a rank blocked
+        in reconfiguration stops issuing its intra-replica collectives, so its
+        peers' watchdog aborts the replica if this timeout is longer. It also
+        bounds checkpoint transfer during recovery, so leave room for that.
+        TORCHFT_TIMEOUT_SEC overrides it.
         """
 
         replica_id: int = 0
@@ -108,18 +118,6 @@ class TorchFTManager(Configurable):
             pg = torchft.ProcessGroupGloo(timeout=process_group_timeout)
         elif config.process_group == "nccl":
             pg = torchft.ProcessGroupNCCL(timeout=process_group_timeout)
-        elif config.process_group == "mccl":
-            import torchcomms
-            from torchft.torchcomms import ProcessGroupTorchComms
-
-            comm = torchcomms.new_comm(
-                "mccl",
-                device=torch.device("cuda"),
-                name="mccl_ft",
-                timeout=process_group_timeout,
-                enable_reconfigure=True,
-            )
-            pg = ProcessGroupTorchComms(comm, timeout=process_group_timeout)
         else:
             raise ValueError(f"Unsupported process group: {config.process_group}")
 
@@ -133,6 +131,7 @@ class TorchFTManager(Configurable):
             state_dict=None,
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,
             replica_id=f"torchtitan_ft_{config.replica_id}",
+            timeout=timedelta(milliseconds=config.timeout_ms),
         )
         self.group_size = config.group_size
         self.replica_id = config.replica_id

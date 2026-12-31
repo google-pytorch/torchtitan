@@ -12,26 +12,39 @@ from torch.distributed.tensor import DTensor, Replicate
 from torch.nn.attention import sdpa_kernel
 
 from torchtitan.distributed.spmd_types import current_spmd_mesh, spmd_mesh_size
+from torchtitan.experiments.tpu.components.attention import ScaledDotProductInnerAttention
+from torchtitan.experiments.tpu.components.attention import AttentionMasksType
 from torchtitan.models.common.attention import (
-    AttentionMasksType,
     FlexInnerAttention,
     QKVLinear,
     get_causal_mask_mod,
     get_efficient_causal_mask_mod_for_packed_document,
     get_sliding_window_mask_mod,
     GQAttention,
-    ScaledDotProductInnerAttention,
+    SlidingWindowVarlenInnerAttention,
     VarlenInnerAttention,
 )
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.embedding import Embedding
+from torchtitan.models.common.embedding import VocabParallelEmbedding as Embedding
 from torchtitan.models.common.activation import BinaryActivationFn
-from torchtitan.models.common.feed_forward import FeedForward
+from torchtitan.models.common.feed_forward import DenseFeedForward as FeedForward
 from torchtitan.models.common.moe import (
-    _tokens_per_expert,
     MoE,
     TokenChoiceTopKRouter,
 )
+
+
+def _tokens_per_expert(
+    topk_expert_ids_BLK: torch.Tensor,
+    num_experts: int,
+) -> torch.Tensor:
+  """Count selected routes without materializing a ``(B, L, E)`` map."""
+  return torch.histc(
+      topk_expert_ids_BLK.reshape(-1).float(),
+      bins=num_experts,
+      min=0,
+      max=num_experts,
+  ).to(torch.int64)
 from torchtitan.models.common.nn_modules import RMSNorm
 from torchtitan.models.common.rope import CosSinRoPE
 
@@ -69,7 +82,7 @@ class Gemma4RoPE(CosSinRoPE):
         dim = cfg.dim
         max_seq_len = cfg.max_context_length
         base = cfg.theta
-        assert cfg.scaling == "none", f"RoPE scaling {cfg.scaling} is not supported"
+        assert cfg.scaling is None, f"RoPE scaling {cfg.scaling} is not supported"
         rope_angles = int(self.partial_rotary_factor * (dim // 2))
         inv_freq_rot = 1.0 / (
             base
@@ -415,10 +428,7 @@ class GeGLU(BinaryActivationFn):
     def __init__(self, config: Config) -> None:
         pass
 
-    def __call__(
-        self, gate: torch.Tensor, up: torch.Tensor, **kwargs: Any
-    ) -> torch.Tensor:
-        del kwargs
+    def _activation_fn(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return F.gelu(gate, approximate="tanh") * up
 
 
@@ -477,6 +487,25 @@ class Gemma4MoE(MoE):
     class Config(MoE.Config):
         pre_feedforward_layernorm_2: RMSNorm.Config | None = None
 
+        def __post_init__(self) -> None:
+            routed_count = (
+                self.routed_experts.w13.group_size
+                if self.routed_experts.w13 is not None
+                else self.routed_experts.num_experts
+            )
+            expert_counts = {
+                "moe": self.num_experts,
+                "router": self.router.num_experts,
+                "routed_experts": routed_count,
+            }
+            if len(set(expert_counts.values())) != 1:
+                raise ValueError(
+                    "MoE expert counts must match: "
+                    + ", ".join(
+                        f"{owner}={count}" for owner, count in expert_counts.items()
+                    )
+                )
+
     def __init__(self, config: Config) -> None:
         if config.skip_padding_tokens:
             # `forward` below replaces `MoE.forward`, which implements the skip.
@@ -516,11 +545,10 @@ class Gemma4MoE(MoE):
             padding_mask_T=routed_padding_mask_T,
             **router_kwargs,
         )
-        num_local_tokens_per_expert_E = (
-            routing_map_TE.sum(dim=0)
-            if routing_map_TE is not None
-            else _tokens_per_expert(topk_expert_ids_TK, self.router.num_experts)
-        )
+        if routing_map_TE is None:
+            routing_map_TE = F.one_hot(
+                topk_expert_ids_TK, num_classes=self.router.num_experts
+            ).any(dim=-2)
 
         # Routed experts receive pre_feedforward_layernorm_2(routed_x_TD).
         x_experts_TD = (
@@ -532,7 +560,7 @@ class Gemma4MoE(MoE):
             x_experts_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
-            num_local_tokens_per_expert_E,
+            routing_map_TE,
         )
         out_TD = self._maybe_zero_fill_routed_output_to_tp_partial(out_TD)
 
@@ -601,6 +629,7 @@ class Gemma4TransformerBlock(TransformerBlock):
         segment_ids: torch.Tensor | None = None,
         *,
         padding_mask: torch.Tensor | None = None,
+        aux_loss_denominator: torch.Tensor | None = None,
     ) -> torch.Tensor:
         h_attn = self.attention(
             self.attention_norm(x),
@@ -617,7 +646,11 @@ class Gemma4TransformerBlock(TransformerBlock):
             assert self.post_feedforward_layernorm_2 is not None
             h_mlp = self.post_feedforward_layernorm_1(h_mlp)
             h_moe = self.post_feedforward_layernorm_2(
-                self.moe(h, padding_mask_T=padding_mask)
+                self.moe(
+                    h,
+                    padding_mask_T=padding_mask,
+                    aux_loss_denominator=aux_loss_denominator,
+                )
             )
             h_ffn = h_mlp + h_moe
         else:
@@ -632,7 +665,7 @@ class Gemma4Model(Decoder):
 
     @classmethod
     def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context) -> None:
-        from torchtitan.components.optim import register_moe_load_balancing_hook
+        from torchtitan.models.common.moe import register_moe_load_balancing_hook
 
         register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
 
@@ -665,7 +698,7 @@ class Gemma4Model(Decoder):
             # after ``set_sharding_``. The TP/EP divisibility checks that
             # used to live in the base now run in ``Decoder.__init__``.
             parallelism = config.parallelism
-            max_context_length = config.training.max_context_length
+            max_context_length = self.max_context_length
             tp = parallelism.tensor_parallel_degree
             if tp > 1:
                 for idx, layer in enumerate(self.layers):
@@ -684,52 +717,6 @@ class Gemma4Model(Decoder):
                     "Context parallelism is not supported for Gemma4 on TPU yet."
                 )
 
-            if hasattr(config_utils, "moe_load_balance_aux_loss_configs"):
-                if config_utils.moe_load_balance_aux_loss_configs(self.layers):
-                    missing = [
-                        name
-                        for name in (
-                            "local_global_batch_size",
-                            "global_batch_size",
-                        )
-                        if kwargs.get(name) is None
-                    ]
-                    if missing:
-                        raise ValueError(
-                            "MoELoadBalanceAuxLoss is configured, so "
-                            "update_from_config needs "
-                            f"{' and '.join(missing)} (in samples, as Trainer "
-                            "passes them)."
-                        )
-                    config_utils.update_moe_aux_loss_configs(
-                        self.layers,
-                        pp_enabled=parallelism.pipeline_parallel_degree > 1,
-                        local_global_batch_size=kwargs[
-                            "local_global_batch_size"
-                        ],
-                        global_batch_size=kwargs["global_batch_size"],
-                        seq_len=max_context_length,
-                    )
-            else:
-                local_global_batch_size = kwargs.get(
-                    "local_global_batch_size",
-                    config.training.num_tokens_per_microbatch_per_dp_rank
-                    // max_context_length,
-                )
-                global_batch_size = kwargs.get("global_batch_size")
-                if global_batch_size is None:
-                    global_batch_size = config.training.num_tokens_per_train_step
-                    if global_batch_size > 0:
-                        global_batch_size //= max_context_length
-                if global_batch_size < 0:
-                    global_batch_size = local_global_batch_size
-                config_utils.update_moe_aux_loss_configs(
-                    self.layers,
-                    pp_enabled=parallelism.pipeline_parallel_degree > 1,
-                    local_global_batch_size=local_global_batch_size,
-                    global_batch_size=global_batch_size,
-                )
-
             for layer in self.layers:
                 assert isinstance(layer, Gemma4TransformerBlock.Config)
                 attn = layer.attention
@@ -739,8 +726,8 @@ class Gemma4Model(Decoder):
                     and attn.is_sliding
                     and attn.sliding_window_size is not None
                 ):
-                    attn.inner_attention = VarlenInnerAttention.Config(
-                        window_size=(attn.sliding_window_size - 1, 0)
+                    attn.inner_attention = SlidingWindowVarlenInnerAttention.Config(
+                        sliding_window_size=attn.sliding_window_size
                     )
 
             if (
@@ -761,7 +748,7 @@ class Gemma4Model(Decoder):
                     and max_context_length % block_size != 0
                 ):
                     logger.warning(
-                        f"training.max_context_length ({max_context_length}) is not divisible by "
+                        f"model.max_context_length ({max_context_length}) is not divisible by "
                         f"FlexInnerAttention block_size ({block_size})."
                     )
 
@@ -876,11 +863,10 @@ class Gemma4Model(Decoder):
                 "basic_mask": basic_mask,
                 "sliding_window_mask": sliding_window_mask,
             }
-        return super().get_attention_masks(
+        return super()._get_attention_metadata(
             positions,
             padding_mask=padding_mask,
             max_num_documents=max_num_documents,
-            max_context_length=max_context_length,
         )
 
 

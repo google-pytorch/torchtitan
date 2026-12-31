@@ -27,7 +27,7 @@ import sys
 import types
 from typing import Any
 
-from torchtitan.protocols.model import BaseModel
+from torchtitan.models.base.model import BaseModel
 
 
 def tpu_parallelize_fn(model: BaseModel) -> Callable[..., Any] | None:
@@ -116,3 +116,53 @@ def install_tpu_parallelize(
     return self_model.parallelize(**kwargs)
 
   model.parallelize = types.MethodType(tpu_parallelize, model)
+
+
+def parallelize_without_fsdp(
+    model: BaseModel,
+    *,
+    parallelism_context: Any,
+    local_compile: Any,
+    activation_remat: Any = None,
+) -> BaseModel:
+  """Runs ``BaseModel.parallelize`` lifecycle without ``_apply_fsdp``."""
+  from torchtitan.models.common.moe import configure_moe_aux_loss_reduction  # pylint: disable=g-import-not-at-top
+
+  if hasattr(local_compile, "apply"):
+    local_compile.apply()
+  with parallelism_context.activate_spmd():
+    model._parallelize(parallelism_context)  # pylint: disable=protected-access
+    configure_moe_aux_loss_reduction(model, parallelism_context)
+    if activation_remat is not None:
+      activation_remat.apply(
+          model,
+          block_container_fqns=model._remat_block_container_fqns(),  # pylint: disable=protected-access
+      )
+  return model
+
+
+def apply_storage_sharding_to_decoder(
+    model: Any,
+    *,
+    parallelism_context: Any,
+    precision: Any,
+    parallelism: Any,
+) -> None:
+  """Applies configured ``StorageShardingConfig`` (FSDP2/FlexShard) to a decoder."""
+  from torchtitan.distributed.fsdp import resolve_fsdp_mesh  # pylint: disable=g-import-not-at-top
+  from torchtitan.distributed.fsdp import resolve_sparse_fsdp_mesh  # pylint: disable=g-import-not-at-top
+
+  dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+  edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
+  storage_sharding = getattr(
+      parallelism_context, "storage_sharding", None
+  ) or parallelism.storage_sharding
+  storage_sharding.apply_to_decoder(
+      model,
+      dp_mesh=dp_mesh,
+      dp_mesh_dims=dp_mesh_dims,
+      edp_mesh=edp_mesh,
+      edp_mesh_dims=edp_mesh_dims,
+      pp_enabled=parallelism_context.pp_enabled,
+      precision=precision,
+  )

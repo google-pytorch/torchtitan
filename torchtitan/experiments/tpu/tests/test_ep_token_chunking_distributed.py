@@ -41,7 +41,8 @@ from torchtitan.experiments.tpu.graph_trainer.passes.insert_ep_chunk_barriers im
 from torchtitan.experiments.tpu.graph_trainer.remat_schedule import (
     _optimization_barrier,
 )
-from torchtitan.models.common.moe import _tokens_per_expert, GroupedExperts
+from torchtitan.models.common.moe import GroupedExperts
+from torchtitan.models.common.moe.moe import _tokens_per_expert
 
 
 class _CountingRaggedSwiGLUExperts(torch.nn.Module):
@@ -136,7 +137,7 @@ def _run_chunked_ep_parity(
     local_x = global_x[s:e].clone().requires_grad_()
     local_scores = global_scores[s:e].clone().requires_grad_()
     local_ids = global_ids[s:e]
-    local_counts = _tokens_per_expert(local_ids, num_experts)
+    local_routing_map = F.one_hot(local_ids, num_experts).sum(dim=-2)
 
     routed = TpuRoutedExperts.Config(
         inner_experts=GroupedExperts.Config(
@@ -164,7 +165,7 @@ def _run_chunked_ep_parity(
     )
     routed.token_dispatcher.bind_ep_rank_holder(routed)
 
-    out = routed(local_x, local_scores, local_ids, local_counts)
+    out = routed(local_x, local_scores, local_ids, local_routing_map)
     # Chunking unshards the expert weights once per layer, not once per chunk.
     assert experts.unshard_calls == 1
 
@@ -187,8 +188,8 @@ def _run_chunked_ep_parity(
     ref_routed.inner_experts = ref_experts
     ref_x = global_x.clone().requires_grad_()
     ref_scores = global_scores.clone().requires_grad_()
-    ref_counts = _tokens_per_expert(global_ids, num_experts)
-    ref_out = ref_routed(ref_x, ref_scores, global_ids, ref_counts)
+    ref_routing_map = F.one_hot(global_ids, num_experts).sum(dim=-2)
+    ref_out = ref_routed(ref_x, ref_scores, global_ids, ref_routing_map)
     global_grad = torch.zeros_like(ref_out)
     global_grad[s:e] = local_grad
     dist.all_reduce(global_grad)
@@ -293,10 +294,11 @@ def _stub_chunked_routed(dim: int, num_chunks: int, accumulate_fp32: bool):
 
 
 def _stub_inputs(tokens: int):
+    ids = torch.zeros(tokens, 1, dtype=torch.long)
     return (
         torch.ones(tokens, 1),
-        torch.zeros(tokens, 1, dtype=torch.long),
-        torch.tensor([tokens, 0]),
+        ids,
+        F.one_hot(ids, 2).sum(dim=-2),
     )
 
 
@@ -1143,7 +1145,7 @@ def _run_chunked_ep_capacity_overflow(device, rank, world_size):
     s = rank * tokens_per_rank
     e = s + tokens_per_rank
     local_ids = global_ids[s:e]
-    local_counts = _tokens_per_expert(local_ids, num_experts)
+    local_routing_map = F.one_hot(local_ids, num_experts).sum(dim=-2)
     ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
     torch.manual_seed(600 + rank)
     local_grad = torch.randn(tokens_per_rank, dim, device=device)
@@ -1182,7 +1184,7 @@ def _run_chunked_ep_capacity_overflow(device, rank, world_size):
         routed._ep_mesh = ep_mesh  # As TpuRoutedExperts._parallelize does.
         assert configure_ep_drop_stats([routed], enabled=True)
 
-        out = routed(x_in, sc_in, local_ids, local_counts)
+        out = routed(x_in, sc_in, local_ids, local_routing_map)
         assert experts.unshard_calls == 1
         # The drop stats carry the sum over chunks (received on rank 0) and
         # this rank's sent routes, 8 tokens * top_k 2.
@@ -1246,7 +1248,7 @@ def _run_ep_load_stats(device, rank, world_size):
     s = rank * tokens_per_rank
     e = s + tokens_per_rank
     local_ids = global_ids[s:e]
-    local_counts = _tokens_per_expert(local_ids, num_experts)
+    local_routing_map = F.one_hot(local_ids, num_experts).sum(dim=-2)
     ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
     # [routed, balanced] rows of each rank's most-loaded chunk. Two chunks of 4
     # tokens (balanced 4 * 2 = 8): rank 0's worst chunk gets 16 routes, rank
@@ -1304,7 +1306,7 @@ def _run_ep_load_stats(device, rank, world_size):
 
         with torch.no_grad():
             routed(
-                global_x[s:e], global_scores[s:e], local_ids, local_counts
+                global_x[s:e], global_scores[s:e], local_ids, local_routing_map
             )
         stats = collect_ep_load_stat_tensors([routed])
         assert stats[0].tolist() == [expected[num_chunks]], (case, stats)
@@ -1371,8 +1373,8 @@ def _run_ep_load_stats_stacked(device, rank, world_size):
             logits = self.gate(x)
             probs = torch.softmax(logits, dim=-1)
             scores, ids = torch.topk(probs, top_k, dim=-1)
-            counts = _tokens_per_expert(ids, num_experts)
-            return x + self.routed(x, scores, ids, counts)
+            routing_map = F.one_hot(ids, num_experts).sum(dim=-2)
+            return x + self.routed(x, scores, ids, routing_map)
 
     class _MiniDecoder(torch.nn.Module):
         def __init__(self, layers_dict):

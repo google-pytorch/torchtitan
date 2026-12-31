@@ -176,7 +176,7 @@ def _trace_simple_fsdp_remat_graph(n_layers: int = 3):
         traced.gm,
         config=SimpleNamespace(
             parallelism=SimpleNamespace(
-                fsdp_reshard_after_forward="always",
+                storage_sharding=SimpleNamespace(reshard_after_forward="always"),
                 pipeline_parallel_degree=1,
             ),
             # Upstream d771abb0 added `--compile.full_recompute_save_ops`,

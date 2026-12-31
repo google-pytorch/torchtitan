@@ -14,8 +14,9 @@ import torch.nn.functional as F
 from torchtitan.config import derive
 from torchtitan.distributed.parallelism_context import ParallelismContext
 from torchtitan.models.common.attention import QKVLinear
-from torchtitan.config.transform import ModelConfigConverter
-from torchtitan.protocols.module import Module
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
+from torchtitan.models.base.module import Module
 
 
 class _PackedQKVInit:
@@ -281,15 +282,18 @@ class TpuPackedQKVLinear(Module):
       )
 
 
-class TpuPackedQKVConverter(ModelConfigConverter):
+class TpuPackedQKVConverter(Configurable, ModelConfigTransform):
   """Select packed QKV projections before model construction."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     pass
 
   def __init__(self, config: Config):
     pass
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     matches = list(model_config.traverse(QKVLinear.Config))

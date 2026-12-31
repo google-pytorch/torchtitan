@@ -66,16 +66,29 @@ from torchtitan.experiments.tpu.components.remat_regions import (
 )
 from torchtitan.experiments.tpu.components.router import to_tpu_router_config
 from torchtitan.models.common.moe import (
-    _tokens_per_expert,
     RoutedExperts,
     TokenChoiceTopKRouter,
 )
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.moe import _tokens_per_expert
+
+
+def _counts_from_routing_map(
+    routing_map_TE: torch.Tensor | None,
+    topk_expert_ids_TK: torch.Tensor,
+    num_experts: int,
+) -> torch.Tensor:
+  """Derive ``(E,)`` local token counts from upstream's ``routing_map_TE``."""
+  if routing_map_TE is None:
+    return _tokens_per_expert(topk_expert_ids_TK, num_experts)
+  return routing_map_TE.reshape(-1, num_experts).sum(dim=0)
+from torchtitan.models.common.moe.token_dispatcher import (
+    _ep_process_group,
     AllToAllDispatchMetadata,
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
 )
-from torchtitan.config.transform import ModelConfigConverter
+from torchtitan.config.configurable import Configurable
+from torchtitan.config.transform import ModelConfigTransform
 
 logger = logging.getLogger(__name__)
 
@@ -2455,7 +2468,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-      num_local_tokens_per_expert_E: torch.Tensor,
+      routing_map_TE: torch.Tensor | None,
       *,
       pre_gathered_ids_GK: torch.Tensor | None = None,
       pre_gathered_scores_GK: torch.Tensor | None = None,
@@ -2483,7 +2496,10 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
           inverse_permutation_N=inverse_N,
       )
-      return routed_input_RD, num_local_tokens_per_expert_E, metadata
+      counts_E = _counts_from_routing_map(
+          routing_map_TE, topk_expert_ids_TK, self.num_experts
+      )
+      return routed_input_RD, counts_E, metadata
     if self.ep_mesh is None or self.ep_transport == "all_to_all":
       if self.ep_mesh is not None:
         self._warn_unquantized_token_transport("all_to_all")
@@ -2491,7 +2507,7 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
           x_TD,
           topk_scores_TK,
           topk_expert_ids_TK,
-          num_local_tokens_per_expert_E,
+          routing_map_TE,
       )
 
     if self._ep_rank_holder_ref is None or self._ep_rank_holder_ref() is None:
@@ -2549,9 +2565,13 @@ class TpuAllToAllTokenDispatcher(AllToAllTokenDispatcher):
         with annotate_region(MOE_ROUTING):
           # Integer on purpose: TpuGraphTrainer's Splash and FSDP passes skip
           # integer gathers, so they never take this one for a weight gather.
-          local_counts_E = num_local_tokens_per_expert_E.to(
-              torch.int32
-          ).reshape(-1)
+          local_counts_E = (
+              _counts_from_routing_map(
+                  routing_map_TE, topk_expert_ids_TK, self.num_experts
+              )
+              .to(torch.int32)
+              .reshape(-1)
+          )
           all_sizes_SE = (
               self._gather_expert_counts(local_counts_E, pg, ep_size)
               .to(torch.int32)
@@ -3304,14 +3324,14 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-      num_local_tokens_per_expert_E: torch.Tensor,
+      routing_map_TE: torch.Tensor | None,
   ) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Runs only the EP dispatch stage (RoE/A2A all-gather + token sort)."""
     return self.token_dispatcher.dispatch(
         x_TD,
         topk_scores_TK,
         topk_expert_ids_TK,
-        num_local_tokens_per_expert_E,
+        routing_map_TE,
     )
 
   def ep_experts_stage(
@@ -3692,7 +3712,7 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-      num_local_tokens_per_expert_E: torch.Tensor,
+      routing_map_TE: torch.Tensor | None,
       *,
       pre_unsharded_weights: tuple[torch.Tensor, ...] | None = None,
       weight_grad_accumulators: tuple[torch.Tensor | None, ...] | None = None,
@@ -3742,7 +3762,7 @@ class TpuRoutedExperts(RoutedExperts):
             x_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
-            num_local_tokens_per_expert_E,
+            routing_map_TE,
             **dispatch_kwargs,
         )
     )
@@ -3805,7 +3825,7 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-      num_local_tokens_per_expert_E: torch.Tensor,
+      routing_map_TE: torch.Tensor | None,
       *,
       num_chunks: int,
   ) -> torch.Tensor:
@@ -3824,7 +3844,7 @@ class TpuRoutedExperts(RoutedExperts):
           x_TD,
           topk_scores_TK,
           topk_expert_ids_TK,
-          num_local_tokens_per_expert_E,
+          routing_map_TE,
       )
       if self.collect_ep_drop_stats and isinstance(
           metadata, TpuEpDispatchMetadata
@@ -3872,7 +3892,11 @@ class TpuRoutedExperts(RoutedExperts):
     x_chunks = x_TD.chunk(num_chunks, dim=0)
     score_chunks = topk_scores_TK.chunk(num_chunks, dim=0)
     id_chunks = topk_expert_ids_TK.chunk(num_chunks, dim=0)
-    num_experts = num_local_tokens_per_expert_E.numel()
+    routing_map_chunks = (
+        routing_map_TE.chunk(num_chunks, dim=0)
+        if routing_map_TE is not None
+        else (None,) * num_chunks
+    )
 
     # When ``pack_routing_all_gather`` is enabled, all-gather top-k expert ids
     # and routing scores ONCE per layer across EP instead of once per chunk
@@ -3927,10 +3951,8 @@ class TpuRoutedExperts(RoutedExperts):
                 w if acc is None else _ChunkWeight.apply(w, acc)
                 for w, acc in zip(unsharded_weights, weight_grad_accumulators)
             )
-        counts_c = (
-            _tokens_per_expert(ids_c, num_experts)
-            if needs_chunk_counts
-            else num_local_tokens_per_expert_E
+        routing_map_c = (
+            routing_map_chunks[chunk_idx] if needs_chunk_counts else None
         )
         pre_ids_c = (
             ids_all_full[:, chunk_idx].reshape(ep_size * t_chunk, -1)
@@ -3946,7 +3968,7 @@ class TpuRoutedExperts(RoutedExperts):
             x_c,
             scores_c,
             ids_c,
-            counts_c,
+            routing_map_c,
             pre_unsharded_weights=chunk_weights,
             weight_grad_accumulators=weight_grad_accumulators,
             pre_gathered_ids_GK=pre_ids_c,
@@ -3996,8 +4018,11 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-      num_local_tokens_per_expert_E: torch.Tensor,
+      routing_map_TE: torch.Tensor | None,
+      *,
+      padding_mask_T: torch.Tensor | None = None,
   ) -> torch.Tensor:
+    del padding_mask_T
     capture = _ACTIVE_ROUTED_CAPTURE
     if capture is not None and capture[0] is self:
       capture[2] += 1
@@ -4010,7 +4035,7 @@ class TpuRoutedExperts(RoutedExperts):
           x_TD,
           topk_scores_TK,
           topk_expert_ids_TK,
-          num_local_tokens_per_expert_E,
+          routing_map_TE,
       )
       return torch.zeros_like(x_TD)
     if self.collect_ep_load_stats and self._ep_load_stats_out_2 is None:
@@ -4021,7 +4046,7 @@ class TpuRoutedExperts(RoutedExperts):
       self._last_ep_load_stats_2 = None
     if not self.collect_ep_drop_stats:
       return self._forward_impl(
-          x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
+          x_TD, topk_scores_TK, topk_expert_ids_TK, routing_map_TE
       )
     # Every TPU EP dispatch path records its count in the dispatcher's
     # last_dropped_count (or via metadata in `_forward_ep`). Clear first so a
@@ -4036,7 +4061,7 @@ class TpuRoutedExperts(RoutedExperts):
     self.token_dispatcher.last_dropped_count = None
     self.token_dispatcher.last_overflow_count = None
     out = self._forward_impl(
-        x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
+        x_TD, topk_scores_TK, topk_expert_ids_TK, routing_map_TE
     )
     if self._ep_drop_stats_out_4 is not None:
       # Clear dispatcher refs so traced tensors never outlive the scan body.
@@ -4062,7 +4087,7 @@ class TpuRoutedExperts(RoutedExperts):
       x_TD: torch.Tensor,
       topk_scores_TK: torch.Tensor,
       topk_expert_ids_TK: torch.Tensor,
-      num_local_tokens_per_expert_E: torch.Tensor,
+      routing_map_TE: torch.Tensor | None,
   ) -> torch.Tensor:
     ep_mesh = getattr(self.token_dispatcher, "ep_mesh", None)
     if ep_mesh is not None and getattr(
@@ -4073,21 +4098,21 @@ class TpuRoutedExperts(RoutedExperts):
           x_TD,
           topk_scores_TK,
           topk_expert_ids_TK,
-          num_local_tokens_per_expert_E,
+          routing_map_TE,
           num_chunks=self._ep_num_chunks(x_TD.shape[0], ep_size),
       )
 
     # EP = 1, or upstream's `all_to_all` EP transport.
     if not self.scale_before_down_proj:
       return super().forward(
-          x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
+          x_TD, topk_scores_TK, topk_expert_ids_TK, routing_map_TE
       )
     routed_input_RD, num_tokens_per_expert_e, metadata = (
         self.token_dispatcher.dispatch(
             x_TD,
             topk_scores_TK,
             topk_expert_ids_TK,
-            num_local_tokens_per_expert_E,
+            routing_map_TE,
         )
     )
     # AllToAllDispatchMetadata subclasses LocalDispatchMetadata, so check for
@@ -4392,15 +4417,18 @@ def collect_ep_load_stat_tensors(
   return [torch.cat(chunks, dim=0)] if chunks else []
 
 
-class TpuRoutedExpertsConverter(ModelConfigConverter):
+class TpuRoutedExpertsConverter(Configurable, ModelConfigTransform):
   """Select ``TpuRoutedExperts`` for the standard routed-experts block."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     pass
 
   def __init__(self, config: Config):
     pass
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     matches = list(model_config.traverse(RoutedExperts.Config))
@@ -4419,15 +4447,18 @@ class TpuRoutedExpertsConverter(ModelConfigConverter):
     return model_config
 
 
-class TpuTokenDispatcherConverter(ModelConfigConverter):
+class TpuTokenDispatcherConverter(Configurable, ModelConfigTransform):
   """Select TPU local reorder and combine VJPs for the standard dispatcher."""
 
   @dataclass(kw_only=True, slots=True)
-  class Config(ModelConfigConverter.Config):
+  class Config(Configurable.Config):
     pass
 
   def __init__(self, config: Config):
     pass
+
+  def transform(self, model):
+    return self.convert(model)
 
   def convert(self, model_config):
     matches = list(model_config.traverse(AllToAllTokenDispatcher.Config))

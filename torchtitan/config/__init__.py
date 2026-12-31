@@ -12,9 +12,9 @@ TORCH_DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
 }
 
-from .configs import CommConfig, DebugConfig, TrainingConfig
+from .configs import CommConfig, DebugConfig, PrecisionConfig, TrainingConfig
 from .configurable import Configurable
-from .function import Function
+from .function import CallableFunction, Function
 from .loader import ConfigLoader
 from .override import (
     apply_overrides,
@@ -24,27 +24,18 @@ from .override import (
     override,
     OverrideConfig,
 )
-def __getattr__(name: str):
-    # Fork divergence from upstream pytorch/torchtitan: lazy-import parallelism
-    # to avoid a circular import when torchtitan.distributed.context_parallel
-    # is imported before torchtitan.config.
-    if name in ("FSDPSymmMemScope", "ParallelismConfig"):
-        from . import parallelism
-
-        return getattr(parallelism, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "ConfigLoader",
     "Configurable",
+    "CallableFunction",
     "Function",
     "TORCH_DTYPE_MAP",
     # Config dataclasses
     "CommConfig",
+    "PrecisionConfig",
     "TrainingConfig",
     "DebugConfig",
-    "FSDPSymmMemScope",
-    "ParallelismConfig",
     # Override mechanism
     "OverrideConfig",
     "Override",

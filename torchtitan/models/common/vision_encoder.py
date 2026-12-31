@@ -4,14 +4,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Shared model-agnostic ViT building blocks for VLM vision encoders: a
-block-diagonal FlexInnerAttention mask helper and the pre-norm transformer block
-(attention + MLP) over token-major visual patches.
+"""Shared model-agnostic ViT building blocks for VLM vision encoders: the
+block-diagonal varlen attention metadata helper and the pre-norm transformer
+block (attention + MLP) over token-major visual patches.
 
-RoPE differs per model, so each encoder passes it through the block to the
-attention as two per-forward args: ``rope_cache`` (a tensor, so config-based
-sharding can annotate it before it meets the head-sharded q/k) and
-``rope_apply`` (a pass-through callable ``(q, k, rope_cache) -> (q, k)``).
+RoPE differs per model, so each encoder passes packed ``(row, column)``
+``positions`` through the block to the attention (a tensor, so config-based
+sharding can annotate it before it meets the head-sharded q/k). Each attention
+builds its own module from ``VisionAttention.Config.rope``.
 
 Shape suffixes:
 - T = packed visual tokens
@@ -20,100 +20,37 @@ Shape suffixes:
 - Dh = head dim
 """
 
-from collections.abc import Callable
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
-import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 import torch_remat as remat
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask
 
-from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_mesh_group
-from torchtitan.models.common.attention import FlexInnerAttention, local_head_split
-from torchtitan.models.common.linear import Linear
+from torchtitan.distributed.spmd_types import disable_dense_sp
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.attention import (
+    DeterministicVarlenInnerAttention,
+    local_head_split,
+    VarlenAttentionMetadata,
+)
+from torchtitan.models.common.linear import Linear, maybe_gather_tp_input
 from torchtitan.models.common.nn_modules import GELU, LayerNorm, RMSNorm
-from torchtitan.protocols.module import Module
-
-compiled_create_block_mask = torch.compile(create_block_mask)
-
-# Applies rotary position embedding: (query, key, rope_cache) -> (query, key).
-RopeApply = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
-]
+from torchtitan.models.common.rope import RoPE
 
 
-class InvariantRowParallelLinear(Linear):
-    """Row-parallel vision projection with an invariant TP output.
-
-    Vision residual activations remain invariant even when decoder sequence
-    parallelism is enabled, so this boundary always performs ``P -> I``.
-    """
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(Linear.Config):
-        pass
-
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        tp_group = spmd_mesh_group(MeshAxisName.TP)
-        weight, bias = self._flatten_weight_and_bias()
-        if bias is not None and tp_group is not None:
-            bias = spmd.convert(
-                bias,
-                tp_group,
-                src=spmd.I,
-                dst=spmd.P,
-                expert_mode=True,
-            )
-            # The selected local compute may be native, LoRA, or quantized.
-            # Its row-sharded operands and bias jointly produce a partial output.
-            # TODO: Remove this suppression once spmd_types recognizes the
-            # rowwise F.linear type combination [V, V, P] -> P.
-            with spmd.no_typecheck():
-                output = self._unflatten_output(self._linear(input, weight, bias))
-            if spmd.is_type_checking():
-                spmd.assert_local_type_like(
-                    output,
-                    input,
-                    {tp_group: spmd.P},  # pyrefly: ignore [bad-argument-type]
-                )
-        else:
-            output = self._unflatten_output(self._linear(input, weight, bias))
-        if tp_group is None:
-            return output
-        return spmd.redistribute(
-            output,
-            tp_group,
-            src=spmd.P,
-            dst=spmd.I,
-            backward_options={"op_dtype": output.dtype},
-        )
-
-
-def create_block_diagonal_mask(
-    segment_lengths: torch.Tensor,
-    total_tokens: int,
-    device: torch.device,
-) -> BlockMask:
-    """Create a FlexInnerAttention mask over contiguous packed segments."""
-    segment_ids = torch.repeat_interleave(
-        torch.arange(segment_lengths.shape[0], device=device, dtype=torch.int32),
-        segment_lengths.to(device=device, dtype=torch.int32),
-        # Avoid reading segment_lengths.sum() back to the host to size the
-        # output; the packed token count is already available from its shape.
-        output_size=total_tokens,
-    )
-
-    def mask_mod(b, h, q_idx, kv_idx):
-        return segment_ids[q_idx] == segment_ids[kv_idx]
-
-    return compiled_create_block_mask(
-        mask_mod,
-        1,
-        None,
-        total_tokens,
-        total_tokens,
-        device=device,
+def create_block_diagonal_varlen_metadata(
+    segment_lengths: torch.Tensor, *, max_segment_length: int
+) -> VarlenAttentionMetadata:
+    """Varlen metadata for full attention within each contiguous packed segment."""
+    cu_seqlens = F.pad(torch.cumsum(segment_lengths, 0, dtype=torch.int32), (1, 0))
+    return VarlenAttentionMetadata(
+        cu_seq_q=cu_seqlens,
+        cu_seq_k=cu_seqlens,
+        max_q=max_segment_length,
+        max_k=max_segment_length,
+        window_size=(-1, -1),
     )
 
 
@@ -135,26 +72,20 @@ class VisionMLP(Module):
         self.act_fn = config.act_fn.build()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden_TF = remat.region(
-            self.linear_fc1,
-            self.remat_region_name("w1"),
-            recompute=self.remat_should_recompute("w1"),
-        )(x)
+        # Each Linear declares its own remat regions.
+        hidden_TF = self.linear_fc1(x)
         remat.recompute_needs_tensor(hidden_TF)
-        out_TD = remat.region(
-            self.linear_fc2,
-            self.remat_region_name("w2"),
-            recompute=self.remat_should_recompute("w2"),
-        )(self.act_fn(hidden_TF))
-        remat.recompute_needs_tensor(out_TD)
-        return out_TD
+        return self.linear_fc2(self.act_fn(hidden_TF))
 
 
 class VisionAttention(Module):
-    """Multi-head self-attention with FlexInnerAttention over visual patches.
+    """Multi-head self-attention over visual patches.
+
+    The inner attention is varlen; the encoder builds the
+    ``VarlenAttentionMetadata`` (one sequence per segment).
 
     Separate q/k/v projections (clean per-head ColwiseParallel under TP). RoPE is
-    applied via the injected ``rope_apply`` callable so this class is reused
+    applied via the configured ``rope`` module so this class is reused
     across models with different rotary formulations.
     """
 
@@ -166,9 +97,13 @@ class VisionAttention(Module):
         wk: Linear.Config
         wv: Linear.Config
         proj: Linear.Config
+        rope: RoPE.Config | None
         inner_attention: Module.Config = field(
-            default_factory=FlexInnerAttention.Config
+            default_factory=DeterministicVarlenInnerAttention.Config
         )
+
+        def flops_per_query_key_pair(self) -> int:
+            return 12 * self.dim
 
     def __init__(self, config: Config):
         super().__init__()
@@ -183,7 +118,8 @@ class VisionAttention(Module):
         self.wk = config.wk.build()
         self.wv = config.wv.build()
         self.proj = config.proj.build()
-        self.flex_attention = config.inner_attention.build()
+        self.rope = config.rope.build() if config.rope is not None else None
+        self.inner_attention = config.inner_attention.build()
 
     def _qkv(
         self, x_TD: torch.Tensor
@@ -197,37 +133,30 @@ class VisionAttention(Module):
         self,
         x: torch.Tensor,
         *,
-        rope_cache: torch.Tensor,
-        rope_apply: RopeApply,
-        attention_mask: BlockMask,
+        positions: torch.Tensor,
+        attention_mask: VarlenAttentionMetadata,
     ) -> torch.Tensor:
         num_tokens = x.shape[0]
+        # The q/k/v projections share one TP-replicated input.
+        x = maybe_gather_tp_input(self, x)
 
         # -1 infers the head count locally (= num_heads / TP under tensor
         # parallelism, where wq/wk/wv are colwise-sharded).
-        q_THDh, k_THDh, v_THDh = remat.region(
-            self._qkv,
-            self.remat_region_name("qkv"),
-            recompute=self.remat_should_recompute("qkv"),
-        )(x)
+        # Each Linear declares its own remat regions.
+        q_THDh, k_THDh, v_THDh = self._qkv(x)
 
         remat.recompute_needs_tensor(q_THDh, k_THDh)
-        q_THDh, k_THDh = rope_apply(q_THDh, k_THDh, rope_cache)
+        if self.rope is not None:
+            q_THDh, k_THDh = self.rope(q_THDh, k_THDh, positions=positions)
 
         out_THDh = remat.region(
-            self.flex_attention,
+            self.inner_attention,
             self.remat_region_name("inner_attention"),
             recompute=self.remat_should_recompute("inner_attention"),
-        )(q_THDh, k_THDh, v_THDh, attention_masks=attention_mask)
+        )(q_THDh, k_THDh, v_THDh, attention_metadata=attention_mask)
         remat.recompute_needs_tensor(out_THDh)
         out_TD = out_THDh.reshape(num_tokens, -1)
-        out_TD = remat.region(
-            self.proj,
-            self.remat_region_name("wo"),
-            recompute=self.remat_should_recompute("wo"),
-        )(out_TD)
-        remat.recompute_needs_tensor(out_TD)
-        return out_TD
+        return self.proj(out_TD)
 
 
 class VisionTransformerBlock(Module):
@@ -248,19 +177,43 @@ class VisionTransformerBlock(Module):
         self.attn = config.attn.build()
         self.mlp = config.mlp.build()
 
+    # The encoder forward already runs under disable_dense_sp, but activation
+    # remat replays each block during backward, after that scope has exited.
+    # Entering it here keeps the replay's TP layout equal to the forward's.
+    @disable_dense_sp()
     def forward(
         self,
         x: torch.Tensor,
         *,
-        rope_cache: torch.Tensor,
-        rope_apply: RopeApply,
-        attention_mask: BlockMask,
+        positions: torch.Tensor,
+        attention_mask: VarlenAttentionMetadata,
     ) -> torch.Tensor:
-        x = x + self.attn(
+        attn_out = self.attn(
             self.norm1(x),
-            rope_cache=rope_cache,
-            rope_apply=rope_apply,
+            positions=positions,
             attention_mask=attention_mask,
         )
-        x = x + self.mlp(self.norm2(x))
-        return x
+        # The residual add reads the attention output with bare ops.
+        remat.recompute_needs_tensor(attn_out)
+        x = x + attn_out
+        mlp_out = self.mlp(self.norm2(x))
+        # Trailing add, always saved: it saves nothing for backward, so replay skips
+        # it and its inputs need no persisting, matching checkpoint early stop.
+        return remat.region(
+            torch.add, self.remat_region_name("ffn_residual"), recompute=False
+        )(x, mlp_out)
+
+
+def get_packed_vision_grids(
+    input_dict: Mapping[str, Any]
+) -> tuple[tuple[int, int, int], ...]:
+    """Extract image and video patch grids from a raw CPU microbatch."""
+    return tuple(
+        (temporal, height, width)
+        for pixels, grid_key in (
+            ("pixel_values", "grid_thw"),
+            ("pixel_values_videos", "grid_thw_videos"),
+        )
+        if input_dict.get(pixels) is not None
+        for temporal, height, width in input_dict[grid_key].tolist()
+    )

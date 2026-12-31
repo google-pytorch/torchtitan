@@ -7,6 +7,7 @@ from typing import Any
 # Import torch before spmd_types to avoid circular import with torch_tpu.
 import torch
 import spmd_types as spmd
+import torch_remat as remat
 # pyformat: enable
 
 # Before `torchtitan.models.qwen3_5`, which imports the CUDA-only `attn_gym`.
@@ -15,18 +16,22 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import MeshAxisName, ParallelismContext
 from torchtitan.distributed.spmd_types import (
     annotate_input_spmd_types,
-    set_current_spmd_mesh,
     spmd_dense_sp_enabled,
     spmd_local_context,
     spmd_mesh_group,
 )
+from torchtitan.experiments.tpu.components.attention import AttentionMasksType
 from torchtitan.experiments.tpu.components.expert_parallel import use_expert_parallel_from_config
 from torchtitan.experiments.tpu.components.layer_loop import TpuLayerLoop
-from torchtitan.models.common.attention import AttentionMasksType, FlexInnerAttention, VarlenInnerAttention
+from torchtitan.models.common.attention import (
+    AttentionMetadataMap as Qwen35AttentionMaskDict,
+    FlexInnerAttention,
+    VarlenInnerAttention,
+)
 from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, SpmdType, TP
+from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
-from torchtitan.models.qwen3_5.model import Qwen35Attention, Qwen35AttentionMaskDict, Qwen35Model, Qwen35TransformerBlock
-from torchtitan.models.qwen3_5.sharding import annotate_deltanet_cu_seqlens
+from torchtitan.models.qwen3_5.model import Qwen35Attention, Qwen35Model, Qwen35TransformerBlock
 
 
 class TpuQwen35Attention(Qwen35Attention):
@@ -45,7 +50,7 @@ class TpuQwen35Attention(Qwen35Attention):
   def forward(
       self,
       x_TD: torch.Tensor,
-      attention_masks: AttentionMasksType | None,
+      attention_metadata: AttentionMasksType | None,
       positions: torch.Tensor | None = None,
       *,
       full_segment_ids: torch.Tensor | None = None,
@@ -67,7 +72,8 @@ class TpuQwen35Attention(Qwen35Attention):
     xk_THK = self.wk(x_TD).view(num_tokens, -1, self.head_dim)
     xv_THV = self.wv(x_TD).view(num_tokens, -1, self.head_dim)
 
-    # QK norm (before RoPE)
+    # QK norm (before RoPE). The norms read wq/wk outputs with bare ops.
+    remat.recompute_needs_tensor(xq_THK, xk_THK)
     xq_THK = self.q_norm(xq_THK)
     xk_THK = self.k_norm(xk_THK)
 
@@ -85,11 +91,15 @@ class TpuQwen35Attention(Qwen35Attention):
     xq_THK = torch.cat([xq_THR, xq_THP], dim=-1)
     xk_THK = torch.cat([xk_THR, xk_THP], dim=-1)
 
-    out_THV = self.inner_attention(
+    out_THV = remat.region(
+        self.inner_attention,
+        self.remat_region_name("inner_attention"),
+        recompute=self.remat_should_recompute("inner_attention"),
+    )(
         xq_THK,
         xk_THK,
         xv_THV,
-        attention_masks=attention_masks,
+        attention_masks=attention_metadata,
         scale=self.scaling,
         enable_gqa=self.enable_gqa,
         # TPU: pass `positions`; SDPA / Splash mask packed documents with it.
@@ -102,9 +112,11 @@ class TpuQwen35Attention(Qwen35Attention):
             if full_segment_ids is None
             else {"segment_ids": full_segment_ids}
         ),
-    ).contiguous()
+    )
 
-    # Output gating
+    # Output gating reads inner_attention and wq gate outputs with bare ops.
+    remat.recompute_needs_tensor(out_THV, gate_THV)
+    out_THV = out_THV.contiguous()
     out_THV = out_THV * torch.sigmoid(gate_THV)
     out_TD = out_THV.view(num_tokens, -1)
     return self.wo(out_TD)
@@ -127,18 +139,14 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
   def forward(
       self,
       x_TD: torch.Tensor,
-      attention_masks: Qwen35AttentionMaskDict | None,
+      attention_metadata: Qwen35AttentionMaskDict | None,
       positions: torch.Tensor | None = None,
       *,
       padding_mask: torch.Tensor | None = None,
       full_positions: torch.Tensor | None = None,
       full_segment_ids: torch.Tensor | None = None,
+      aux_loss_denominator: torch.Tensor | None = None,
   ) -> torch.Tensor:
-    layer_mask = (
-        attention_masks[self.attn_mask_key]
-        if attention_masks is not None
-        else None
-    )
     h_TD = self.attention_norm(x_TD)
     # TPU: both layer types get `positions` (upstream: full attention only),
     # and their whole-sequence document boundaries under CP only.
@@ -146,20 +154,38 @@ class TpuQwen35TransformerBlock(Qwen35TransformerBlock):
       cp_kwargs = {"full_segment_ids": full_segment_ids}
     else:
       cp_kwargs = {"full_positions": full_positions}
-    h_TD = self.attn(
+    # Stacked/scanned ``TpuLayerLoop`` calls pass the whole ``AttentionMetadataMap``
+    # dict directly into each layer template, whereas ``Decoder.forward``
+    # unwraps it per layer. Look up this layer's entry so an empty or foreign
+    # dict is not forwarded to SplashAttention as a runtime ``attention_masks``.
+    layer_attention_metadata = (
+        attention_metadata.get(type(self.attention.inner_attention))
+        if isinstance(attention_metadata, dict)
+        else attention_metadata
+    )
+    h_TD = self.attention(
         h_TD,
-        layer_mask,
+        layer_attention_metadata,
         positions,
         **{k: v for k, v in cp_kwargs.items() if v is not None},
     )
+    # The residual add reads the attention output with bare ops.
+    remat.recompute_needs_tensor(h_TD)
     x_TD = x_TD + h_TD
 
     h_TD = self.ffn_norm(x_TD)
-    if self.moe_enabled:
-      x_TD = x_TD + self.moe(h_TD, padding_mask_T=padding_mask)
+    if isinstance(self.feed_forward, MoE):
+      ffn_out = self.feed_forward(
+          h_TD,
+          padding_mask_T=padding_mask,
+          aux_loss_denominator=aux_loss_denominator,
+      )
     else:
-      x_TD = x_TD + self.feed_forward(h_TD)
-    return x_TD
+      ffn_out = self.feed_forward(h_TD)
+    # Trailing add, always saved (matching upstream Qwen35TransformerBlock).
+    return remat.region(
+        torch.add, self.remat_region_name("ffn_residual"), recompute=False
+    )(x_TD, ffn_out)
 
 
 class TpuQwen35Model(Qwen35Model):
@@ -188,13 +214,13 @@ class TpuQwen35Model(Qwen35Model):
     def update_from_config(self, *, config, **kwargs) -> None:
       del kwargs
       # Upstream #4908 removed ``Qwen35Model.Config.update_from_config``.
-      self.set_sharding_(config.parallelism)
       use_expert_parallel_from_config(self, config)
 
   def forward(  # pyrefly: ignore [bad-override]
       self,
       tokens: torch.Tensor,
       *,
+      attention_metadata: Any = None,
       attention_masks: Any = None,
       positions: torch.Tensor | None = None,
       padding_mask: torch.Tensor | None = None,
@@ -233,6 +259,13 @@ class TpuQwen35Model(Qwen35Model):
     Returns:
       As upstream.
     """
+    if attention_masks is None:
+      attention_masks = attention_metadata
+    aux_loss_denominators = kwargs.pop("aux_loss_denominators", None)
+    with spmd.no_typecheck():
+      aux_loss_denominator = (
+          None if aux_loss_denominators is None else aux_loss_denominators[0]
+      )
     if isinstance(self.layers, TpuLayerLoop):
       # Layer stacking / scan replaced `layers` with a container that runs the
       # layers itself: the text-only `Qwen35Model.forward`, handing it the
@@ -272,6 +305,7 @@ class TpuQwen35Model(Qwen35Model):
           padding_mask=padding_mask,
           full_positions=cp_full_positions,
           full_segment_ids=cp_full_segment_ids,
+          aux_loss_denominator=aux_loss_denominator,
       )
       x = self.norm(x) if self.norm is not None else x
       if self._skip_lm_head:
@@ -282,9 +316,10 @@ class TpuQwen35Model(Qwen35Model):
       # included, so only the CP inputs need the text-only path below.
       return super().forward(
           tokens,
-          attention_masks=attention_masks,
+          attention_metadata=attention_masks,
           positions=positions,
           padding_mask=padding_mask,
+          aux_loss_denominators=aux_loss_denominators,
           **kwargs,
       )
     unsupported = sorted(
@@ -309,13 +344,19 @@ class TpuQwen35Model(Qwen35Model):
           spmd.PartitionSpec(("dp", "cp"), None),
       )
     for layer in self.layers.values():
+      layer_attention_metadata = (
+          attention_masks.get(type(layer.attention.inner_attention))
+          if isinstance(attention_masks, dict)
+          else attention_masks
+      )
       x = layer(
           x,
-          attention_masks,
+          layer_attention_metadata,
           positions,
           padding_mask=padding_mask,
           full_positions=cp_full_positions,
           full_segment_ids=cp_full_segment_ids,
+          aux_loss_denominator=aux_loss_denominator,
       )
     x = self.norm(x) if self.norm is not None else x
     if self._skip_lm_head:
@@ -331,8 +372,7 @@ class TpuQwen35Model(Qwen35Model):
       max_num_documents: int | None = None,
       max_context_length: int | None = None,
       **kwargs,
-  ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
-    del kwargs
+  ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any]]:
     assert parallelism_context is not None
     if not parallelism_context.cp_enabled:
       return super().preprocess_inputs(
@@ -341,6 +381,7 @@ class TpuQwen35Model(Qwen35Model):
           parallelism=parallelism,
           max_num_documents=max_num_documents,
           max_context_length=max_context_length,
+          **kwargs,
       )
     batch: dict[str, Any] = dict(input_dict)
     # Kept in the batch, as upstream does: `decoder_input_sharding()` has an
@@ -367,11 +408,10 @@ class TpuQwen35Model(Qwen35Model):
     if isinstance(
         inner, (FlexInnerAttention.Config, VarlenInnerAttention.Config)
     ):
-      batch["attention_masks"] = self.get_attention_masks(
+      batch["attention_metadata"] = self._get_attention_metadata(
           positions=positions,
           padding_mask=padding_mask,
           max_num_documents=max_num_documents,
-          max_context_length=max_context_length,
       )
     input_sharding = {**decoder_input_sharding(), **multimodal_input_sharding()}
     # TPU: the CP inner attention shards the inputs (see the class docstring).
@@ -394,10 +434,13 @@ class TpuQwen35Model(Qwen35Model):
             partition_spec=spmd.PartitionSpec(DP, *trailing),
         )
     batch = annotate_input_spmd_types(parallelism_context, batch, input_sharding)
-    attention_masks = batch.get("attention_masks")
-    if attention_masks is not None:
-      with set_current_spmd_mesh(parallelism_context.spmd_dense_mesh()):
-        annotate_deltanet_cu_seqlens(attention_masks)
     inputs = batch.pop("input")
     labels = batch.pop("labels")
-    return inputs, labels, batch
+    loss_kwargs = batch.pop("loss_kwargs", {})
+    global_routing_token_counts = kwargs.get("global_routing_token_counts")
+    if global_routing_token_counts is not None:
+      from torchtitan.models.common.aux_loss import AuxLoss  # pylint: disable=g-import-not-at-top
+
+      if next(self.config.traverse(AuxLoss.Config), None) is not None:
+        batch["aux_loss_denominators"] = global_routing_token_counts
+    return inputs, labels, batch, loss_kwargs

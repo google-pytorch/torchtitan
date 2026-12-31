@@ -10,14 +10,17 @@ import dataclasses
 import json
 import logging
 import re
+import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast, Literal, overload, Protocol
+from typing import Any, cast, Literal, overload, Protocol, TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
 from torch.distributed.checkpoint.stateful import Stateful
+from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
 
 from torchtitan.components.checkpointer.utils import canonical_fqn
@@ -29,11 +32,15 @@ from torchtitan.distributed.flex_shard import (
     DistMuon as FlexShardDistMuon,
 )
 
+from .offloading import init_cpu_offloaded_moments
 from .utils import (
     get_flat_optim_state_dict,
     init_optim_state,
     load_flat_optim_state_dict,
 )
+
+if TYPE_CHECKING:
+    from torchtitan.distributed import ParallelismContext
 
 logger = logging.getLogger(__name__)
 
@@ -85,19 +92,38 @@ class BaseOptimizer(Optimizer, Configurable):
         """Regex matched against parameter fully qualified names."""
 
 
-def _validate_moment_dtype(
+def _validate_adam_moments(
     *,
     moment_dtype: MomentDType,
+    moment_cpu_offload_fraction: float,
     fused: bool | None,
 ) -> None:
     if moment_dtype not in ("parameter", "bfloat16"):
         raise ValueError(f"Unsupported Adam moment dtype {moment_dtype!r}")
     if moment_dtype == "bfloat16" and fused is not True:
         raise ValueError("bfloat16 Adam moments require fused=True")
+    if not 0.0 <= moment_cpu_offload_fraction <= 1.0:
+        raise ValueError(
+            "moment_cpu_offload_fraction must be in [0, 1], got "
+            f"{moment_cpu_offload_fraction}"
+        )
+    if moment_cpu_offload_fraction == 0.0:
+        return
+    if fused is not True:
+        raise ValueError("CPU-offloaded Adam moments require fused=True")
+    accelerator = torch.accelerator.current_accelerator()
+    # A host without an accelerator only builds configs, e.g. CPU recipe tests.
+    if accelerator is not None and (
+        accelerator.type != "cuda" or torch.version.hip is not None
+    ):
+        raise ValueError(
+            "CPU-offloaded Adam moments require CUDA. "
+            "Set moment_cpu_offload_fraction=0."
+        )
 
 
 def _register_bfloat16_moment_hooks(optimizer: torch.optim.Optimizer) -> None:
-    """Create and restore Adam moment tensors in bfloat16."""
+    """Create Adam moment tensors in bfloat16."""
 
     def initialize_moments(
         optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
@@ -127,16 +153,7 @@ def _register_bfloat16_moment_hooks(optimizer: torch.optim.Optimizer) -> None:
                         memory_format=torch.preserve_format,
                     )
 
-    def restore_moment_dtype(optimizer: torch.optim.Optimizer) -> None:
-        for group in optimizer.param_groups:
-            for param in group["params"]:
-                state = optimizer.state.get(param, {})
-                for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-                    if key in state:
-                        state[key] = state[key].to(dtype=torch.bfloat16)
-
     optimizer.register_step_pre_hook(initialize_moments)
-    optimizer.register_load_state_dict_post_hook(restore_moment_dtype)
 
 
 class Adam(torch.optim.Adam, BaseOptimizer):
@@ -150,10 +167,15 @@ class Adam(torch.optim.Adam, BaseOptimizer):
         weight_decay: float = 0.0
         fused: bool | None = True
         moment_dtype: MomentDType = "parameter"
+        moment_cpu_offload_fraction: float = 0.0
+        """Share of local moment bytes kept in pinned CPU memory, where the fused
+        kernel reads and writes them in place. 0 keeps all moments on the device,
+        1 offloads all. See ``CPU_OFFLOADED_MOMENTS.md``."""
 
         def __post_init__(self) -> None:
-            _validate_moment_dtype(
+            _validate_adam_moments(
                 moment_dtype=self.moment_dtype,
+                moment_cpu_offload_fraction=self.moment_cpu_offload_fraction,
                 fused=self.fused,
             )
 
@@ -162,6 +184,7 @@ class Adam(torch.optim.Adam, BaseOptimizer):
         config: Config,
         *,
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
+        parallelism_context: ParallelismContext | None = None,
     ) -> None:
         super().__init__(
             params,
@@ -171,6 +194,14 @@ class Adam(torch.optim.Adam, BaseOptimizer):
             weight_decay=config.weight_decay,
             fused=config.fused,
         )
+        if config.moment_cpu_offload_fraction > 0:
+            init_cpu_offloaded_moments(
+                self,
+                fraction=config.moment_cpu_offload_fraction,
+                moment_dtype=(
+                    torch.bfloat16 if config.moment_dtype == "bfloat16" else None
+                ),
+            )
         if config.moment_dtype == "bfloat16":
             _register_bfloat16_moment_hooks(self)
 
@@ -187,10 +218,15 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
         foreach: bool | None = None
         fused: bool | None = True
         moment_dtype: MomentDType = "parameter"
+        moment_cpu_offload_fraction: float = 0.0
+        """Share of local moment bytes kept in pinned CPU memory, where the fused
+        kernel reads and writes them in place. 0 keeps all moments on the device,
+        1 offloads all. See ``CPU_OFFLOADED_MOMENTS.md``."""
 
         def __post_init__(self) -> None:
-            _validate_moment_dtype(
+            _validate_adam_moments(
                 moment_dtype=self.moment_dtype,
+                moment_cpu_offload_fraction=self.moment_cpu_offload_fraction,
                 fused=self.fused,
             )
 
@@ -199,6 +235,7 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
         config: Config,
         *,
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
+        parallelism_context: ParallelismContext | None = None,
     ) -> None:
         super().__init__(
             params,
@@ -209,12 +246,39 @@ class AdamW(torch.optim.AdamW, BaseOptimizer):
             foreach=config.foreach,
             fused=config.fused,
         )
+        if config.moment_cpu_offload_fraction > 0:
+            init_cpu_offloaded_moments(
+                self,
+                fraction=config.moment_cpu_offload_fraction,
+                moment_dtype=(
+                    torch.bfloat16 if config.moment_dtype == "bfloat16" else None
+                ),
+            )
         if config.moment_dtype == "bfloat16":
             _register_bfloat16_moment_hooks(self)
 
 
 class DistMuon(FlexShardDistMuon, BaseOptimizer):
-    """Configurable TorchTitan wrapper around FlexShard's ``DistMuon``."""
+    """Configurable TorchTitan wrapper around FlexShard's ``DistMuon``.
+
+    Combined DP/TP transports need their own process groups. This wrapper
+    requests them from ``parallelism_context.build_optimizer_meshes``, which
+    creates every slice on every rank, and passes them to FlexShard as
+    ``transport_meshes``; FlexShard picks each bucket's mesh by rank set. The
+    requested axes depend only on the parallelism degrees, so every rank makes
+    the same calls whichever pipeline stage it owns:
+
+    - ``(dp_shard, tp)``, or ``(dp_shard, cp, tp)`` under CP, when TP > 1;
+    - with the CTA cap, also ``(dp_shard,)`` or ``(dp_shard, cp)``, and
+      ``(edp_shard,)`` when EP > 1, so single-axis transports get capped
+      communicators too.
+
+    Note:
+        The CTA cap is disabled by default because it is a workload-dependent
+        memory/performance tradeoff. Each capped communicator adds fixed
+        memory and may reduce throughput; the cap benefits workloads only when
+        the reduction in all-peer connection state outweighs that overhead.
+    """
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseOptimizer.Config):
@@ -224,23 +288,95 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
         weight_decay: float = 0.1
         momentum: float = 0.95
         nesterov: bool = True
-        ns_coefficients: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
+        ns_coefficients: (
+            tuple[float, float, float] | tuple[tuple[float, float, float], ...]
+        ) = (3.4445, -4.7750, 2.0315)
         eps: float = 1e-7
         ns_steps: int = 5
         adjust_lr_fn: Literal[
             "original", "match_rms_adamw", "spectral_unclamped"
         ] | None = None
+        ns_device: Literal["accelerator"] | None = None
+        """Where Newton-Schulz runs. ``None`` keeps the storage device, where each
+        parameter's local shard lives (the host under FSDP2 CPU offload).
+        ``"accelerator"`` copies each matrix to the current accelerator, runs
+        Newton-Schulz there and copies the result back. Momentum, parameters,
+        gradients and the exchange between ranks stay where they are, so this only
+        changes anything when the parameters live on the host."""
+        max_nccl_ctas_for_comms: int = -1  # Cap NCCL CTAs to save memory; <=0 disables.
+        """Limit NCCL CTAs for DistMuon redistribution only; ``<= 0`` disables.
+
+        All-to-all opens connection buffers for every peer and channel. A lower
+        CTA cap reduces this connection state on dedicated transport communicators,
+        including combined DP/TP groups, while FSDP keeps its original
+        communicators. Each capped communicator adds fixed workspace memory, and
+        fewer CTAs may reduce all-to-all bandwidth.
+
+        A positive value requires NCCL. Other backends raise ``ValueError``;
+        fake warns and builds the transport meshes without the cap.
+
+        TODO: Replace this temporary all-to-all connection-memory workaround
+        with lower-memory redistribution, such as a pull-based symmetric-memory
+        implementation.
+        """
 
     def __init__(
         self,
         config: Config,
         *,
         params: Iterable[dict[str, Any]] | Iterable[Tensor],
+        parallelism_context: ParallelismContext | None = None,
     ) -> None:
+        max_ctas = (
+            config.max_nccl_ctas_for_comms
+            if config.max_nccl_ctas_for_comms > 0
+            else None
+        )
+        default_backend = dist.get_backend() if dist.is_initialized() else None
+        if max_ctas is not None and default_backend == "fake":
+            warnings.warn(
+                "Redistribution max_ctas is not modeled by the fake process "
+                "group; building transport meshes without the cap",
+                stacklevel=2,
+            )
+            max_ctas = None
+        transport_meshes: tuple[DeviceMesh, ...] = ()
+        if parallelism_context is None:
+            if max_ctas is not None:
+                raise ValueError(
+                    "max_nccl_ctas_for_comms requires a parallelism_context"
+                )
+        else:
+            dense_shard_axes: tuple[str, ...] = (
+                ("dp_shard", "cp") if parallelism_context.cp > 1 else ("dp_shard",)
+            )
+            axes_list: list[tuple[str, ...]] = []
+            if parallelism_context.tp > 1:
+                axes_list.append((*dense_shard_axes, "tp"))
+            backend = pg_options = None
+            if max_ctas is not None:
+                if default_backend is None or dist.Backend.NCCL not in default_backend:
+                    raise ValueError(
+                        f"max_nccl_ctas_for_comms requires NCCL, got {default_backend!r}"
+                    )
+                axes_list.append(dense_shard_axes)
+                if parallelism_context.ep > 1:
+                    axes_list.append(("edp_shard",))
+                backend = dist.Backend.NCCL
+                pg_options = dist.ProcessGroupNCCL.Options()
+                pg_options.config.max_ctas = max_ctas
+                pg_options.config.split_share = 0  # pyrefly: ignore [missing-attribute]
+            # One mesh per distinct rank set: axes that cover the same ranks
+            # (e.g. dp_shard and edp_shard) share a mesh, since FlexShard
+            # matches transport meshes by ranks.
+            transport_meshes = parallelism_context.build_optimizer_meshes(
+                axes_list, backend=backend, pg_options=pg_options
+            )
         super().__init__(
             cast(Iterable[dict[str, Any]], params),
             compute_sharding_by_fqn=config.compute_sharding_by_fqn,
             bucket_configs=config.bucket_configs,
+            transport_meshes=transport_meshes,
             lr=config.lr,
             weight_decay=config.weight_decay,
             momentum=config.momentum,
@@ -249,6 +385,7 @@ class DistMuon(FlexShardDistMuon, BaseOptimizer):
             eps=config.eps,
             ns_steps=config.ns_steps,
             adjust_lr_fn=config.adjust_lr_fn,
+            ns_device=config.ns_device,
         )
 
 
@@ -270,7 +407,10 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
     Args:
         config (Config): Ordered optimizer configurations.
         model_parts (List[nn.Module]): List of model parts to be optimized.
-        enable_cuda_graph: Prepare every optimizer for CUDA graph capture.
+        parallelism_context: Passed to every optimizer build, for optimizers
+            that create their own communication groups (e.g. ``DistMuon``).
+            Optional for builds without a device mesh.
+        enable_accelerator_graph: Prepare every optimizer for accelerator graph capture.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -309,9 +449,15 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
         optimizer_config: BaseOptimizer.Config,
         implementation: str,
     ) -> BaseOptimizer.Config:
-        if implementation == "fused" or not isinstance(
-            optimizer_config, (Adam.Config, AdamW.Config)
-        ):
+        if not isinstance(optimizer_config, (Adam.Config, AdamW.Config)):
+            return optimizer_config
+        if implementation == "fused":
+            if (
+                isinstance(optimizer_config, AdamW.Config)
+                and optimizer_config.foreach is True
+                and optimizer_config.fused
+            ):
+                return dataclasses.replace(optimizer_config, fused=False)
             return optimizer_config
         if implementation == "foreach":
             replace_kwargs: dict[str, Any] = {"fused": False}
@@ -371,7 +517,8 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
         config: Config,
         *,
         model_parts: list[nn.Module],
-        enable_cuda_graph: bool = False,
+        parallelism_context: ParallelismContext | None = None,
+        enable_accelerator_graph: bool = False,
     ) -> None:
         all_params: list[nn.Parameter] = []
         self.optimizers = []
@@ -389,14 +536,16 @@ class OptimizersContainer(Optimizer, Stateful, Configurable):
                     optimizer_config,
                     claimed,
                 )
-                optimizer = optimizer_config.build(params=[param_group])
-                if enable_cuda_graph:
+                optimizer = optimizer_config.build(
+                    params=[param_group], parallelism_context=parallelism_context
+                )
+                if enable_accelerator_graph:
                     if any(
                         "capturable" not in group for group in optimizer.param_groups
                     ):
                         raise ValueError(
                             f"Optimizer {type(optimizer).__name__} does not support "
-                            "CUDA graph capture."
+                            "accelerator graph capture."
                         )
                     for group in optimizer.param_groups:
                         group["initial_lr"] = group["lr"]
@@ -549,6 +698,8 @@ def _iter_moe_layers(
     model_parts: list[nn.Module],
 ) -> Iterator[tuple[nn.Module, _MoELike]]:
     """Yield ``(transformer_block, moe)`` for every MoE layer in the model."""
+    from torchtitan.models.common.moe import MoE
+
     for model_part in model_parts:
         # MTP decoder blocks live in ``mtp_layers`` after FSDP wrapping;
         # they are only temporarily inserted into ``layers`` while FSDP
@@ -567,6 +718,11 @@ def _iter_moe_layers(
             for transformer_block in layers.children():
                 if getattr(transformer_block, "moe_enabled", False):
                     yield transformer_block, cast(_MoELike, transformer_block.moe)
+                feed_forward = getattr(transformer_block, "feed_forward", None)
+                if isinstance(feed_forward, MoE) and feed_forward is not getattr(
+                    transformer_block, "moe", None
+                ):
+                    yield transformer_block, cast(_MoELike, feed_forward)
 
 
 def register_moe_load_balancing_hook(
@@ -606,7 +762,10 @@ def _moe_routing_metrics_aux_loss(moe: nn.Module) -> Any:
 
 
 def configure_moe_routing_metrics(
-    model_parts: list[nn.Module], enabled: bool
+    model_parts: list[nn.Module],
+    enabled: bool,
+    *,
+    parallelism_context: ParallelismContext | None = None,
 ) -> bool:
     """Enable graph-safe routing metric capture on supported MoE layers."""
     found_supported_layer = False
@@ -619,6 +778,13 @@ def configure_moe_routing_metrics(
                 "MoE routing metrics currently require batch_wise auxiliary loss"
             )
         aux_loss.collect_routing_metrics = enabled
+        if (
+            enabled
+            and parallelism_context is not None
+            and getattr(aux_loss, "_counts_already_global", False)
+            and getattr(aux_loss, "dp_mesh", None) is None
+        ):
+            aux_loss.dp_mesh = parallelism_context.get_optional_mesh("dp")
         found_supported_layer = True
     return enabled and found_supported_layer
 
@@ -703,17 +869,30 @@ def get_moe_load_balancing_metrics(
         if (aux_loss := _moe_routing_metrics_aux_loss(moe)) is not None
         and aux_loss.collect_routing_metrics
     ]
-    local_sums = torch.cat(
-        [local_tokens_per_expert_LE, local_normalized_aux_loss_L.unsqueeze(1)], dim=1
-    )
-    global_sums = _all_reduce_moe_metric_sums(local_sums, aux_loss_modules[0])
-    global_tokens_per_expert_LE = global_sums[:, :-1]
-    dp_degree = (
-        aux_loss_modules[0].dp_mesh.size()
-        if aux_loss_modules[0].dp_mesh is not None
-        else 1
-    )
-    normalized_aux_loss_L = global_sums[:, -1] / dp_degree
+    if getattr(aux_loss_modules[0], "_counts_already_global", False):
+        global_tokens_per_expert_LE = local_tokens_per_expert_LE
+        normalized_aux_loss_L = local_normalized_aux_loss_L.clone()
+        dp_mesh = aux_loss_modules[0].dp_mesh
+        if dp_mesh is not None:
+            with torch.no_grad():
+                torch.distributed.all_reduce(
+                    normalized_aux_loss_L,
+                    group=dp_mesh.get_group(),
+                    op=torch.distributed.ReduceOp.SUM,
+                )
+    else:
+        local_sums = torch.cat(
+            [local_tokens_per_expert_LE, local_normalized_aux_loss_L.unsqueeze(1)],
+            dim=1,
+        )
+        global_sums = _all_reduce_moe_metric_sums(local_sums, aux_loss_modules[0])
+        global_tokens_per_expert_LE = global_sums[:, :-1]
+        dp_degree = (
+            aux_loss_modules[0].dp_mesh.size()
+            if aux_loss_modules[0].dp_mesh is not None
+            else 1
+        )
+        normalized_aux_loss_L = global_sums[:, -1] / dp_degree
 
     mean_counts_L = global_tokens_per_expert_LE.mean(dim=1)
     max_mean_L = global_tokens_per_expert_LE.amax(dim=1) / mean_counts_L

@@ -52,10 +52,10 @@ from torchtitan.distributed.spmd_types import (
     spmd_dense_sp_enabled,
     spmd_mesh_group,
 )
-from torchtitan.models.common.attention import AttentionMasksType
-from torchtitan.models.common.attention import ScaledDotProductInnerAttention
-from torchtitan.models.common.attention import segment_ids_from_positions
-from torchtitan.models.common.cp_attention import CPInnerAttention
+from torchtitan.experiments.tpu.components.attention import AttentionMasksType
+from torchtitan.experiments.tpu.components.attention import ScaledDotProductInnerAttention
+from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
+from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 from torchtitan.models.muse_glimmer.model import Attention
 
 
@@ -178,6 +178,20 @@ class SlidingWindowScaledDotProductInnerAttention(
       segment_ids: torch.Tensor | None = None,
       **kwargs,
   ) -> torch.Tensor:
+    attention_metadata = kwargs.get("attention_metadata")
+    if (
+        attention_masks is not None
+        and hasattr(attention_masks, "segment_ids")
+        and hasattr(attention_masks, "positions")
+    ):
+      if attention_metadata is None:
+        attention_metadata = attention_masks
+      attention_masks = None
+    if attention_metadata is not None:
+      if segment_ids is None:
+        segment_ids = getattr(attention_metadata, "segment_ids", None)
+      if positions is None:
+        positions = getattr(attention_metadata, "positions", None)
     if segment_ids is None and positions is not None:
       segment_ids = segment_ids_from_positions(positions)
     if self.window_size is None and segment_ids is None:

@@ -9,12 +9,17 @@ from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optim.optimizer import default_adamw
 from torchtitan.config.configs import (
+    PrecisionConfig,
     CommConfig,
     TrainingConfig,
 )
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.storage_sharding import FullyShardConfig
 from torchtitan.config.transform import ContextParallelTransform, apply_transforms
-from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
+from torchtitan.distributed.activation_remat import (
+    DefaultActivationRematConfig,
+    FullActivationRematConfig,
+)
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.datasets import (
     TPUGrainDataLoader,
@@ -54,7 +59,7 @@ from torchtitan.experiments.tpu.tpu_job_config import (
     align_model_context_length,
 )
 from torchtitan.components.optim import Optim
-from torchtitan.models.common.attention import BaseAttention
+from torchtitan.models.common.attention import Attention as BaseAttention
 from torchtitan.models.common.moe import MoE
 
 _TPU_MOE_CONVERTERS = [
@@ -218,7 +223,7 @@ def _use_graph_split(
   cfg = TpuGraphTrainer.Config.from_tpu_trainer_config(
       base_cfg, graph_trainer_model_registry
   )
-  cfg.parallelism.fsdp_reshard_after_forward = "always"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "always"
   cfg.compile = TpuGraphTrainerCompileConfig(
       enable=True,
       components=["model"],
@@ -261,7 +266,6 @@ def qwen35_debugmodel() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 256,
-          max_context_length=256,
           steps=10,
       ),
       dataloader=c4_test_dataloader(),
@@ -269,7 +273,7 @@ def qwen35_debugmodel() -> TPUTrainerConfig:
           use_simple_fsdp=True,
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(preserve_rng_state=False),
+      activation_remat=DefaultActivationRematConfig(),
       compile=TpuTrainerCompileConfig(enable=False, backend="tpu"),
       validator=None,
       tpu_config=TPUConfig(enable_amp=False),
@@ -288,7 +292,7 @@ def qwen35_moe_debugmodel() -> TPUTrainerConfig:
 def qwen35_moe_debugmodel_fused_ce() -> TPUTrainerConfig:
   """Debug config for 4-layer hybrid Qwen3.5 MoE with Pallas fused CE loss."""
   cfg = qwen35_moe_debugmodel()
-  cfg.training.max_context_length = 256
+  cfg.model.max_context_length = 256
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 1024
   _enable_pallas_cross_entropy(
       cfg, b_block_size=1024, h_block_size=128, v_block_size=512
@@ -414,8 +418,10 @@ def graph_trainer_qwen35_moe_debugmodel_two_periods() -> TpuGraphTrainer.Config:
   n_value_heads, value_head_dim = 8, 64
   for _, delta_net, _, _ in model.traverse(TpuGatedDeltaNet.Config):
     delta_net.value_head_dim = value_head_dim
-    delta_net.in_proj_a.out_features = n_value_heads
-    delta_net.in_proj_b.out_features = n_value_heads
+    delta_net.n_heads = n_value_heads
+    delta_net.in_proj.out_features = delta_net.n_key_heads * sum(
+        delta_net.in_proj_split_sizes
+    )
     delta_net.norm.dim = value_head_dim
   for _, moe, _, _ in model.traverse(MoE.Config):
     moe.load_balance_coeff = None
@@ -480,7 +486,7 @@ def qwen35_moe_35b(flavor: str = "35B-A3B") -> TPUTrainerConfig:
       # Logging syncs the host on the loss; every 5 steps lets the host
       # dispatch the next step while the current one runs.
       metrics=MetricsProcessor.Config(log_freq=5),
-      model=model_registry(flavor, converters=_TPU_MOE_CONVERTERS),
+      model=model_registry(flavor, seq_len=2048, converters=_TPU_MOE_CONVERTERS),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, implementation="foreach"),
           # A 2-step warmup to the peak LR diverged the randomly initialized
@@ -495,20 +501,19 @@ def qwen35_moe_35b(flavor: str = "35B-A3B") -> TPUTrainerConfig:
               min_lr_factor=0.1,
           ),
       ),
-      training=TrainingConfig(
+precision=PrecisionConfig(reduce_dtype="float32"),
+            training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=16 * 2048,
-          max_context_length=2048,
           steps=10,
-          mixed_precision_reduce="float32",
       ),
       dataloader=TPUGrainDataLoader.Config(dataset="c4"),
       parallelism=ParallelismConfig(
           expert_parallel_degree=1,
-          fsdp_reshard_after_forward="always",
+          storage_sharding=FullyShardConfig(reshard_after_forward="always"),
           use_simple_fsdp=True,
       ),
       comm=CommConfig(train_timeout_seconds=600),
-      activation_checkpoint=FullAC.Config(preserve_rng_state=False),
+      activation_remat=FullActivationRematConfig(),
       compile=TpuTrainerCompileConfig(
           enable=False, backend="tpu", compile_grad_norm=True
       ),
@@ -668,10 +673,10 @@ def qwen35_moe_397b_split_tokamax_ep_benchmark() -> TpuGraphTrainer.Config:
   rematerialization without EP.
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark("397B-A17B")
-  cfg.training.dtype = "bfloat16"
-  cfg.training.mixed_precision_param = "bfloat16"
-  cfg.training.mixed_precision_reduce = "bfloat16"
-  cfg.training.max_context_length = 8192
+  cfg.precision.dtype = "bfloat16"
+  cfg.precision.param_dtype = "bfloat16"
+  cfg.precision.reduce_dtype = "bfloat16"
+  cfg.model.max_context_length = 8192
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 3 * 8192
   align_model_context_length(cfg, shrink_rope=False)
   _enable_pallas_cross_entropy(cfg)
@@ -732,15 +737,21 @@ def _qwen35_cp(
   load_balancer = tpu_cp_load_balancer(strategy)
   config.parallelism.context_parallel_degree = cp_degree
   config.parallelism.context_parallel_load_balancer = load_balancer
+  from torchtitan.experiments.tpu.qwen3_5.cp_gated_delta import CPTpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.qwen3_5.gated_delta import TpuInnerGatedDeltaNet  # pylint: disable=g-import-not-at-top
+
   inner_attention = config.model.first_full_attention_backend
   assert inner_attention is not None
   return apply_transforms(
       config,
       [
           ContextParallelTransform(
-              inner_attention=tpu_cp_inner_attention(
-                  inner_attention._owner, strategy
-              )
+              inner_attention_map={
+                  inner_attention._owner: tpu_cp_inner_attention(
+                      inner_attention._owner, strategy
+                  ),
+                  TpuInnerGatedDeltaNet: CPTpuInnerGatedDeltaNet,
+              }
           ),
           GatedDeltaNetContextParallelTransform(
               load_balancer=load_balancer,
@@ -755,7 +766,8 @@ def _allow_reference_attention(cfg: TPUTrainerConfig) -> None:
   """Lets KV all-gather CP run its plain-PyTorch attention (no Splash)."""
   assert cfg.model is not None
   for _, attn, _, _ in cfg.model.traverse(BaseAttention.Config):
-    attn.inner_attention.allow_reference_attention = True
+    if hasattr(attn.inner_attention, "allow_reference_attention"):
+      attn.inner_attention.allow_reference_attention = True
 
 
 def qwen35_debugmodel_allgather_cp2() -> TPUTrainerConfig:
@@ -803,11 +815,11 @@ def _split_tokamax_benchmark_for_cp(cp: int) -> TpuGraphTrainer.Config:
   data-parallel rank's tokens, so the per-rank budget is scaled by ``cp``),
   where CP pays off; Splash's document-aware block skipping is off, as KV
   all-gather CP cannot use it and at long context it costs more than it saves.
-  Longer contexts set ``--training.max_context_length`` (and, from 64K,
+  Longer contexts set ``--model.max_context_length`` (and, from 64K,
   ``--splash_attention_kernel.no-sa_use_fused_bwd_kernel``).
   """
   cfg = qwen35_moe_35b_split_tokamax_benchmark()
-  cfg.training.max_context_length = 32768
+  cfg.model.max_context_length = 32768
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536 * cp
   cfg.splash_attention_kernel.sa_use_document_aware_block_skipping = False
   return cfg
@@ -850,7 +862,7 @@ def _397b_64k_cp(
   1 and 7.4% at step 40). Use it for benchmarks only, not for training.
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 65536
+  cfg.model.max_context_length = 65536
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 65536
   # Tokamax Splash with all 16 query heads per KV head (32 / 2) stacked into
   # one tile: a 128-row Q block becomes a 2,048-row MXU tile. Tokamax supports
@@ -920,12 +932,12 @@ def qwen35_moe_397b_4k_ep16_benchmark() -> TpuGraphTrainer.Config:
   requires bounded-capacity overflow chunking).
   """
   cfg = qwen35_moe_397b_split_tokamax_ep_benchmark()
-  cfg.training.max_context_length = 4096
+  cfg.model.max_context_length = 4096
   cfg.training.num_tokens_per_microbatch_per_dp_rank = 8192
   align_model_context_length(cfg, shrink_rope=False)
   _configure_397b_tokamax_splash(cfg)
   cfg.parallelism.expert_parallel_degree = 16
-  cfg.parallelism.fsdp_reshard_after_forward = "never"
+  cfg.parallelism.storage_sharding.reshard_after_forward = "never"
   cfg.tpu_config.ep_transport = "ring_of_experts"
   # Dropless (ep_capacity_factor None) with 1,024-token chunks (see above).
   cfg.tpu_config.ep_token_chunks = 8

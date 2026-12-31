@@ -41,8 +41,8 @@ from torchtitan.experiments.tpu.qwen3.model import (
     TpuQwen3Config,
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUConfig
-from torchtitan.models.common.moe import MoE, RoutedExperts
-from torchtitan.models.common.token_dispatcher import AllToAllTokenDispatcher
+from torchtitan.models.common.moe import BatchWiseLoadBalanceLoss, MoE, RoutedExperts
+from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
 from torchtitan.models.qwen3.model import Qwen3Model
 
 # `update_from_config` needs the batch sizes (in samples) when an MoE layer
@@ -62,7 +62,7 @@ def _job_config(ep_degree: int = 1, **tpu_config_kwargs):
   return SimpleNamespace(
       parallelism=ParallelismConfig(expert_parallel_degree=ep_degree),
       tpu_config=TPUConfig(**tpu_config_kwargs),
-      training=TrainingConfig(max_context_length=128),
+      training=TrainingConfig(),
   )
 
 
@@ -120,7 +120,6 @@ def _first_difference(actual: str, expected: str) -> str:
 def _upstream_update(model_config, job_config):
   """`model_config` updated by upstream's `update_from_config` alone (main)."""
   reference = copy.deepcopy(model_config)
-  reference.set_sharding_(job_config.parallelism)
   return reference
 
 
@@ -388,7 +387,9 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
     # The global batch-wise aux loss, which the routing metrics need.
     for _, moe, _, _ in model_config.traverse(MoE.Config):
       self.assertIsNone(moe.load_balance_coeff)
-      self.assertEqual(moe.router.aux_loss.type, "batch_wise")
+      self.assertIsInstance(
+          moe.router.aux_loss, BatchWiseLoadBalanceLoss.Config
+      )
     apply_tpu_graph_trainer_model_transforms(config)
 
   def test_enable_alone_runs_ep_with_the_dispatchers_transport(self):
@@ -427,7 +428,7 @@ class Qwen3EpRecipesTest(parameterized.TestCase):
     self.assertEqual(parallelism.data_parallel_shard_degree, dp_shard)
     self.assertTrue(parallelism.use_simple_fsdp)
     self.assertTrue(parallelism.enable_tpu_topo_mesh)
-    self.assertEqual(parallelism.fsdp_reshard_after_forward, "always")
+    self.assertEqual(parallelism.storage_sharding.reshard_after_forward, "always")
 
     tpu_config = config.tpu_config
     self.assertEqual(tpu_config.ep_transport, "auto")

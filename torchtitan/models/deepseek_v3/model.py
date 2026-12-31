@@ -4,179 +4,28 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import math
-from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import cast
 
 import spmd_types as spmd
 import torch
-from torch import nn
+import torch_remat as remat
 
-from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.parallelism_context import MeshAxisName
-from torchtitan.distributed.spmd_types import spmd_dense_sp_enabled, spmd_mesh_group
+from torchtitan.distributed.local_compile import LocalCompileConfig
+from torchtitan.models.base.module import ModuleList
 from torchtitan.models.common.attention import (
-    AttentionMasksType,
-    BaseAttention,
-    FlexInnerAttention,
+    AttentionMetadataMap,
+    FlexAttentionMetadata,
+    VarlenAttentionMetadata,
 )
 from torchtitan.models.common.decoder import TransformerBlock
-from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.nn_modules import RMSNorm
-from torchtitan.models.common.rope import RoPE
-from torchtitan.models.deepseek_v3.mtp import MTPDecoder
-from torchtitan.models.utils import (
-    get_nparams_and_active_nparams,
-    quadratic_attention_flops_per_token,
-)
-from torchtitan.protocols.module import Module
+from torchtitan.models.common.moe import MoE
+from torchtitan.models.common.mtp import MTPDecoder
+from torchtitan.models.common.norm import residual_sum_and_norm
 
+from .attention import DeepSeekMLAAttention
+from .mtp import DeepSeekV3MTPBlock
 from .state_dict_adapter import DeepSeekV3StateDictAdapter
-
-
-class Attention(BaseAttention):
-    """
-    Multi-head latent attention (MLA) module.
-
-    This is DeepSeek V3-specific and NOT shared with other models.
-    """
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(BaseAttention.Config):
-        n_heads: int
-        dim: int
-        wq: Linear.Config | None = None
-        wq_a: Linear.Config | None = None
-        wq_b: Linear.Config | None = None
-        wkv_a: Linear.Config
-        wkv_b: Linear.Config
-        wo: Linear.Config
-        q_lora_rank: int = 0
-        kv_lora_rank: int = 512
-        q_norm: RMSNorm.Config
-        kv_norm: RMSNorm.Config
-        qk_nope_head_dim: int = 128
-        qk_rope_head_dim: int = 64
-        v_head_dim: int = 128
-        rope: RoPE.Config
-        inner_attention: Module.Config = field(
-            default_factory=FlexInnerAttention.Config
-        )
-        mscale: float = 1.0
-
-    def __init__(self, config: Config):
-        super().__init__()
-        self.dim = config.dim
-        self.n_heads = config.n_heads
-        self.q_lora_rank = config.q_lora_rank
-        self.kv_lora_rank = config.kv_lora_rank
-        self.qk_nope_head_dim = config.qk_nope_head_dim
-        self.qk_rope_head_dim = config.qk_rope_head_dim
-        self.qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-        self.v_head_dim = config.v_head_dim
-
-        if self.q_lora_rank == 0:
-            assert config.wq is not None, "wq is required when q_lora_rank == 0"
-            self.wq = config.wq.build()
-        else:
-            assert (
-                config.wq_a is not None and config.wq_b is not None
-            ), "wq_a and wq_b are required when q_lora_rank > 0"
-            self.wq_a = config.wq_a.build()
-            self.q_norm = config.q_norm.build()
-            self.wq_b = config.wq_b.build()
-
-        # TODO(fegin): revisit
-        # https://github.com/pytorch/torchtitan/pull/2785#discussion_r3034078575
-        self.wkv_a = config.wkv_a.build()
-        self.kv_norm = config.kv_norm.build()
-        self.wkv_b = config.wkv_b.build()
-        self.wo = config.wo.build()
-        self.softmax_scale = self.qk_head_dim**-0.5
-
-        if config.rope.scaling == "yarn" and config.rope.rope_factor > 1.0:
-            mscale = 0.1 * config.mscale * math.log(config.rope.rope_factor) + 1.0
-            self.softmax_scale = self.softmax_scale * mscale * mscale
-
-        self.inner_attention = config.inner_attention.build()
-        self.rope = config.rope.build()
-
-    def _gather_tp_input(self, x: torch.Tensor) -> torch.Tensor:
-        """Gather the shared MLA input before its projection branches."""
-        tp_group = spmd_mesh_group(MeshAxisName.TP)
-        if tp_group is None:
-            return x
-        return spmd.redistribute(
-            x,
-            tp_group,
-            src=spmd.S(0) if spmd_dense_sp_enabled() else spmd.I,
-            dst=spmd.R,
-            backward_options={"op_dtype": x.dtype},
-        )
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        attention_masks: AttentionMasksType,
-        positions: torch.Tensor | None = None,
-        segment_ids: torch.Tensor | None = None,
-    ):
-        x = self._gather_tp_input(x)
-
-        num_tokens = x.shape[0]
-
-        # Query projection
-        if self.q_lora_rank == 0:
-            q = self.wq(x)
-        else:
-            q = self.wq_a(x)
-            q = self.wq_b(self.q_norm(q))
-
-        # TODO(pianpwk): same QKV:S(1) unflatten case handled by even sharding
-        with spmd.local():
-            q = q.view(num_tokens, -1, self.qk_head_dim)
-            if spmd.is_type_checking():
-                spmd.assert_type(
-                    q,
-                    spmd.V,
-                    spmd.PartitionSpec(("dp", "cp"), "tp", None),
-                )
-
-        q_nope, q_pe = torch.split(
-            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
-        )
-
-        # Key-value projection
-        kv = self.wkv_a(x)
-        kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-
-        q_pe, k_pe = self.rope(q_pe, k_pe.unsqueeze(1), positions)
-        q = torch.cat([q_nope, q_pe], dim=-1)
-
-        kv = self.wkv_b(self.kv_norm(kv))
-
-        with (
-            spmd.local()
-        ):  # QKV even shard unflatten, but the expand is truly local SPMD
-            kv = kv.view(num_tokens, -1, self.qk_nope_head_dim + self.v_head_dim)
-            k_nope, v = torch.split(
-                kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1
-            )
-            k = torch.cat([k_nope, k_pe.expand(-1, k_nope.size(1), -1)], dim=-1)
-            if spmd.is_type_checking() and not torch.compiler.is_compiling():
-                for t in [k, v]:
-                    spmd.assert_type(
-                        t,
-                        spmd.V,
-                        spmd.PartitionSpec(("dp", "cp"), "tp", None),
-                    )
-
-        output = self.inner_attention(
-            q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
-            positions=positions, segment_ids=segment_ids,
-        ).contiguous()
-        output = output.view(num_tokens, -1)
-        return self.wo(output)
 
 
 class DeepSeekV3TransformerBlock(TransformerBlock):
@@ -186,7 +35,7 @@ class DeepSeekV3TransformerBlock(TransformerBlock):
 
     @dataclass(kw_only=True, slots=True)
     class Config(TransformerBlock.Config):
-        pass
+        attention: DeepSeekMLAAttention.Config  # pyrefly: ignore [bad-override]
 
     def __init__(self, config: Config):
         super().__init__()
@@ -194,66 +43,34 @@ class DeepSeekV3TransformerBlock(TransformerBlock):
         self.attention_norm = config.attention_norm.build()
         self.ffn_norm = config.ffn_norm.build()
 
-        self.moe_enabled = config.moe is not None
-        if self.moe_enabled:
-            assert config.moe is not None
-            self.moe = config.moe.build()
-        else:
-            assert config.feed_forward is not None
-            self.feed_forward = config.feed_forward.build()
+        self.feed_forward = config.feed_forward.build()
 
     def forward(
         self,
         x: torch.Tensor,
-        attention_masks: AttentionMasksType | None,
+        attention_metadata: FlexAttentionMetadata | VarlenAttentionMetadata | None,
         positions: torch.Tensor | None = None,
-        segment_ids: torch.Tensor | None = None,
         *,
         padding_mask: torch.Tensor | None = None,
+        aux_loss_denominator: torch.Tensor | None = None,
     ):
-        x = x + self.attention(
-            self.attention_norm(x), attention_masks, positions, segment_ids
-        )
-        if self.moe_enabled:
-            x = x + self.moe(self.ffn_norm(x), padding_mask_T=padding_mask)
-        else:
-            x = x + self.feed_forward(self.ffn_norm(x))
-        return x
-
-
-def get_deepseek_v3_nparams_and_flops(
-    model_config: MTPDecoder.Config,
-    model: nn.Module,
-    seq_len: int,
-    *,
-    modules_excluded_from_active_params: Iterable[nn.Module | None] = (),
-) -> tuple[int, int]:
-    """Estimate DeepSeek-style decoder FLOPs from the final model config."""
-    nparams, active_nparams = get_nparams_and_active_nparams(
-        model,
-        modules_excluded_from_active_params=modules_excluded_from_active_params,
-    )
-
-    attention_op_flops = 0
-    for layers in (model_config.layers, model_config.mtp_layers):
-        for layer in layers:
-            attention = layer.attention
-            attention_op_flops += quadratic_attention_flops_per_token(
-                num_heads=attention.n_heads,
-                qk_head_dim=(attention.qk_nope_head_dim + attention.qk_rope_head_dim),
-                v_head_dim=attention.v_head_dim,
-                seq_len=seq_len,
+        attn_out = self.attention(self.attention_norm(x), attention_metadata, positions)
+        # The residual add reads the attention output with bare ops.
+        remat.recompute_needs_tensor(attn_out)
+        x, ffn_input = residual_sum_and_norm(x, attn_out, self.ffn_norm)
+        if isinstance(self.feed_forward, MoE):
+            ffn_out = self.feed_forward(
+                ffn_input,
+                padding_mask_T=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
             )
-
-    # The base parameter term counts one lm_head use. MTP applies that same
-    # output projection once more for every prediction depth.
-    lm_head = getattr(model, "lm_head", None)
-    if isinstance(lm_head, nn.Module):
-        active_nparams += len(model_config.mtp_layers) * sum(
-            param.numel() for param in lm_head.parameters()
-        )
-
-    return nparams, 6 * active_nparams + attention_op_flops
+        else:
+            ffn_out = self.feed_forward(ffn_input)
+        # Trailing add, always saved: it saves nothing for backward, so replay skips
+        # it and its inputs need no persisting, matching checkpoint early stop.
+        return remat.region(
+            torch.add, self.remat_region_name("ffn_residual"), recompute=False
+        )(x, ffn_out)
 
 
 class DeepSeekV3Model(MTPDecoder):
@@ -263,27 +80,163 @@ class DeepSeekV3Model(MTPDecoder):
     DeepSeek-V3 Transformer model with attention and feed-forward layers.
     """
 
+    mtp_layers: ModuleList[DeepSeekV3MTPBlock]  # pyrefly: ignore [bad-override]
+
     @dataclass(kw_only=True, slots=True)
     class Config(MTPDecoder.Config):
         dim: int = 2048
         vocab_size: int = 102400
-
-        def get_nparams_and_flops(
-            self, model: nn.Module, seq_len: int
-        ) -> tuple[int, int]:
-            return get_deepseek_v3_nparams_and_flops(self, model, seq_len)
-
-        def set_sharding_(self, parallelism: ParallelismConfig) -> None:
-            from .sharding import set_deepseek_v3_sharding_config
-
-            set_deepseek_v3_sharding_config(
-                self,
-                enable_sp=parallelism.enable_sequence_parallel,
-                enable_ep=parallelism.expert_parallel_degree > 1,
+        # pyrefly: ignore [bad-override]
+        layers: list[DeepSeekV3TransformerBlock.Config]
+        # pyrefly: ignore [bad-override]
+        mtp_layers: list[DeepSeekV3MTPBlock.Config] = field(default_factory=list)
+        local_compile: LocalCompileConfig = field(
+            default_factory=lambda: LocalCompileConfig(
+                regions=[
+                    "loss",
+                    "fused_binary_activation",
+                    "fp32_to_bf16_split",
+                    "moe_aux_loss",
+                    "rope",
+                    "mla_qk",
+                    "mla_kv",
+                    "residual_sum_and_norm",
+                ]
             )
+        )
 
     def __init__(self, config: Config):
         super().__init__(config)
+
+    def _forward_layers(
+        self,
+        tokens: torch.Tensor,
+        positions: torch.Tensor | None,
+        attention_metadata: AttentionMetadataMap | None,
+        *,
+        padding_mask: torch.Tensor | None,
+        aux_loss_denominators: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Embed ``tokens`` and run the main decoder layers.
+
+        Returns the hidden state before the final norm. On a later PP stage,
+        ``tokens`` is already the previous stage's hidden state.
+        """
+        h = self.tok_embeddings(tokens) if self.tok_embeddings is not None else tokens
+        with spmd.no_typecheck():
+            main_aux_loss_denominator = (
+                None if aux_loss_denominators is None else aux_loss_denominators[0]
+            )
+        for layer in self.layers.values():
+            layer_attention_metadata = (
+                None
+                if attention_metadata is None
+                else attention_metadata.get(type(layer.attention.inner_attention))
+            )
+            h = layer(
+                h,
+                layer_attention_metadata,
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=main_aux_loss_denominator,
+            )
+        return h
+
+    def forward(
+        self,
+        tokens: torch.Tensor | tuple[torch.Tensor, ...],
+        positions: torch.Tensor | None = None,
+        attention_metadata: AttentionMetadataMap | None = None,
+        mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ):
+        if not self.mtp_layers:
+            h = self._forward_layers(
+                cast(torch.Tensor, tokens),
+                positions,
+                attention_metadata,
+                padding_mask=padding_mask,
+                aux_loss_denominators=aux_loss_denominators,
+            )
+            h = self._pre_lm_head_norm_and_gather(h)
+            if self._skip_lm_head or self.lm_head is None:
+                return h
+            return self.lm_head(h)
+        if self.tok_embeddings is None:
+            raise ValueError("MTP decoder forward requires token embeddings.")
+        if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
+            raise ValueError(
+                "MTP decoder requires one main token tensor and one prepared "
+                "token tensor per MTP layer."
+            )
+        if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(
+            self.mtp_layers
+        ):
+            raise ValueError("MTP decoder requires one validity mask per MTP layer.")
+        if (
+            aux_loss_denominators is not None
+            and aux_loss_denominators.numel() != len(self.mtp_layers) + 1
+        ):
+            raise ValueError("Expected one aux-loss denominator per MTP objective.")
+
+        main_tokens, *mtp_input_tokens = tokens
+
+        # MTP consumes the last decoder-layer output, before the final norm.
+        h = self._forward_layers(
+            main_tokens,
+            positions,
+            attention_metadata,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
+        )
+
+        prev_depth_hidden = h
+
+        mtp_outputs = []
+        for depth, (layer, depth_tokens, mtp_input_valid_mask) in enumerate(
+            zip(
+                self.mtp_layers,
+                mtp_input_tokens,
+                mtp_input_valid_masks,
+                strict=True,
+            ),
+            1,
+        ):
+            mtp_input_embed = self.tok_embeddings(depth_tokens)
+            layer_attention_metadata = (
+                None
+                if attention_metadata is None
+                else attention_metadata.get(type(layer.attention.inner_attention))
+            )
+            with spmd.no_typecheck():
+                aux_loss_denominator = (
+                    None
+                    if aux_loss_denominators is None
+                    else aux_loss_denominators[depth]
+                )
+            prev_depth_hidden, mtp_output = layer(
+                mtp_input_embed,
+                prev_depth_hidden,
+                mtp_input_valid_mask,
+                layer_attention_metadata,
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
+            )
+            mtp_outputs.append(mtp_output)
+
+        h = self._pre_lm_head_norm_and_gather(h)
+        outputs = (h, *mtp_outputs)
+        if self._skip_lm_head or self.lm_head is None:
+            predictions = outputs
+        else:
+            # One lm_head call for all outputs: FSDP reshards the norm/lm_head
+            # unit after the backward of its first call, so one call per output
+            # would all-gather it again in backward.
+            predictions = self.lm_head(torch.cat(outputs)).split(outputs[0].shape[0])
+        return predictions
 
     @classmethod
     def _register_optimizer_hooks(

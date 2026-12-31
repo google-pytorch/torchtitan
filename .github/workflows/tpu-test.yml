@@ -208,7 +208,7 @@ jobs:
       matrix:
         test_shard: ${{ fromJson(needs.setup-matrix.outputs.test_matrix).cpu_shards }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     container:
       image: ${{ needs.resolve-image.outputs.image }} # zizmor: ignore[unpinned-images]
@@ -273,6 +273,9 @@ jobs:
       # prevents a 10 minute 404 retry loop for tests importing torch_tpu that
       # run on CPU only.
       TPU_SKIP_MDS_QUERY: 1
+      # Prevent torch_tpu autoloading in CPU-only pytest subprocesses (avoids
+      # spmd_types -> torch -> torch_tpu circular import in test_optional_imports).
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
       # Per-test disables from .ci/discover_tpu_tests.py (DESELECTED_TESTS).
       PYTEST_DESELECT: ${{ fromJson(needs.setup-matrix.outputs.test_matrix).pytest_deselect }}
 

@@ -58,12 +58,28 @@ from torchtitan.experiments.tpu.graph_trainer.tpu_memory_policy import (
 logger = logging.getLogger(__name__)
 
 
+# Upstream moved ``layer.moe`` to ``layer.feed_forward``; keep ``.moe.`` for
+# models such as Gemma4 while matching only MoE submodules under
+# ``.feed_forward.`` so dense FFN weights (e.g. ``.feed_forward.w13``) stay
+# excluded.
+_MOE_FQN_INFIXES = (
+    ".moe.",
+    ".feed_forward.routed_experts.",
+    ".feed_forward.shared_experts.",
+    ".feed_forward.router.",
+)
+
+
+def _is_moe_fqn(fqn: str) -> bool:
+    return any(infix in fqn for infix in _MOE_FQN_INFIXES)
+
+
 def _is_gathered_expert_weight(node: torch.fx.Node) -> bool:
     """A gathered expert weight: TorchTPU's dim-d all-gather, or a funcol wait."""
     fqn = _get_module_fqn(node) + "."
     if (
         node.op != "call_function"
-        or ".moe." not in fqn
+        or not _is_moe_fqn(fqn)
         or ".token_dispatcher." in fqn
     ):
         return False
@@ -266,7 +282,7 @@ def _is_large_weight_all_gather(
     fqn = _get_module_fqn(node) + "."
     if ".token_dispatcher." in fqn:
         return False
-    if ".moe." in fqn:
+    if _is_moe_fqn(fqn):
         return True
     # FP8 weights (1 byte/elem) hold the same parameter count at half the bytes
     # of BF16 (2 bytes/elem): compare 1-byte FP8 at its BF16-equivalent size so

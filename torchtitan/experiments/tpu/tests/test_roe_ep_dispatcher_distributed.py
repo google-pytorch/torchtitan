@@ -53,7 +53,7 @@ from torchtitan.experiments.tpu.testing.roe_reference import (
     RoEReferenceDispatchMetadata,
 )
 from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.token_dispatcher import (
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
 )
@@ -144,9 +144,8 @@ def _run_ep_roe_parity(device, rank, world_size, mode, fuse_score_bwd):
     holder = _RankHolder(rank, device)
     dispatcher.bind_ep_rank_holder(holder)
 
-    local_counts = torch.bincount(local_expert_ids.reshape(-1), minlength=num_experts)
     routed_input, num_global_tokens_e, metadata = dispatcher.dispatch(
-        local_x, local_scores, local_expert_ids, local_counts
+        local_x, local_scores, local_expert_ids, F.one_hot(local_expert_ids, num_experts).sum(dim=-2)
     )
     assert isinstance(metadata, RoEReferenceDispatchMetadata)
 
@@ -188,7 +187,7 @@ def _run_ep_roe_parity(device, rank, world_size, mode, fuse_score_bwd):
         fuse_route_score_backward=fuse_score_bwd,
     ).build()
     ref_routed, _, ref_metadata = ref_dispatcher.dispatch(
-        ref_x, ref_scores, global_expert_ids, global_counts
+        ref_x, ref_scores, global_expert_ids, F.one_hot(global_expert_ids, num_experts).sum(dim=-2)
     )
     ref_combined = ref_dispatcher.combine(ref_routed * 2.0, ref_metadata, ref_x)
     global_grad_out = torch.zeros_like(ref_combined)
@@ -492,7 +491,6 @@ def _run_roe_3d_vs_2d_tokens(
     s = rank * tokens_per_rank
     e = s + tokens_per_rank
     local_ids = global_ids[s:e]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
     torch.manual_seed(300 + rank)
     local_grad = torch.randn(tokens_per_rank, dim, device=device)
 
@@ -535,7 +533,7 @@ def _run_roe_3d_vs_2d_tokens(
             ),
         ):
             routed, _, metadata = dispatcher.dispatch(
-                x, scores, local_ids, local_counts
+                x, scores, local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2)
             )
             assert isinstance(metadata, TpuRoEDispatchMetadata)
             tokens_3d = auto_3d if roe_3d_tokens is None else roe_3d_tokens
@@ -593,7 +591,7 @@ def _run_roe_3d_vs_2d_tokens(
         ref_x,
         ref_scores,
         global_ids,
-        torch.bincount(global_ids.reshape(-1), minlength=num_experts),
+        F.one_hot(global_ids, num_experts).sum(dim=-2),
     )
     ref_out = ref_disp.combine(ref_routed * 1.5, ref_meta, ref_x)
     global_grad = torch.zeros_like(ref_out)
@@ -630,7 +628,6 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
     s = rank * tokens_per_rank
     e = s + tokens_per_rank
     local_ids = global_ids[s:e]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
     torch.manual_seed(500 + rank)
     local_grad = torch.randn(tokens_per_rank, dim, device=device).to(torch.bfloat16)
 
@@ -663,7 +660,7 @@ def _run_roe_quantized_token_ag(device, rank, world_size, roe_3d_tokens):
             mock.patch.object(td, "_ep_all_gather_impl", recording_all_gather),
         ):
             routed, _, metadata = dispatcher.dispatch(
-                x, scores, local_ids, local_counts
+                x, scores, local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2)
             )
             # Only the dispatch's all-gathers: combine's backward all-gathers
             # the BF16 output gradient.
@@ -789,7 +786,6 @@ def _run_auto_ep_transport(device, rank, world_size, top_k, expect_roe):
     local_x = global_x[s:e].detach().clone().requires_grad_()
     local_scores = global_scores[s:e].detach().clone().requires_grad_()
     local_ids = global_ids[s:e]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
 
     dispatcher = ReferenceRoETokenDispatcher.Config(
         num_experts=num_experts, top_k=top_k, ep_transport="auto"
@@ -801,7 +797,7 @@ def _run_auto_ep_transport(device, rank, world_size, top_k, expect_roe):
     dispatcher.bind_ep_rank_holder(holder)
 
     routed, _, metadata = dispatcher.dispatch(
-        local_x, local_scores, local_ids, local_counts
+        local_x, local_scores, local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2)
     )
     expected_cls = (
         RoEReferenceDispatchMetadata if expect_roe else TpuRaggedDispatchMetadata
@@ -815,12 +811,11 @@ def _run_auto_ep_transport(device, rank, world_size, top_k, expect_roe):
 
     ref_x = global_x.detach().clone().requires_grad_()
     ref_scores = global_scores.detach().clone().requires_grad_()
-    ref_counts = torch.bincount(global_ids.reshape(-1), minlength=num_experts)
     ref_disp = TpuAllToAllTokenDispatcher.Config(
         num_experts=num_experts, top_k=top_k
     ).build()
     ref_routed, _, ref_meta = ref_disp.dispatch(
-        ref_x, ref_scores, global_ids, ref_counts
+        ref_x, ref_scores, global_ids, F.one_hot(global_ids, num_experts).sum(dim=-2)
     )
     ref_out = ref_disp.combine(ref_routed * 1.5, ref_meta, ref_x)
     global_grad = torch.zeros_like(ref_out)
@@ -869,7 +864,6 @@ def _run_ep_scale_before_down_proj(device, rank, world_size, ep_transport):
     local_x = global_x[s:e].clone().requires_grad_()
     local_scores = global_scores[s:e].clone().requires_grad_()
     local_ids = global_ids[s:e]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
 
     routed = TpuRoutedExperts.Config(
         inner_experts=GroupedExperts.Config(
@@ -894,7 +888,7 @@ def _run_ep_scale_before_down_proj(device, rank, world_size, ep_transport):
     )
     routed.token_dispatcher.bind_ep_rank_holder(routed)
 
-    out = routed(local_x, local_scores, local_ids, local_counts)
+    out = routed(local_x, local_scores, local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2))
     torch.manual_seed(300 + rank)
     local_grad = torch.randn_like(out)
     out.backward(local_grad)
@@ -913,8 +907,7 @@ def _run_ep_scale_before_down_proj(device, rank, world_size, ep_transport):
     )
     ref_x = global_x.clone().requires_grad_()
     ref_scores = global_scores.clone().requires_grad_()
-    ref_counts = torch.bincount(global_ids.reshape(-1), minlength=num_experts)
-    ref_out = ref_routed(ref_x, ref_scores, global_ids, ref_counts)
+    ref_out = ref_routed(ref_x, ref_scores, global_ids, F.one_hot(global_ids, num_experts).sum(dim=-2))
     global_grad = torch.zeros_like(ref_out)
     global_grad[s:e] = local_grad
     dist.all_reduce(global_grad)
@@ -1010,7 +1003,7 @@ class TokenDispatcherTest(parameterized.TestCase):
                 torch.randn(2, 128),
                 torch.randn(2, 2),
                 torch.zeros(2, 2, dtype=torch.long),
-                torch.tensor([4, 0, 0, 0]),
+                torch.tensor([[2, 0, 0, 0], [2, 0, 0, 0]]),
             )
         with mock.patch.object(
             dispatcher,
@@ -1026,7 +1019,7 @@ class TokenDispatcherTest(parameterized.TestCase):
                     torch.randn(2, 96),
                     torch.randn(2, 2),
                     torch.zeros(2, 2, dtype=torch.long),
-                    torch.tensor([4, 0, 0, 0]),
+                    torch.tensor([[2, 0, 0, 0], [2, 0, 0, 0]]),
                 )
 
     @parameterized.parameters(
@@ -1068,7 +1061,7 @@ class TokenDispatcherTest(parameterized.TestCase):
                 torch.randn(2, 4),
                 torch.randn(2, 2),
                 torch.zeros(2, 2, dtype=torch.long),
-                torch.tensor([4, 0, 0, 0]),
+                torch.tensor([[2, 0, 0, 0], [2, 0, 0, 0]]),
             )
 
     def test_roe_tracing_off_tpu_raises_instead_of_repeating_shards(self):
@@ -1106,7 +1099,7 @@ class TokenDispatcherTest(parameterized.TestCase):
                 torch.randn(2, 4),
                 torch.randn(2, 2),
                 torch.zeros(2, 2, dtype=torch.long),
-                torch.tensor([4, 0, 0, 0]),
+                torch.tensor([[2, 0, 0, 0], [2, 0, 0, 0]]),
             )
 
     @parameterized.parameters(
@@ -1452,7 +1445,6 @@ def _run_ep_capacity_no_overflow(
     local_x = global_x[s:e].clone().requires_grad_()
     local_scores = global_scores[s:e].clone().requires_grad_()
     local_ids = global_ids[s:e]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
 
     routed = TpuRoutedExperts.Config(
         inner_experts=GroupedExperts.Config(
@@ -1485,13 +1477,13 @@ def _run_ep_capacity_no_overflow(
     assert configure_ep_drop_stats([routed], enabled=True)
 
     disp_in, _, disp_meta = routed.token_dispatcher.dispatch(
-        local_x.detach(), local_scores.detach(), local_ids, local_counts
+        local_x.detach(), local_scores.detach(), local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2)
     )
     assert disp_in.shape == (expected_cap, dim)
     assert disp_meta.dropped_count is not None
     assert int(disp_meta.dropped_count.item()) == 0
 
-    out = routed(local_x, local_scores, local_ids, local_counts)
+    out = routed(local_x, local_scores, local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2))
     assert routed.token_dispatcher.last_dropped_count is not None
     assert int(routed.token_dispatcher.last_dropped_count.item()) == 0
     (stats,) = collect_ep_drop_stat_tensors([routed])
@@ -1517,8 +1509,7 @@ def _run_ep_capacity_no_overflow(
     )
     ref_x = global_x.clone().requires_grad_()
     ref_scores = global_scores.clone().requires_grad_()
-    ref_counts = torch.bincount(global_ids.reshape(-1), minlength=num_experts)
-    ref_out = ref_routed(ref_x, ref_scores, global_ids, ref_counts)
+    ref_out = ref_routed(ref_x, ref_scores, global_ids, F.one_hot(global_ids, num_experts).sum(dim=-2))
     global_grad = torch.zeros_like(ref_out)
     global_grad[s:e] = local_grad
     dist.all_reduce(global_grad)
@@ -1582,7 +1573,6 @@ def _run_ep_capacity_forced_overflow(device, rank, world_size, scale_before_w2):
     s = rank * tokens_per_rank
     e = s + tokens_per_rank
     local_ids = global_ids[s:e]
-    local_counts = torch.bincount(local_ids.reshape(-1), minlength=num_experts)
 
     ep_mesh = init_device_mesh(device.type, (world_size,), mesh_dim_names=("ep",))
     torch.manual_seed(700 + rank)
@@ -1621,7 +1611,7 @@ def _run_ep_capacity_forced_overflow(device, rank, world_size, scale_before_w2):
         assert configure_ep_drop_stats([routed], enabled=True)
 
         disp_in, counts_e, meta = routed.token_dispatcher.dispatch(
-            x_in.detach(), sc_in.detach(), local_ids, local_counts
+            x_in.detach(), sc_in.detach(), local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2)
         )
         assert disp_in.shape == (expected_cap, dim)
         assert meta.valid_count is not None
@@ -1635,7 +1625,7 @@ def _run_ep_capacity_forced_overflow(device, rank, world_size, scale_before_w2):
             assert int(meta.valid_count.item()) == 0
             assert int(meta.dropped_count.item()) == 0
 
-        out = routed(x_in, sc_in, local_ids, local_counts)
+        out = routed(x_in, sc_in, local_ids, F.one_hot(local_ids, num_experts).sum(dim=-2))
         assert routed.token_dispatcher.last_dropped_count is not None
         assert int(routed.token_dispatcher.last_dropped_count.item()) == (
             26 if rank == 0 else 0

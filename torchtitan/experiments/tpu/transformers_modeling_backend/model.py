@@ -150,12 +150,19 @@ class TPUHFTransformerModel(HFTransformerModel):
       # lane keeps applying ``--hf_model`` at trainer time, so load it here
       # with the training context and determinism the base used to read.
       del kwargs
+      wanted_attn = self._titan_injected_model_args.get(
+          "attn_implementation"
+      ) or getattr(self, "_attn_implementation", None)
       HFTransformerModel.Config.load_hf_config(
           self,
           hf_model_id=hf_model_id,
-          max_context_length=config.training.max_context_length,
+          max_context_length=config.model.max_context_length,
           deterministic=config.debug.deterministic,
       )
+      if wanted_attn is not None:
+        self._titan_injected_model_args["attn_implementation"] = wanted_attn
+        self.attn_implementation = wanted_attn
+        self._attn_implementation = wanted_attn
       if hasattr(config.loss, "global_vocab_size"):
         config.loss.global_vocab_size = self.vocab_size
       self._complete_from_hf_config(hf_model_id)
@@ -292,14 +299,9 @@ class TPUHFTransformerModel(HFTransformerModel):
 
       from transformers import AutoConfig
 
-      from torchtitan.experiments.transformers_modeling_backend.model import (
-          _REMOTE_CONFIG_DENYLIST,
-      )
-
-      raw, _ = PretrainedConfig.get_config_dict(hf_model_id)
       top_config = AutoConfig.from_pretrained(
           hf_model_id,
-          trust_remote_code=raw.get("model_type", "") not in _REMOTE_CONFIG_DENYLIST,
+          trust_remote_code=False,
       )
       hf_config = getattr(top_config, "text_config", None) or top_config  # the base builds the text tower
       # model_type is a class attribute on HF configs, so the base's vars()
@@ -418,10 +420,13 @@ class TPUHFTransformerModel(HFTransformerModel):
       self,
       *,
       parallelism_context,
-      training,
+      training=None,
+      precision=None,
       parallelism,
-      compile_config,
-      ac_config,
+      compile_config=None,
+      local_compile=None,
+      ac_config=None,
+      activation_remat=None,
       dump_folder: str,
       skip_dp: bool = False,
       tpu_compile_mode: str = "layer",
@@ -432,9 +437,10 @@ class TPUHFTransformerModel(HFTransformerModel):
         self,
         parallelism_context=parallelism_context,
         training=training,
+        precision=precision,
         parallelism=parallelism,
-        compile_config=compile_config,
-        ac_config=ac_config,
+        compile_config=local_compile if local_compile is not None else compile_config,
+        ac_config=activation_remat if activation_remat is not None else ac_config,
         dump_folder=dump_folder,
         tpu_compile_mode=tpu_compile_mode,
         skip_dp=skip_dp,
@@ -546,7 +552,9 @@ class TPUHFTransformerModel(HFTransformerModel):
     the T5 family raise ValueError for the same reason. Attention that is
     slower is not attention that is wrong.
     """
-    wanted = getattr(config, "_attn_implementation", None)
+    wanted = getattr(config, "_attn_implementation", None) or getattr(
+        config, "attn_implementation", None
+    )
     if wanted == "splash_tpu" and wanted not in AttentionInterface._global_mapping:
       # Not an architecture limit -- the adapter was never imported in this
       # process. Falling back here would train on sdpa under a config that
@@ -689,7 +697,7 @@ class TPUHFTransformerModel(HFTransformerModel):
 
   # ---- masks and forward --------------------------------------------------
 
-  def get_attention_masks(self, positions: torch.Tensor):
+  def get_attention_metadata(self, positions: torch.Tensor):
     # A flex BlockMask is only consumable by the flex attention path, and
     # flex has no TPU lowering -- building one here is what puts an
     # untranslatable gather/concatenate into the graph. This lane runs sdpa
@@ -697,7 +705,7 @@ class TPUHFTransformerModel(HFTransformerModel):
     # produce a BlockMask when flex is actually the implementation.
     if getattr(self.model.config, "_attn_implementation", "") != _FLEX_IMPLEMENTATION:
       return None
-    return super().get_attention_masks(positions)
+    return super().get_attention_metadata(positions)
 
   def _check_position_capacity(self, seq_len: int) -> None:
     """Refuse a sequence the learned position table cannot address.
@@ -1035,6 +1043,55 @@ def substitute_tpu_experts(model: nn.Module) -> None:
         "Substituted the TPU grouped experts and token dispatcher in %d MoE layer(s)%s.",
         n, " (use_pallas_grouped_mm)" if use_pallas else "",
     )
+
+
+def patch_native_moe_builder(model: nn.Module):
+  """Context manager converting Phase-2 ``moe_replacement._build_moe_config`` outputs for TPU.
+
+  Upstream Phase 1 now stores ``layer._native_moe_params`` and builds the
+  sharded ``MoE.Config`` inside ``parallelize_hf_transformers`` via
+  ``moe_replacement._build_moe_config`` once EP/TP are known.
+  """
+  import contextlib  # pylint: disable=g-import-not-at-top
+  from torchtitan.tools import utils  # pylint: disable=g-import-not-at-top
+
+  if utils.device_type != "tpu":
+    return contextlib.nullcontext()
+
+  from torchtitan.experiments.tpu.components.grouped_experts import TpuGroupedExpertsConverter  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.tpu.components.token_dispatcher import TpuTokenDispatcherConverter  # pylint: disable=g-import-not-at-top
+  from torchtitan.experiments.transformers_modeling_backend import moe_replacement  # pylint: disable=g-import-not-at-top
+
+  converter = TpuGroupedExpertsConverter(TpuGroupedExpertsConverter.Config())
+  dispatcher = TpuTokenDispatcherConverter(TpuTokenDispatcherConverter.Config())
+  use_pallas = bool(getattr(model, "_use_pallas_grouped_mm", False))
+  orig_build = moe_replacement._build_moe_config  # pylint: disable=protected-access
+  count = 0
+
+  def _tpu_build_moe_config(moe_params, *, enable_sp: bool, enable_ep: bool):
+    nonlocal count
+    cfg = orig_build(moe_params, enable_sp=enable_sp, enable_ep=enable_ep)
+    cfg = dispatcher.convert(converter.convert(cfg))
+    if use_pallas:
+      _use_pallas_grouped_mm(cfg)
+    count += 1
+    return cfg
+
+  @contextlib.contextmanager
+  def _ctx():
+    moe_replacement._build_moe_config = _tpu_build_moe_config  # pylint: disable=protected-access
+    try:
+      yield
+    finally:
+      moe_replacement._build_moe_config = orig_build  # pylint: disable=protected-access
+      if count:
+        logger.info(
+            "Substituted the TPU grouped experts and token dispatcher in %d MoE layer(s)%s.",
+            count,
+            " (use_pallas_grouped_mm)" if use_pallas else "",
+        )
+
+  return _ctx()
 
 
 def _use_pallas_grouped_mm(moe_config) -> None:

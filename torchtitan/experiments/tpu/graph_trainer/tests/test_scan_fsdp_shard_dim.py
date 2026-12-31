@@ -997,6 +997,7 @@ class TestReplicate1DParams(unittest.TestCase):
                     mp_policy=types.SimpleNamespace(
                         param_dtype=torch.bfloat16,
                         reduce_dtype=torch.float32,
+                        param_dtype_override_fn=None,
                     ),
                 )
                 x = x_base.detach().clone().requires_grad_(True)

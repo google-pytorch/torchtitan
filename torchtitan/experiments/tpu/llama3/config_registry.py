@@ -6,12 +6,16 @@
 
 from torchtitan.components.checkpointer.dcp import CheckpointManager
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.observability.metrics import MetricsProcessor
+from torchtitan.observability.metrics import MetricsProcessor, TensorBoardLogger
 from torchtitan.components.optim.lr_scheduler import LRSchedulersContainer
 from torchtitan.components.optim.optimizer import default_adamw
-from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.configs import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import (
+    DefaultActivationRematConfig,
+    FullActivationRematConfig,
+)
 from torchtitan.experiments.tpu import tpu_flags
 from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.tpu_job_config import (
@@ -29,8 +33,8 @@ from torchtitan.components.data.loader import GrainDataLoader
 from torchtitan.components.data.packing import FirstFitPackingConfig
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
 from torchtitan.experiments.tpu.components.datasets import c4_test_dataloader
+from torchtitan.components.data.text_datasets import ChatProcessor
 from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_document_sdpa
-from torchtitan.hf_datasets.text_datasets import ChatProcessor
 from torchtitan.experiments.graph_trainer.llama3.model import (
     GraphTrainerLlama3Model,
 )
@@ -40,7 +44,7 @@ from torchtitan.experiments.tpu.graph_trainer.config import (
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import (
     TpuGraphTrainer,
 )
-from torchtitan.models.llama3 import build_model_config as model_registry
+from torchtitan.experiments.tpu.llama3 import model_registry
 from torchtitan.components.optim import Optim
 
 
@@ -116,7 +120,7 @@ def llama3_debugmodel() -> TPUTrainerConfig:
       hf_assets_path="./tests/assets/tokenizer",
       # No Splash patch: the SDPA itself must mask the packed documents.
       model=use_packed_document_sdpa(
-          model_registry("debugmodel", attn_backend="sdpa")
+          model_registry("debugmodel", attn_backend="sdpa", seq_len=2048)
       ),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4),
@@ -129,7 +133,6 @@ def llama3_debugmodel() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=8 * 2048,
-          max_context_length=2048,
           steps=10,
       ),
       dataloader=c4_test_dataloader(),
@@ -138,7 +141,7 @@ def llama3_debugmodel() -> TPUTrainerConfig:
           pipeline_parallel_schedule="Interleaved1F1B"
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(),
+      activation_remat=DefaultActivationRematConfig(),
       validator=None,
   )
   config.override.imports.append(_REAL_ROPE_OVERRIDE)
@@ -179,7 +182,9 @@ def llama3_1b() -> TPUTrainerConfig:
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
       # No Splash patch: the SDPA itself must mask the packed documents.
-      model=use_packed_document_sdpa(model_registry("1B", attn_backend="sdpa")),
+      model=use_packed_document_sdpa(
+          model_registry("1B", attn_backend="sdpa", seq_len=128)
+      ),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-4),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -191,7 +196,6 @@ def llama3_1b() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=4 * 128,
-          max_context_length=128,
           steps=3,
       ),
       dataloader=c4_test_dataloader(),
@@ -200,7 +204,7 @@ def llama3_1b() -> TPUTrainerConfig:
           pipeline_parallel_schedule="Interleaved1F1B"
       ),
       checkpointer=None,
-      activation_checkpoint=SelectiveAC.Config(),
+      activation_remat=DefaultActivationRematConfig(),
       validator=None,
   )
   config.override.imports.append(_REAL_ROPE_OVERRIDE)
@@ -212,7 +216,7 @@ def llama3_8b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./assets/hf/Llama-3.1-8B",
-      model=model_registry("8B", attn_backend="sdpa"),
+      model=model_registry("8B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=3e-4, eps=1e-8),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -223,7 +227,6 @@ def llama3_8b() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=1 * 8192,
-          max_context_length=8192,
           steps=1000,
       ),
       dataloader=c4_test_dataloader(),
@@ -233,7 +236,7 @@ def llama3_8b() -> TPUTrainerConfig:
           enable_tpu_topo_mesh=True,
       ),
       checkpointer=None,
-      activation_checkpoint=FullAC.Config(),
+      activation_remat=FullActivationRematConfig(),
       validator=None,
       tpu_config=TPUConfig(
           eager_mode="DEFER_AND_FUSE",
@@ -268,7 +271,7 @@ def llama3_70b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model=model_registry("70B", attn_backend="sdpa"),
+      model=model_registry("70B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=1.5e-4),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -279,7 +282,6 @@ def llama3_70b() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=1 * 8192,
-          max_context_length=8192,
           steps=1000,
       ),
       dataloader=c4_test_dataloader(),
@@ -289,7 +291,7 @@ def llama3_70b() -> TPUTrainerConfig:
           enable_tpu_topo_mesh=True,
       ),
       checkpointer=None,
-      activation_checkpoint=FullAC.Config(),
+      activation_remat=FullActivationRematConfig(),
       validator=None,
       tpu_config=TPUConfig(
           eager_mode="DEFER_AND_FUSE",
@@ -324,7 +326,7 @@ def llama3_405b() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./tests/assets/tokenizer",
-      model=model_registry("405B", attn_backend="sdpa"),
+      model=model_registry("405B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=8e-5),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -335,7 +337,6 @@ def llama3_405b() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=1 * 8192,
-          max_context_length=8192,
           steps=1000,
       ),
       dataloader=c4_test_dataloader(),
@@ -345,7 +346,7 @@ def llama3_405b() -> TPUTrainerConfig:
           enable_tpu_topo_mesh=True,
       ),
       checkpointer=None,
-      activation_checkpoint=FullAC.Config(),
+      activation_remat=FullActivationRematConfig(),
       validator=None,
       tpu_config=TPUConfig(
           eager_mode="DEFER_AND_FUSE",
@@ -391,7 +392,7 @@ def sft_llama3_8b_metamath() -> TPUTrainerConfig:
   config = TPUTrainerConfig(
       loss=CrossEntropyLoss.Config(),
       hf_assets_path="./assets/hf/Llama-3.1-8B",
-      model=model_registry("8B", attn_backend="sdpa"),
+      model=model_registry("8B", attn_backend="sdpa", seq_len=8192),
       optim=Optim.Config(
           optimizer=default_adamw(lr=2e-5),
           lr_scheduler=LRSchedulersContainer.Config(
@@ -403,7 +404,6 @@ def sft_llama3_8b_metamath() -> TPUTrainerConfig:
       ),
       training=TrainingConfig(
           num_tokens_per_microbatch_per_dp_rank=2 * 8192,
-          max_context_length=8192,
           steps=500,
       ),
       dataloader=GrainDataLoader.Config(
@@ -420,7 +420,7 @@ def sft_llama3_8b_metamath() -> TPUTrainerConfig:
       ),
       metrics=MetricsProcessor.Config(
           log_freq=5,
-          enable_tensorboard=True,
+          loggers=[TensorBoardLogger.Config()],
           save_tb_folder="tb_logs/sft_llama3_8b_metamath",
       ),
       parallelism=ParallelismConfig(
@@ -435,7 +435,7 @@ def sft_llama3_8b_metamath() -> TPUTrainerConfig:
           initial_load_in_hf=True,
           initial_load_model_only=True
                  ),
-      activation_checkpoint=FullAC.Config(),
+      activation_remat=FullActivationRematConfig(),
       tpu_config=TPUConfig(
           eager_mode="DEFER_AND_FUSE",
       ),

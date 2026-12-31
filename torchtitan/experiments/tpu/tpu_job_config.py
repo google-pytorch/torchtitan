@@ -387,36 +387,32 @@ class LossKernelConfig:
 
 def _FluxModelConfigTypes() -> tuple[type, ...]:  # pylint: disable=invalid-name
   """Flux sizes its context from the image size (``_apply_flux_img_size``)."""
-  from torchtitan.models.flux.model.model import FluxModel  # pylint: disable=g-import-not-at-top
+  from torchtitan.models.flux.model import FluxModel  # pylint: disable=g-import-not-at-top
 
   return (FluxModel.Config,)
 
 
 def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
-  """Sizes the model config to ``training.max_context_length``.
+  """Resizes every RoPE cache on ``config.model`` to ``model.max_context_length``.
 
-  Upstream #4908 requires ``model.max_context_length`` to equal
-  ``training.max_context_length`` (its recipes pass ``seq_len`` when building
-  the flavor). The TPU recipes build upstream flavors at the flavor's full
-  context and pick the training length in ``training`` -- including from the
-  command line (``--training.max_context_length=32`` in the tests) -- so
-  align the model here and (when ``shrink_rope=True``) resize every RoPE cache
-  to it — shrinking saves HBM (a cache built for the flavor's full context ran
-  llama3-70b on tpu7x-2x2x4 out of program HBM), and growing covers recipes
-  that train longer than the flavor's RoPE cache (#358).
+  Upstream #5779 removed ``training.max_context_length`` in favor of
+  ``model.max_context_length``. When ``shrink_rope=True``, resize every RoPE
+  cache to that length — shrinking saves HBM (so flavors built with a larger
+  RoPE cache don't OOM HBM), and growing covers recipes that train longer than
+  the flavor's RoPE cache (#358).
 
   ``BaseTPUTrainerConfig.__post_init__`` passes ``shrink_rope=False`` so
-  derived recipes that raise ``training.max_context_length`` after constructing
-  a base config (e.g. ``_qwen3_1_7b_32k`` building from ``qwen3_1_7b``) do not
-  get their RoPE caches permanently clamped to the base recipe's length before
+  derived recipes that raise ``max_context_length`` after constructing a base
+  config (e.g. ``_qwen3_1_7b_32k`` building from ``qwen3_1_7b``) do not get
+  their RoPE caches permanently clamped to the base recipe's length before
   trainer startup.
   """
   model_config = config.model
-  max_context_length = config.training.max_context_length
-  if model_config is None or max_context_length <= 0:
+  if model_config is None:
     return
-  if getattr(model_config, "max_context_length", None) is not None:
-    model_config.max_context_length = max_context_length
+  max_context_length = getattr(model_config, "max_context_length", None) or 0
+  if max_context_length <= 0:
+    return
   if not shrink_rope:
     return
   from torchtitan.models.common.rope import RoPE  # pylint: disable=g-import-not-at-top
@@ -441,8 +437,10 @@ def align_model_context_length(config, *, shrink_rope: bool = True) -> None:
 # kernel, LoRA, per-model toggles). The truly lane-specific runtime knobs
 # (``tpu_config`` for torch_tpu, ``jax_config`` for jax, ``torchax_config`` for
 # torchax) live on the subclasses below.
-@dataclasses.dataclass(kw_only=True, slots=True)
-class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
+@dataclasses.dataclass(kw_only=True)
+class BaseTPUTrainerFields:
+  """Non-slotted mixin holding TPU-specific trainer config fields."""
+
   xla_flags: tpu_flags.FlagMap = dataclasses.field(
       default_factory=tpu_flags.FlagMap
   )
@@ -474,34 +472,52 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
       default_factory=LossKernelConfig
   )
 
-  def __post_init__(self):
+  def _prepare_tpu_config(self) -> None:
+    """Runs TPU pre-validation before ``Trainer.Config.__post_init__``."""
     # Upstream d771abb0 validates CUDA-graph capturability in
     # `Trainer.Config.__post_init__`, and rejects any MoE token dispatcher it
     # does not recognize -- which is all of the TPU ones. There is no CUDA
     # graph to capture in this lane, so opt out before the check runs. Must
-    # come before `super()`, which is what calls `_validate_cuda_graphs`.
-    self.training.disable_cuda_graphs = True
+    # come before `Trainer.Config.__post_init__`, which validates graphs.
+    self.training.disable_accelerator_graphs = True
     if not isinstance(self.model, _FluxModelConfigTypes()):
       align_model_context_length(self, shrink_rope=False)
+    if self.model is not None:
+      from torchtitan.experiments.tpu.components.expert_parallel import (  # pylint: disable=g-import-not-at-top
+          sync_routed_experts_ep_sharding,
+      )
+
+      sync_routed_experts_ep_sharding(
+          self.model, enable_ep=self.parallelism.expert_parallel_degree > 1
+      )
+      if (
+          getattr(self.parallelism, "use_simple_fsdp", False)
+          or getattr(getattr(self, "tpu", None), "use_simple_fsdp", False)
+          or getattr(getattr(self, "compile", None), "enable", False)
+      ):
+        from torchtitan.experiments.graph_trainer.common_utils import (  # pylint: disable=g-import-not-at-top
+            disable_inplace_wgrad_accum,
+        )
+
+        disable_inplace_wgrad_accum(self.model)
     if (
         self.model is not None
         and self.parallelism.context_parallel_degree > 1
     ):
       # CP recipes apply core ContextParallelTransform with a TPU CP inner
       # attention; core validates the CP backend, this adds the TPU rules.
-      # Runs before ``super()`` so the strategy-specific sequence-length error
-      # surfaces instead of upstream's generic ring-CP (``2 * cp``) token check.
+      # Runs before ``Trainer.Config.__post_init__`` so the strategy-specific
+      # sequence-length error surfaces instead of upstream's generic ring-CP
+      # (``2 * cp``) token check.
       validate_tpu_context_parallel(
           self.model,
           self.parallelism,
           training=self.training,
           splash_attention_kernel=self.splash_attention_kernel,
       )
-    # NOTE: explicit ``super(...)`` (rather than zero-arg ``super()``) is
-    # required because ``@dataclass(slots=True)`` replaces the class object
-    # after decoration, leaving the ``__class__`` cell that zero-arg
-    # ``super()`` relies on pointing at a stale class. See bpo-46404.
-    super(BaseTPUTrainerConfig, self).__post_init__()
+
+  def _finalize_tpu_config(self) -> None:
+    """Runs TPU post-validation after ``Trainer.Config.__post_init__``."""
     # ``loss.global_vocab_size`` (spmd_types loss-parallel CE needs the full
     # vocab) is filled from the final model config by the trainers right before
     # ``Trainer.__init__`` (``components.loss.set_global_vocab_size``), not
@@ -532,6 +548,19 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
     # torchtitan.distributed.utils.init_distributed
     # that is crashing when running on TAP.
     self.comm.trace_buf_size = 0
+
+
+@dataclasses.dataclass(kw_only=True, slots=True)
+class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config, BaseTPUTrainerFields):
+
+  def __post_init__(self):
+    self._prepare_tpu_config()
+    # NOTE: explicit ``super(...)`` (rather than zero-arg ``super()``) is
+    # required because ``@dataclass(slots=True)`` replaces the class object
+    # after decoration, leaving the ``__class__`` cell that zero-arg
+    # ``super()`` relies on pointing at a stale class. See bpo-46404.
+    super(BaseTPUTrainerConfig, self).__post_init__()
+    self._finalize_tpu_config()
 
   @classmethod
   def derive_from(cls, src, **overrides):
@@ -585,11 +614,16 @@ class BaseTPUTrainerConfig(torchtitan.trainer.Trainer.Config):
     )
 
 
-@dataclasses.dataclass(kw_only=True, slots=True)
-class TPUTrainerConfig(BaseTPUTrainerConfig):
-  compile: TpuTrainerCompileConfig = dataclasses.field(
-      default_factory=TpuTrainerCompileConfig
-  )
+@dataclasses.dataclass(kw_only=True)
+class TPUTrainerFields(BaseTPUTrainerFields):
+  """Non-slotted mixin holding TorchTPU-specific trainer config fields.
+
+  Shared by ``TPUTrainerConfig`` and ``TpuGraphTrainer.Config`` so each
+  inherits from a single slotted ``Trainer.Config`` subclass (avoiding Python's
+  ``multiple bases have instance lay-out conflict`` when both ``GraphTrainer``
+  and ``TPUTrainerConfig`` define ``__slots__``).
+  """
+
   tpu_config: TPUConfig = dataclasses.field(default_factory=TPUConfig)
   # Goodput recording/monitoring; only the graph trainer is instrumented.
   goodput: goodput_config.GoodputConfig = dataclasses.field(
@@ -599,17 +633,8 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
       default_factory=mtc_config.MTCConfig
   )
 
-  def __post_init__(self):
-    super(TPUTrainerConfig, self).__post_init__()
-    if self.compile is None:
-      # Upstream ``Trainer.Config.compile`` is optional; the TPU lane always
-      # carries its concrete policy (``enable`` defaults to False).
-      self.compile = TpuTrainerCompileConfig()
-    elif type(self.compile) is LocalCompileConfig:
-      # ``derive_from`` may receive an upstream Trainer.Config whose compile
-      # is a plain ``LocalCompileConfig``. Restore the TPU-specific type
-      # (keeping ``regions=[]``: upstream inductor regions have no TPU lowering).
-      self.compile = TpuTrainerCompileConfig()
+  def _validate_tpu_fields(self) -> None:
+    """Validates TorchTPU-specific fields after base config post-init."""
     if self.compile.compile_grad_norm:
       # PP needs an additional reduction across stages, which each own only a
       # subset of the parameters. EP mixes dense and expert gradients on
@@ -631,3 +656,23 @@ class TPUTrainerConfig(BaseTPUTrainerConfig):
     if not self.dump_folder:
       self.dump_folder = "/tmp/outputs"
     self.mtc.validate(self.checkpointer, parallelism_config=self.parallelism)
+
+
+@dataclasses.dataclass(kw_only=True, slots=True)
+class TPUTrainerConfig(BaseTPUTrainerConfig, TPUTrainerFields):
+  compile: TpuTrainerCompileConfig = dataclasses.field(
+      default_factory=TpuTrainerCompileConfig
+  )
+
+  def __post_init__(self):
+    super(TPUTrainerConfig, self).__post_init__()
+    if self.compile is None:
+      # Upstream ``Trainer.Config.compile`` is optional; the TPU lane always
+      # carries its concrete policy (``enable`` defaults to False).
+      self.compile = TpuTrainerCompileConfig()
+    elif type(self.compile) is LocalCompileConfig:
+      # ``derive_from`` may receive an upstream Trainer.Config whose compile
+      # is a plain ``LocalCompileConfig``. Restore the TPU-specific type
+      # (keeping ``regions=[]``: upstream inductor regions have no TPU lowering).
+      self.compile = TpuTrainerCompileConfig()
+    self._validate_tpu_fields()

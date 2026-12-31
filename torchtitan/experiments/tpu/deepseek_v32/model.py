@@ -36,13 +36,13 @@ from torchtitan.experiments.tpu.deepseek_v3.mla_attention import (
 from torchtitan.experiments.tpu.distributed.cp_attention import (
     register_tpu_cp_validator,
 )
-from torchtitan.models.common.attention import segment_ids_from_positions
+from torchtitan.experiments.tpu.components.attention import segment_ids_from_positions
 from torchtitan.models.common.aux_loss import AuxLoss, _AuxLossInjection
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.nn_modules import LayerNorm
 from torchtitan.models.common.rope import RoPE
-from torchtitan.models.deepseek_v3.model import Attention
-from torchtitan.protocols.module import Module
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
+from torchtitan.models.base.module import Module
 
 # DeepSeek-V3.2's indexer sizes: MaxText configs/models/deepseek3.2-671b.yml:57-59
 # (indexer_n_heads, indexer_head_dim, indexer_topk).
@@ -108,7 +108,7 @@ class Indexer(Module):
     k_norm: LayerNorm.Config
     weights_proj: Linear.Config
     """Hidden state -> one weight per indexer head; ``with_indexer`` makes it
-    an FP32 ``CastLinear``."""
+    an FP32 ``HiMidLoLinear``."""
     rope: RoPE.Config
     """Non-interleaved (rotate-half) RoPE over the first ``rope.dim`` dims,
     unlike MLA's interleaved RoPE on its last dims (attention_mla.py:236-259)."""
@@ -335,6 +335,20 @@ class IndexerLoss(AuxLoss):
     ``--compile.use-scan-layers``, as ``MoELoadBalanceAuxLoss`` does
     (models/common/moe.py)."""
 
+  _step_denominator: torch.Tensor | None = None
+
+  @classmethod
+  def set_step_denominator(cls, value: torch.Tensor | None) -> None:
+    """Sets the per-step valid-token denominator for ``IndexerLoss``.
+
+    Upstream 4cb2415d6 removed ``AuxLoss._step_denominator`` in favor of
+    explicit ``aux_loss_denominators`` forwarded through ``Decoder.forward``
+    to ``MoE``, but ``DeepSeekV3`` ``TransformerBlock`` does not forward
+    ``aux_loss_denominator`` to ``self.attention`` yet. Kept local to
+    ``IndexerLoss`` until DeepSeek-V3.2 threads it explicitly.
+    """
+    cls._step_denominator = value
+
   def __init__(self, config: Config):
     super().__init__(config)
     self.sparse = config.sparse
@@ -352,20 +366,27 @@ class IndexerLoss(AuxLoss):
       del self.instance_acc
       self.instance_acc = torch.zeros((), dtype=torch.float32)
 
-  def inject(self, raw_sum: torch.Tensor, *, carrier: torch.Tensor) -> torch.Tensor:
+  def inject(
+      self,
+      raw_sum: torch.Tensor,
+      *,
+      carrier: torch.Tensor,
+      denominator: torch.Tensor | None = None,
+  ) -> torch.Tensor:
     """``AuxLoss.inject``; with ``log_metric=False`` only the gradient.
 
     With no metric to accumulate there is no forward side effect, so this
     skips ``AuxLoss.inject``'s retained remat region.
     """
-    if self.log_metric:
-      return super().inject(raw_sum, carrier=carrier)
-    denominator = AuxLoss._step_denominator
     if denominator is None:
-      raise ValueError(
-          "AuxLoss.set_step_denominator() must be called with the "
-          "step's global valid-token count before the first forward."
-      )
+      denominator = IndexerLoss._step_denominator
+      if denominator is None:
+        raise ValueError(
+            "IndexerLoss.set_step_denominator() must be called with the "
+            "step's global valid-token count before the first forward."
+        )
+    if self.log_metric:
+      return super().inject(raw_sum, carrier=carrier, denominator=denominator)
     # Same scaling as AuxLoss._accumulate_and_inject, so both settings give
     # the same gradient.
     with spmd.no_typecheck():
@@ -540,7 +561,8 @@ class DeepSeekV32Attention(Attention):
             x, q_latent, q, k, v, positions, segment_ids
         )
       else:
-        output = self.inner_attention(
+        inner = getattr(self.inner_attention, "inner_attention", self.inner_attention)
+        output = inner(
             q, k, v, attention_masks=attention_masks, scale=self.softmax_scale,
             positions=positions, segment_ids=segment_ids,
         )
@@ -576,7 +598,8 @@ class DeepSeekV32Attention(Attention):
     kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
     q_pe, k_pe = self.rope(q_pe, k_pe.unsqueeze(1), positions)
     q = torch.cat([q_nope, q_pe], dim=-1)
-    kv = self.wkv_b(self.kv_norm(kv))
+    wkv_b = getattr(self, "wkv_b", None) or self.inner_attention.wkv_b
+    kv = wkv_b(self.kv_norm(kv))
     with spmd.local():
       kv = kv.view(num_tokens, -1, self.qk_nope_head_dim + self.v_head_dim)
       k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)

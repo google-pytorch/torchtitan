@@ -38,7 +38,7 @@ from torchtitan.experiments.tpu.distributed.cp_attention import (
     validate_tpu_context_parallel,
 )
 from torchtitan.models.common.aux_loss import AuxLoss, _zero_aux_losses
-from torchtitan.models.deepseek_v3.model import Attention
+from torchtitan.models.deepseek_v3.attention import DeepSeekMLAAttention as Attention
 
 
 def _build(config):
@@ -218,7 +218,10 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     self.assertEqual(top1.topk_mask(score, allowed)[0, 0].nonzero().item(), 7)
 
     # The head weights come out of the BF16 model in FP32.
-    indexer = self.attention.indexer.to(torch.bfloat16)
+    indexer = self.attention.indexer
+    with torch.no_grad():
+      for p in indexer.parameters():
+        p.data = p.data.to(torch.bfloat16)
     seq_len = 4
     x = torch.randn(seq_len, self.attention_config.dim, dtype=torch.bfloat16)
     q_latent = torch.randn(
@@ -296,15 +299,18 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     # Kernels like use_tokamax_splash_attention_patch bind a new forward on the
     # inner_attention instance without changing its class; do not bypass them.
     called = []
-    orig_forward = self.attention.inner_attention.forward
+    inner = getattr(
+        self.attention.inner_attention,
+        "inner_attention",
+        self.attention.inner_attention,
+    )
+    orig_forward = inner.forward
 
     def patched_forward(module, q, k, v, **kwargs):
       called.append((kwargs.get("positions"), kwargs.get("segment_ids")))
       return orig_forward(q, k, v, **kwargs)
 
-    self.attention.inner_attention.forward = types.MethodType(
-        patched_forward, self.attention.inner_attention
-    )
+    inner.forward = types.MethodType(patched_forward, inner)
     seq_len = self.topk
     x = torch.randn(seq_len, self.attention.dim)
     positions = torch.arange(seq_len, dtype=torch.int32)
@@ -372,15 +378,18 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     # Instance-patched forward wrapped by annotate_module_fqns is not bypassed.
     patched = _build(self.attention_config)
     called = []
-    orig_forward = patched.inner_attention.forward
+    inner = getattr(
+        patched.inner_attention,
+        "inner_attention",
+        patched.inner_attention,
+    )
+    orig_forward = inner.forward
 
     def patched_forward(module, q, k, v, **kwargs):
       called.append(kwargs.get("positions"))
       return orig_forward(q, k, v, **kwargs)
 
-    patched.inner_attention.forward = types.MethodType(
-        patched_forward, patched.inner_attention
-    )
+    inner.forward = types.MethodType(patched_forward, inner)
     annotate_module_fqns(patched)
     with torch.no_grad():
       patched(x, None, positions=positions)
@@ -507,9 +516,9 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
 
   def test_indexer_loss_trains_only_the_indexer(self):
     seq_len = 3 * self.topk
-    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    IndexerLoss.set_step_denominator(torch.tensor(float(seq_len)))
     # Class state: later tests must not inherit this step's denominator.
-    self.addCleanup(AuxLoss.set_step_denominator, None)
+    self.addCleanup(IndexerLoss.set_step_denominator, None)
     x = torch.randn(seq_len, self.attention.dim)
     for sparse in (False, True):
       with_loss = self._with_loss(sparse)
@@ -521,7 +530,8 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
       # Same gradient into the layer input and MLA weights; the indexer gets one.
       torch.testing.assert_close(x_with.grad, x_without.grad)
       torch.testing.assert_close(
-          with_loss.wkv_b.weight.grad, self.attention.wkv_b.weight.grad
+          with_loss.inner_attention.wkv_b.weight.grad,
+          self.attention.inner_attention.wkv_b.weight.grad,
       )
       for name, param in with_loss.indexer.named_parameters():
         self.assertGreater(param.grad.abs().sum().item(), 0.0, f"{sparse=} {name}")
@@ -530,8 +540,8 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
     # log_metric=False keeps no buffer (so scan accepts it) and no metric
     # group, and still trains the indexer exactly as the logged loss does.
     seq_len = 3 * self.topk
-    AuxLoss.set_step_denominator(torch.tensor(float(seq_len)))
-    self.addCleanup(AuxLoss.set_step_denominator, None)
+    IndexerLoss.set_step_denominator(torch.tensor(float(seq_len)))
+    self.addCleanup(IndexerLoss.set_step_denominator, None)
     x = torch.randn(seq_len, self.attention.dim)
     groups_before = dict(AuxLoss._group_counts)
     unlogged = self._with_loss(sparse=True, log_metric=False)
@@ -552,7 +562,7 @@ class DeepSeekV32IndexerTest(absltest.TestCase):
   def test_eval_skips_the_indexer_loss(self):
     # Validation and forward-only traces run in eval mode with no step
     # denominator set; the loss must neither raise nor add to the metric.
-    self.assertIsNone(AuxLoss._step_denominator)
+    self.assertIsNone(IndexerLoss._step_denominator)
     attention = self._with_loss(sparse=True).eval()
     attention(torch.randn(3 * self.topk, attention.dim), None)
     self.assertEqual(attention.indexer_loss.instance_acc.item(), 0.0)

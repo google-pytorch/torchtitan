@@ -23,8 +23,8 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     scale_route_weights,
     stable_grouped_reduce,
 )
-from torchtitan.models.common.moe import GroupedExperts
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.experiments.tpu.components.grouped_experts import GroupedExperts
+from torchtitan.models.common.moe.token_dispatcher import (
     AllToAllDispatchMetadata,
     AllToAllTokenDispatcher,
     LocalDispatchMetadata,
@@ -217,15 +217,14 @@ def test_local_combine_matches_standard_dispatcher():
     ).build()
     x = torch.randn(5, 4, dtype=torch.bfloat16, generator=generator)
     expert_ids = torch.randint(0, 3, (5, 2), generator=generator)
-    counts = torch.bincount(expert_ids.reshape(-1), minlength=3)
 
     actual_scores = torch.randn(5, 2, generator=generator, requires_grad=True)
     reference_scores = actual_scores.detach().requires_grad_()
     _, _, actual_metadata = actual_dispatcher.dispatch(
-        x, actual_scores, expert_ids, counts
+        x, actual_scores, expert_ids, torch.nn.functional.one_hot(expert_ids, 3).sum(dim=-2)
     )
     _, _, reference_metadata = reference_dispatcher.dispatch(
-        x, reference_scores, expert_ids, counts
+        x, reference_scores, expert_ids, torch.nn.functional.one_hot(expert_ids, 3).sum(dim=-2)
     )
 
     actual_routed = torch.randn(
@@ -289,11 +288,8 @@ def test_scale_route_weights_zero_scores_mask_nan_rows():
 
 
 def _local_dispatch_combine(dispatcher, x, scores, expert_ids):
-    counts = torch.bincount(
-        expert_ids.reshape(-1), minlength=dispatcher.num_experts + 2
-    )[: dispatcher.num_experts]
     routed_input, _, metadata = dispatcher.dispatch(
-        x, scores, expert_ids, counts
+        x, scores, expert_ids, None
     )
     # Stand-in for the experts: any differentiable row-wise function.
     routed_output = (routed_input.float().sin() * 2).to(routed_input.dtype)
@@ -447,7 +443,7 @@ def test_dispatch_options_override_sets_config():
         TPU_MOE_ROUTER_VPU_GATHER_BWD_OVERRIDE,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     @dataclasses.dataclass(kw_only=True, slots=True)
@@ -538,7 +534,7 @@ def test_use_expert_parallel_sets_router_vpu_gather():
         TpuTokenChoiceTopKRouter,
     )
     from torchtitan.models.common.activation import Sigmoid
-    from torchtitan.models.common.linear import RouterGateLinear
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear as RouterGateLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     @dataclasses.dataclass(kw_only=True, slots=True)
@@ -592,7 +588,7 @@ def test_local_dispatch_padding_mask_sentinel(reuse_inverse):
     ]
 
     routed_input, _, metadata = dispatcher.dispatch(
-        x, scores, expert_ids, counts
+        x, scores, expert_ids, None
     )
     num_real = int(counts.sum())
     assert num_real == int(is_real.sum()) * top_k
@@ -735,7 +731,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
         make_router_config,
     )
     from torchtitan.models.common.moe import GroupedExperts, RoutedExperts
-    from torchtitan.models.common.token_dispatcher import (
+    from torchtitan.models.common.moe.token_dispatcher import (
         AllToAllTokenDispatcher,
     )
 
@@ -756,6 +752,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
                 num_experts=16, top_k=10, ep_transport="auto"
             ),
         ),
+        enable_sp=False,
     )
     x = torch.randn(4, 128)
     padding_mask_T = torch.tensor([False, False, True, True])
@@ -851,6 +848,7 @@ def test_moe_forward_padding_mask_checks_accepts_padding_sentinel():
                 num_experts=16, top_k=10
             ),
         ),
+        enable_sp=False,
     )
     plain_config.skip_padding_tokens = True
     plain_moe = plain_config.build()
@@ -1032,7 +1030,9 @@ def test_scale_before_down_proj_matches_scaling_the_output():
   x = torch.randn(5, dim, generator=generator, requires_grad=True)
   scores = torch.rand(5, top_k, generator=generator, requires_grad=True)
   expert_ids = torch.randint(0, num_experts, (5, top_k), generator=generator)
-  counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
+  routing_map_TE = torch.nn.functional.one_hot(expert_ids, num_experts).sum(
+      dim=1
+  )
 
   def run(scale_before_down_proj):
     routed = TpuRoutedExperts.Config(
@@ -1045,7 +1045,7 @@ def test_scale_before_down_proj_matches_scaling_the_output():
         scale_before_down_proj=scale_before_down_proj,
     ).build()
     routed.inner_experts = _SwiGLUExperts(*weights)
-    out = routed(x, scores, expert_ids, counts)
+    out = routed(x, scores, expert_ids, routing_map_TE)
     return out, torch.autograd.grad(out.square().sum(), (x, scores, *weights))
 
   actual, actual_grads = run(True)
@@ -1199,9 +1199,8 @@ def test_ep1_combine_keeps_the_fixed_k_reduction(ep_transport):
   x = torch.randn(tokens, dim, generator=generator)
   scores = torch.rand(tokens, top_k, generator=generator)
   expert_ids = torch.randint(0, num_experts, (tokens, top_k), generator=generator)
-  counts = torch.bincount(expert_ids.reshape(-1), minlength=num_experts)
 
-  routed, _, metadata = dispatcher.dispatch(x, scores, expert_ids, counts)
+  routed, _, metadata = dispatcher.dispatch(x, scores, expert_ids, torch.nn.functional.one_hot(expert_ids, num_experts).sum(dim=-2))
   assert isinstance(metadata, LocalDispatchMetadata)
   module = "torchtitan.experiments.tpu.components.token_dispatcher"
   with mock.patch(
@@ -1336,7 +1335,7 @@ def _joint_graph_signature(forward):
         torch.randn(5, 8, generator=g).bfloat16().requires_grad_(),
         (0.1 + torch.rand(5, 2, generator=g)).requires_grad_(),
         ids,
-        torch.bincount(ids.reshape(-1), minlength=4),
+        torch.nn.functional.one_hot(ids, 4).sum(dim=-2),
     )
     gather = lambda x, mesh, pg: torch.cat([x.detach()] * 2)
     scatter = lambda x, mesh, pg: x.detach().reshape(2, -1, *x.shape[1:]).sum(0)
@@ -1426,7 +1425,6 @@ def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():
     x = torch.randn(4, 8, generator=g).bfloat16()
     scores = 0.1 + torch.rand(4, 2, generator=g)
     ids = torch.randint(0, 4, (4, 2), generator=g)
-    counts = torch.bincount(ids.reshape(-1), minlength=4).to(torch.int32)
 
     def _fake_gather_counts(local_counts, pg, ep_size):
         return torch.cat([local_counts] * ep_size)
@@ -1448,7 +1446,7 @@ def test_ragged_dispatch_produces_row_scale_under_moe_ep_dispatch():
     ), mock.patch.object(
         disp, "_ragged_all_to_all", side_effect=_fake_ragged_a2a
     ), torch.fx.traceback.preserve_node_meta():
-        gm = make_fx(_dispatch_step)(x, scores, ids, counts)
+        gm = make_fx(_dispatch_step)(x, scores, ids, torch.nn.functional.one_hot(ids, 4).sum(dim=-2))
 
     ep_disp_nodes = select_ep_dispatch(gm)
     assert len(ep_disp_nodes) > 0
@@ -1505,7 +1503,6 @@ def test_pack_routing_all_gather_chunked_ep_matches_unpacked():
             0.1 + torch.rand(num_tokens, top_k, generator=g)
         ).requires_grad_()
         ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=g)
-        counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
 
         ag_shapes: list[tuple[int, ...]] = []
         rs_shapes: list[tuple[int, ...]] = []
@@ -1539,7 +1536,7 @@ def test_pack_routing_all_gather_chunked_ep_matches_unpacked():
                 routed.token_dispatcher, "dispatch", side_effect=_spy_dispatch
             ),
         ):
-            out = routed(x, scores, ids, counts)
+            out = routed(x, scores, ids, torch.nn.functional.one_hot(ids, num_experts).sum(dim=-2))
             fwd_ag_shapes = list(ag_shapes)
             fwd_rs_count = len(rs_shapes)
             grads = torch.autograd.grad(out.float().sum(), [x, scores, *params])

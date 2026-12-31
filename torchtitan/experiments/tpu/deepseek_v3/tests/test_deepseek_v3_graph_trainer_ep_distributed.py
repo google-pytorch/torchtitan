@@ -28,10 +28,10 @@ def _train_args() -> list[str]:
       "--dataloader.dataset_path=tests/assets/c4_test",
       "--dataloader.dataset=c4_test",
       "--hf_assets_path=tests/assets/tokenizer",
-      "--training.max_context_length=128",
+      "--model.max_context_length=128",
       "--training.steps=3",
-      "--training.mixed_precision_param=float32",
-      "--training.mixed_precision_reduce=float32",
+      "--precision.param_dtype=float32",
+      "--precision.reduce_dtype=float32",
       "--training.num_tokens_per_microbatch_per_dp_rank=512",
   ]
 
@@ -50,15 +50,20 @@ class _RecordLosses:
     # before compilation.
     tpu_flags.apply_init_flags(config)
     history = []
-    original = metrics.MetricsProcessor.log
+    original = metrics.MetricsProcessor.log_async
 
-    def log(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
-      history.append([step, global_avg_loss])
+    def log_async(processor, step, global_avg_loss, global_max_loss, *args, **kwargs):
+      loss_val = (
+          global_avg_loss.item()
+          if hasattr(global_avg_loss, "item")
+          else global_avg_loss
+      )
+      history.append([step, loss_val])
       return original(
           processor, step, global_avg_loss, global_max_loss, *args, **kwargs
       )
 
-    with mock.patch.object(metrics.MetricsProcessor, "log", log):
+    with mock.patch.object(metrics.MetricsProcessor, "log_async", log_async):
       torchtitan.experiments.tpu.train.start_trainer(config)
 
     if int(os.environ.get("RANK", "0")) == 0:

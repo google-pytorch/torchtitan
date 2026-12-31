@@ -18,7 +18,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
 )
 from torchtitan.experiments.tpu.kernels import bf16_bwd_gather
 from torchtitan.experiments.tpu.kernels import gmm_v2_swiglu
-from torchtitan.protocols.module import Module
+from torchtitan.models.base.module import Module
 
 # (K, N) of each kernel, in `_resolve_tiles` order, for hidden size D and
 # expert FFN size F: w13 fwd/remat contract over D, w2 fwd over F, w2 dgrad

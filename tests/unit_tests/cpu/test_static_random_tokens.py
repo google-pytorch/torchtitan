@@ -1,5 +1,5 @@
 """`TT_STATIC_RANDOM_TOKENS` (the graph trainer, `components/static_tokens.py`): one static uniform-random batch replaces every microbatch's
-input and labels; off when unset."""
+input and labels, one batch per microbatch of a step; off when unset."""
 
 import itertools
 import types
@@ -11,8 +11,9 @@ from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.experiments.tpu.graph_trainer.tpu_graph_trainer import TpuGraphTrainer
 
 
-def _trainer():
+def _trainer(ga=1):
   t = object.__new__(TpuGraphTrainer)
+  t.gradient_accumulation_steps, t.num_pp_microbatches = ga, 1
   t.config = types.SimpleNamespace(training=types.SimpleNamespace(num_tokens_per_microbatch_per_dp_rank=8))
   t.metrics_processor = types.SimpleNamespace(ntokens_since_last_log=0, data_loading_times=[])
   return t
@@ -65,3 +66,25 @@ def test_full_causal_rejects_partial_rows(monkeypatch):
   monkeypatch.setenv("TT_STATIC_FULL_CAUSAL", "3")
   with pytest.raises(ValueError, match="not whole rows"):
     list(itertools.islice(_trainer().microbatch_generator(_mbs(1)), 1))
+
+
+def test_ga1_matches_single_static_draw(monkeypatch):
+  monkeypatch.setenv("TT_STATIC_RANDOM_TOKENS", "7")
+  monkeypatch.setenv("TT_STATIC_RANDOM_VOCAB", "50")
+  g = torch.Generator().manual_seed(7 * 1000003 + 0)    # the single-batch draw before per-microbatch batches
+  inp = torch.randint(0, 50, (2, 4), generator=g, dtype=torch.int64)
+  lab = torch.randint(0, 50, (2, 4), generator=g, dtype=torch.int64)
+  got = list(itertools.islice(_trainer(ga=1).microbatch_generator(_mbs(3)), 3))
+  for x in got:
+    assert torch.equal(x.input, inp) and torch.equal(x.labels, lab)
+
+
+def test_ga2_microbatches_differ_and_repeat_per_step(monkeypatch):
+  monkeypatch.setenv("TT_STATIC_RANDOM_TOKENS", "7")
+  monkeypatch.setenv("TT_STATIC_RANDOM_VOCAB", "50")
+  one = list(itertools.islice(_trainer(ga=1).microbatch_generator(_mbs(1)), 1))[0]
+  got = list(itertools.islice(_trainer(ga=2).microbatch_generator(_mbs(6)), 6))
+  assert torch.equal(got[0].input, one.input) and torch.equal(got[0].labels, one.labels)
+  assert not torch.equal(got[0].input, got[1].input) and not torch.equal(got[0].labels, got[1].labels)
+  for i in range(2, 6):                                 # steps 2 and 3 repeat step 1's two batches
+    assert torch.equal(got[i].input, got[i % 2].input) and torch.equal(got[i].labels, got[i % 2].labels)

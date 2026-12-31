@@ -1871,7 +1871,10 @@ class TpuGraphTrainer(GraphTrainer):
         (`TT_STATIC_RANDOM_TOKENS`: the static uniform-token workload,
         `components/static_tokens.py`)."""
         return goodput.record_data_loading(
-            static_random_tokens(super().microbatch_generator(data_iterable))
+            static_random_tokens(
+                super().microbatch_generator(data_iterable),
+                self.gradient_accumulation_steps * self.num_pp_microbatches,
+            )
         )
 
     def _wrap_goodput_badput(self) -> None:

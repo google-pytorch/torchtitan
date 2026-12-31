@@ -11,6 +11,23 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def profile_options():
+  """ProfileOptions for jax.profiler.start_trace.
+
+  Every SparseCore tile emits its own trace events. With the default (all tiles of
+  all SparseCores) an SC-heavy step fills the device trace buffer early: a
+  DeepSeek-V3.2 128K step on TPU7x kept 0.24 s of a 32.6 s step. Trace one tile of
+  one SparseCore by default (MaxText traces one tile too); override with
+  TT_JAX_PROFILE_SC_TILES / TT_JAX_PROFILE_SC_CORES (0 cores = TensorCore only).
+  """
+  opts = jax.profiler.ProfileOptions()
+  opts.advanced_configuration = {
+      "tpu_num_sparse_core_tiles_to_trace": int(os.environ.get("TT_JAX_PROFILE_SC_TILES", "1")),
+      "tpu_num_sparse_cores_to_trace": int(os.environ.get("TT_JAX_PROFILE_SC_CORES", "1")),
+  }
+  return opts
+
+
 class JaxProfiler:
   """Wrapper for JAX profiler."""
 
@@ -46,7 +63,7 @@ class JaxProfiler:
       )
       if "://" not in curr_trace_dir:
         os.makedirs(curr_trace_dir, exist_ok=True)
-      jax.profiler.start_trace(curr_trace_dir)
+      jax.profiler.start_trace(curr_trace_dir, profiler_options=profile_options())
 
   def stop(self) -> None:
     if jax:

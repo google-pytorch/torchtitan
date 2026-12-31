@@ -871,6 +871,220 @@ class MaybeRegisterTest(absltest.TestCase):
     self.assertLess(pos["wqb_done"], pos["prod_wqb"])
     self.assertLess(pos["dwo_done"], pos["prod_dwo"])
 
+  def test_while_body_fwd_moe_defers_512way_sc1_ags_past_sc0_ep_ags_smallest_first(
+      self,
+  ):
+    # Forward MoE (`0` SC1 RSs, `32`-way eFSDP XxZ AGs + `512`-way FSDP AGs
+    # on SC1, `16`-way EP RS/AGs on SC0):
+    # 1. `32`-way `w13_ag` + `w2_ag` stay hoisted at loop top (overlapping SC0's
+    #    `ep_rs1` and `ep_ag1` link-disjointly).
+    # 2. All `512`-way SC1 BF16 AG starts (`gate_ag`, `wqa_ag`, `wqb_ag`,
+    #    `wo_ag`) defer past `use_ep_ag2` (the compute consumer of SC0's last
+    #    in-layer EP AG `ep_ag2_done`) without holding back `ep_ag2_done`, and
+    #    issue in ascending `out_numel` order (`gate -> wqa -> wqb -> wo`) under
+    #    `moe_gmm1` / `moe_gmm2` cover with 0 FIFO violations.
+    for early_dones in (False, True):
+      with self.subTest(early_dones=early_dones):
+        base_order = [
+            "param0",
+            "gte_ep1",
+            "gte_w13",
+            "gte_w2",
+            "gte_wo",
+            "gte_wqb",
+            "gte_wqa",
+            "gte_gate",
+            "ep_rs1_start",
+            "wo_ag_start",
+            "wqb_ag_start",
+            "wqa_ag_start",
+            "gate_ag_start",
+            "w13_ag_start",
+            "w2_ag_start",
+        ]
+        if early_dones:
+          base_order += [
+              "wo_ag_done",
+              "wqb_ag_done",
+              "wqa_ag_done",
+              "gate_ag_done",
+          ]
+        base_order += [
+            "mla_fwd0",
+            "ep_rs1_done",
+            "ep_ag1_start",
+            "mla_fwd1",
+            "ep_ag1_done",
+            "moe_gmm0",
+            "ep_ag2_start",
+            "ep_rs2_start",
+            "ep_ag2_done",
+            "use_ep_ag2",
+            "moe_gmm1",
+            "moe_gmm2",
+            "ep_rs2_done",
+            "use_ep_rs2",
+            "w13_ag_done",
+            "w2_ag_done",
+        ]
+        if not early_dones:
+          base_order += [
+              "wo_ag_done",
+              "wqb_ag_done",
+              "wqa_ag_done",
+              "gate_ag_done",
+          ]
+        base_order.append("root")
+
+        opcodes = {n: "kCustomCall" for n in base_order}
+        opcodes["param0"] = "kParameter"
+        for g in (
+            "gte_ep1",
+            "gte_w13",
+            "gte_w2",
+            "gte_wo",
+            "gte_wqb",
+            "gte_wqa",
+            "gte_gate",
+        ):
+          opcodes[g] = "kGetTupleElement"
+        for s in (
+            "ep_rs1_start",
+            "ep_ag1_start",
+            "ep_ag2_start",
+            "ep_rs2_start",
+            "w13_ag_start",
+            "w2_ag_start",
+            "wo_ag_start",
+            "wqb_ag_start",
+            "wqa_ag_start",
+            "gate_ag_start",
+        ):
+          opcodes[s] = "kAsyncStart"
+        for d in (
+            "ep_rs1_done",
+            "ep_ag1_done",
+            "ep_ag2_done",
+            "ep_rs2_done",
+            "w13_ag_done",
+            "w2_ag_done",
+            "wo_ag_done",
+            "wqb_ag_done",
+            "wqa_ag_done",
+            "gate_ag_done",
+        ):
+          opcodes[d] = "kAsyncDone"
+        opcodes["root"] = "kTuple"
+
+        operands = {
+            "param0": (),
+            "gte_ep1": ("param0",),
+            "gte_w13": ("param0",),
+            "gte_w2": ("param0",),
+            "gte_wo": ("param0",),
+            "gte_wqb": ("param0",),
+            "gte_wqa": ("param0",),
+            "gte_gate": ("param0",),
+            "ep_rs1_start": ("gte_ep1",),
+            "w13_ag_start": ("gte_w13",),
+            "w2_ag_start": ("gte_w2",),
+            "wo_ag_start": ("gte_wo",),
+            "wqb_ag_start": ("gte_wqb",),
+            "wqa_ag_start": ("gte_wqa",),
+            "gate_ag_start": ("gte_gate",),
+            "mla_fwd0": ("gte_ep1",),
+            "ep_rs1_done": ("ep_rs1_start",),
+            "ep_ag1_start": ("mla_fwd0", "ep_rs1_done"),
+            "mla_fwd1": ("ep_rs1_done",),
+            "ep_ag1_done": ("ep_ag1_start",),
+            "moe_gmm0": ("ep_ag1_done", "mla_fwd1"),
+            "ep_ag2_start": ("mla_fwd1",),
+            "ep_rs2_start": ("moe_gmm0",),
+            "ep_ag2_done": ("ep_ag2_start",),
+            "use_ep_ag2": ("ep_ag2_done",),
+            "moe_gmm1": ("use_ep_ag2",),
+            "moe_gmm2": ("moe_gmm1",),
+            "ep_rs2_done": ("ep_rs2_start",),
+            "use_ep_rs2": ("moe_gmm2", "ep_rs2_done"),
+            "w13_ag_done": ("w13_ag_start",),
+            "w2_ag_done": ("w2_ag_start",),
+            "wo_ag_done": ("wo_ag_start",),
+            "wqb_ag_done": ("wqb_ag_start",),
+            "wqa_ag_done": ("wqa_ag_start",),
+            "gate_ag_done": ("gate_ag_start",),
+            "root": (
+                "use_ep_rs2",
+                "w13_ag_done",
+                "w2_ag_done",
+                "wo_ag_done",
+                "wqb_ag_done",
+                "wqa_ag_done",
+                "gate_ag_done",
+            ),
+        }
+        queues = {
+            "ep_rs1_start": 'sparsecore:"0"',
+            "ep_ag1_start": 'sparsecore:"0"',
+            "ep_ag2_start": 'sparsecore:"0"',
+            "ep_rs2_start": 'sparsecore:"0"',
+            "w13_ag_start": 'sparsecore:"1"',
+            "w2_ag_start": 'sparsecore:"1"',
+            "wo_ag_start": 'sparsecore:"1"',
+            "wqb_ag_start": 'sparsecore:"1"',
+            "wqa_ag_start": 'sparsecore:"1"',
+            "gate_ag_start": 'sparsecore:"1"',
+        }
+        collectives = {
+            "ep_rs1_start": mao.AsyncCollectiveInfo("rs", "bf16", 16, 29360128),
+            "ep_ag1_start": mao.AsyncCollectiveInfo("ag", "bf16", 16, 469762048),
+            "ep_ag2_start": mao.AsyncCollectiveInfo("ag", "bf16", 16, 469762048),
+            "ep_rs2_start": mao.AsyncCollectiveInfo("rs", "bf16", 16, 29360128),
+            "w13_ag_start": mao.AsyncCollectiveInfo("ag", "bf16", 32, 469762048),
+            "w2_ag_start": mao.AsyncCollectiveInfo("ag", "bf16", 32, 234881024),
+            "wo_ag_start": mao.AsyncCollectiveInfo("ag", "bf16", 512, 117440512),
+            "wqb_ag_start": mao.AsyncCollectiveInfo("ag", "bf16", 512, 37748736),
+            "wqa_ag_start": mao.AsyncCollectiveInfo("ag", "bf16", 512, 11010048),
+            "gate_ag_start": mao.AsyncCollectiveInfo("ag", "bf16", 512, 1835008),
+        }
+        graph = mao.make_schedule_graph(
+            order=base_order,
+            opcodes=opcodes,
+            operands=operands,
+            data_formatting=(
+                "gte_ep1",
+                "gte_w13",
+                "gte_w2",
+                "gte_wo",
+                "gte_wqb",
+                "gte_wqa",
+                "gte_gate",
+            ),
+            queues=queues,
+            collectives=collectives,
+            is_while_body=True,
+        )
+        res = mao.reschedule(graph)
+        mao.validate_order(graph, res.order)
+        self.assertEqual(
+            mao.fifo_violations(
+                res.order, res.pairs, lambda p: queues.get(p.start)
+            ),
+            [],
+        )
+        pos = {name: i for i, name in enumerate(res.order)}
+        # 32-way XxZ AGs stay hoisted at loop top before MLA / EP AG waits.
+        self.assertLess(pos["w13_ag_start"], pos["mla_fwd0"])
+        self.assertLess(pos["w2_ag_start"], pos["mla_fwd0"])
+        # SC0 EP AG done still sinks to just before `use_ep_ag2`.
+        self.assertEqual(pos["ep_ag2_done"], pos["use_ep_ag2"] - 1)
+        # All 512-way SC1 BF16 AG starts launch strictly AFTER `use_ep_ag2`
+        # and BEFORE `moe_gmm1`, ordered smallest-first (`gate -> wqa -> wqb -> wo`).
+        self.assertLess(pos["use_ep_ag2"], pos["gate_ag_start"])
+        self.assertLess(pos["gate_ag_start"], pos["wqa_ag_start"])
+        self.assertLess(pos["wqa_ag_start"], pos["wqb_ag_start"])
+        self.assertLess(pos["wqb_ag_start"], pos["wo_ag_start"])
+        self.assertLess(pos["wo_ag_start"], pos["moe_gmm1"])
+
 
 if __name__ == "__main__":
   absltest.main()

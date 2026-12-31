@@ -801,9 +801,10 @@ def order_completions(
       if cmap[start_of_done[d]].kind == "ag"
       and cmap[start_of_done[d]].dtype == "bf16"
   ]
+  has_sc1_rs = any(cmap[start_of_done[d]].kind == "rs" for d in sc1_dones)
   same_phase_slack = max(param_prefix_len, 64)
 
-  def key(done: str) -> tuple[int, int, int, int, int, str]:
+  def key(done: str) -> tuple[int, int, int, int, int, int, str]:
     done_slot = done_probes[done].slot
     start_slot = ranked_starts[done]
     raw_sum = start_slot + done_slot
@@ -813,6 +814,7 @@ def order_completions(
     tier = 1
     eff_sum = raw_sum
     sub_tier = 1
+    size_tie = 0
 
     if is_while_body:
       if queue in _SC0_SINGLE_CORE_QUEUES:
@@ -915,6 +917,19 @@ def order_completions(
         else:
           if min_sc1_group < max_sc1_group and info.group_size == min_sc1_group:
             sub_tier = 0
+          elif (
+              not has_sc1_rs
+              and min_sc1_group < max_sc1_group
+              and info.group_size == max_sc1_group
+              and info.kind == "ag"
+              and info.dtype == "bf16"
+              and info.out_numel > 0
+          ):
+            # Forward SC1 smallest-first full-mesh AG ordering: issue the
+            # smallest 512-way AG (`3.5 MiB` `router.gate`) first so it absorbs
+            # cross-rank arrival skew with negligible Y-axis traffic (`7 KiB`
+            # per rank) while `224 MiB` `wo` runs last into SC0's idle tail.
+            size_tie = info.out_numel
           is_full_fsdp_f32_rs = (
               info.kind == "rs"
               and info.dtype == "f32"
@@ -936,7 +951,7 @@ def order_completions(
             if ag_scores:
               eff_sum = max(eff_sum, max(ag_scores) + 1)
 
-    return (tier, eff_sum, sub_tier, done_slot, start_slot, done)
+    return (tier, eff_sum, sub_tier, size_tie, done_slot, start_slot, done)
 
   return sorted(dones, key=key)
 
@@ -1304,6 +1319,81 @@ def bubble_dones_right(
   return current, taken
 
 
+def _fwd_sc1_post_ep_ag_probes(
+    graph: ScheduleGraph,
+    pairs: Sequence[AsyncPair],
+    start_probes: Mapping[str, Probe],
+    done_probes: Mapping[str, Probe],
+    positions: Mapping[str, int],
+) -> dict[str, Probe]:
+  """Defers Forward MoE `512`-way `SC1` BF16 AG starts past `SC0` EP AG bursts.
+
+  In Forward MoE (`is_while_body` with zero `SC1` `reduce-scatter`s and both
+  `2D-XZ` `eFSDP` AGs `w13`/`w2` and `3D` `512`-way `FSDP` AGs on `SC1`),
+  hoisting all `SC1` starts to loop top finishes `w13` + `w2` at `~+8.4 ms` and
+  immediately launches `512`-way `wq_a` into `SC0`'s `+5.4 -> +14.5 ms` `Y×Core`
+  EP `all-gather` wall, holding `21 MiB` `wq_a` locked for `~6.9 ms/layer`
+  (`0.6%` wire efficiency). Keeping `32`-way `w13` + `w2` at loop top while
+  raising `512`-way `SC1` BF16 AG start floors to just after the compute
+  consumers of `SC0`'s in-layer EP `all-gather`s (`~+15.8 ms`, with `~6.3 ms`
+  of remaining TensorCore compute cover before loop end) completely avoids the
+  `SC0` EP `all-gather` lockout without delaying any `SC0` EP `async-done` or
+  touching Backward's SC1 early-window sandwich.
+  """
+  if not graph.is_while_body:
+    return dict(start_probes)
+  sc1_pairs = [
+      p
+      for p in pairs
+      if graph.queues.get(p.start) in _SC1_SINGLE_CORE_QUEUES
+      and p.start in graph.collectives
+  ]
+  if not sc1_pairs or any(
+      graph.collectives[p.start].kind == "rs" for p in sc1_pairs
+  ):
+    return dict(start_probes)
+  sc1_groups = {graph.collectives[p.start].group_size for p in sc1_pairs}
+  min_sc1_group = min(sc1_groups)
+  max_sc1_group = max(sc1_groups)
+  if min_sc1_group >= max_sc1_group:
+    return dict(start_probes)
+
+  ep_ag_blocker_slots = [
+      positions[blocker]
+      for p in pairs
+      if graph.queues.get(p.start) in _SC0_SINGLE_CORE_QUEUES
+      and (c := graph.collectives.get(p.start)) is not None
+      and c.kind == "ag"
+      and c.group_size < max_sc1_group
+      and (blocker := done_probes[p.done].blocker) is not None
+      and blocker != graph.root
+  ]
+  if not ep_ag_blocker_slots:
+    return dict(start_probes)
+
+  adjusted = dict(start_probes)
+  for p in sc1_pairs:
+    if p.start in graph.glue:
+      continue
+    info = graph.collectives[p.start]
+    if not (
+        info.kind == "ag"
+        and info.dtype == "bf16"
+        and info.group_size == max_sc1_group
+    ):
+      continue
+    done_slot = done_probes[p.done].slot
+    prior_ep_blockers = [b for b in ep_ag_blocker_slots if b < done_slot]
+    if not prior_ep_blockers:
+      continue
+    floor_slot = max(prior_ep_blockers) + 1
+    if start_probes[p.start].slot < floor_slot <= done_slot:
+      adjusted[p.start] = Probe(
+          slot=floor_slot, blocker=graph.order[floor_slot - 1]
+      )
+  return adjusted
+
+
 def reschedule(graph: ScheduleGraph) -> RescheduleResult:
   """Runs the full bubbling algorithm over `graph`.
 
@@ -1337,10 +1427,13 @@ def reschedule(graph: ScheduleGraph) -> RescheduleResult:
     done_bundles[done] = bundle
     done_probes[done] = probe
 
+  effective_start_probes = _fwd_sc1_post_ep_ag_probes(
+      graph, pairs, start_probes, done_probes, positions
+  )
   completion_order = order_completions(
       dones,
       done_probes,
-      {start: probe.slot for start, probe in start_probes.items()},
+      {start: probe.slot for start, probe in effective_start_probes.items()},
       start_of_done,
       graph.glue,
       queues=graph.queues,
@@ -1351,7 +1444,9 @@ def reschedule(graph: ScheduleGraph) -> RescheduleResult:
   # Gluing relocates the followers, so this -- not `completion_order` -- is
   # the completion order each queue will actually see.
   final_done_order = apply_glue_order(completion_order, graph.glue)
-  start_slots = fifo_constrained_slots(start_probes, final_done_order, start_of_done, graph.queues)
+  start_slots = fifo_constrained_slots(
+      effective_start_probes, final_done_order, start_of_done, graph.queues
+  )
   start_bubble_order = defer_glued(
       order_starts(starts, start_slots, final_done_order, done_of_start),
       graph.glue,

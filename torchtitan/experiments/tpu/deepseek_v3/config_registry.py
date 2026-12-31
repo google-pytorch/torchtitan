@@ -1047,6 +1047,7 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,
       xla_sink_broadcast_of_constant_into_while_loop=False,
+      xla_tpu_enable_sparse_core_reduce_scatter_padding=True,
   )
   return config
 

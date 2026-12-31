@@ -1109,16 +1109,19 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
 
   def test_pin_ag_skips_1d_and_degenerate_2d_keeps_true_2d(self):
     # XLA's SparseCore PartitionAllGather rejects 1-D and degenerate [1, N]
-    # all-gathers (effective rank < 2, e.g. flattened router.gate) below 4 MiB,
-    # while true 2-D all-gathers (including 2.0 MiB s32 EP router AGs and
-    # unaligned 2-D wkv_a [14, 576]) remain supported and pinned.
+    # all-gathers (effective rank < 2) when unaligned (`3500 % 128 != 0`) or
+    # non-FSDP/sub-1MiB, while reshaping >= 1 MiB 128-minor-aligned FSDP BF16
+    # 1-D / `[1, N]` weight gathers (e.g. 3.5 MiB `router.gate` `bf16[3584] ->
+    # bf16[1835008]`) to 2-D `[28, 128] -> [14336, 128]` on `SC1`, and keeping
+    # true 2-D all-gathers (2.0 MiB s32 EP router AGs and unaligned 2-D `wkv_a`
+    # `[14, 576]`) directly pinned.
     rg512 = [list(range(512))]
     rg16 = [list(range(16))]
     mlir = _module([
-        # 0: 1-D flattened router.gate (3.5 MiB) -> skipped.
-        ("ag", "tensor<3584xbf16>", "tensor<1835008xbf16>", 0, rg512),
-        # 1: degenerate [1, N] router.gate (3.5 MiB) -> skipped.
-        ("ag", "tensor<1x3584xbf16>", "tensor<1x1835008xbf16>", 1, rg512),
+        # 0: unaligned 1-D BF16 AG (3500 % 128 != 0) -> skipped.
+        ("ag", "tensor<3500xbf16>", "tensor<1792000xbf16>", 0, rg512),
+        # 1: unaligned degenerate [1, N] BF16 AG (3500 % 128 != 0) -> skipped.
+        ("ag", "tensor<1x3500xbf16>", "tensor<1x1792000xbf16>", 1, rg512),
         # 2: true 2-D s32 EP router AG (2.0 MiB) -> pinned to SC0.
         ("ag", "tensor<4096x8xi32>", "tensor<65536x8xi32>", 0, rg16),
         # 3: true 2-D unaligned wkv_a AG (7.88 MiB) -> pinned to SC1.
@@ -1143,8 +1146,40 @@ class DualScEpEfsdpDisambiguationTest(unittest.TestCase):
         },
     )
 
+    # Under default 4 MiB `min_bytes` + `layout_pin="outer"`, 3.5 MiB
+    # 128-aligned 1-D (`tensor<3584xbf16>`) and `[1, 3584]` FSDP BF16
+    # `router.gate` gathers are reshaped to `tensor<28x128xbf16> ->
+    # tensor<14336x128xbf16>` and pinned to `SC1` (`core_ids: [1]`), while
+    # `< 1 MiB` 1-D (`512 -> 262144`, R=4 < 8) and 1-D EP gathers stay skipped.
+    mlir_gate = _module([
+        ("ag", "tensor<3584xbf16>", "tensor<1835008xbf16>", 0, rg512),
+        ("ag", "tensor<1x3584xbf16>", "tensor<1x1835008xbf16>", 1, rg512),
+        ("ag", "tensor<512xbf16>", "tensor<262144xbf16>", 0, rg512),
+        ("ag", "tensor<65536xbf16>", "tensor<1048576xbf16>", 0, rg16),
+    ])
+    cfg_4m = _MOD.DualScPinConfig(
+        ep_group_size=16,
+        fsdp_group_sizes=frozenset({512}),
+        min_bytes=4 * 1024 * 1024,
+        only_bf16=False,
+        pin_ag=True,
+        pin_rs=False,
+        layout_pin="outer",
+    )
+    rewritten_gate, stats_gate = _MOD.rewrite_mlir_dual_sc_collectives(
+        mlir_gate, config=cfg_4m
+    )
+    self.assertEqual(_routing(stats_gate), (0, 2, 0, 0))
+    self.assertEqual(stats_gate["skipped_small_or_dtype"], 2)
+    self.assertEqual(stats_gate["layout_skip_rank"], 2)
+    self.assertIn(
+        "(tensor<28x128xbf16>) -> tensor<14336x128xbf16>", rewritten_gate
+    )
+    self.assertEqual(rewritten_gate.count(r"\22core_ids\22: [1]"), 2)
+    _parse_and_verify(rewritten_gate)
+
     # At >= 4 MiB (default min_bytes=4 MiB), the sub-4 MiB guard stays dormant
-    # so default-config behavior remains 100% bit-identical.
+    # so >= 4 MiB `[1, 4096]` behavior remains unchanged.
     mlir_ge4m = _module([
         ("ag", "tensor<1x4096xbf16>", "tensor<1x2097152xbf16>", 1, rg512),
     ])

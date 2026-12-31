@@ -2253,6 +2253,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
                 scan_backward_drop_pipeline_ties_fence_gather_inputs=True,
                 scan_backward_ep_prefetch=True,
                 fuse_tgmm_v2_dw_accum=is_gbs1024,
+                max_async_overlap_allow_kor=is_gbs1024,
                 scan_fuse_fp32_grad_accum=True,
                 scan_replicate_1d_params=True,
                 scan_moe_cross_layer=True,

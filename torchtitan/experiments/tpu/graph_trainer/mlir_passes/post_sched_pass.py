@@ -56,6 +56,7 @@ def maybe_register(compile_config, trainer=None) -> None:
   # pylint: enable=g-import-not-at-top
 
   names = compile_config.max_async_overlap_modules
+  allow_kor = compile_config.max_async_overlap_allow_kor
   seen = []
 
   def transform(serialized: bytes) -> bytes | None:
@@ -66,7 +67,7 @@ def maybe_register(compile_config, trainer=None) -> None:
       return None
     seen.append(module.name)
     try:
-      results = mao.transform_module(module)
+      results = mao.transform_module(module, allow_kor=allow_kor)
     except mao.ScheduleTransformError as e:
       logger.warning("max_async_overlap %s: validation failed, schedule kept: %s", module.name, e)
       return None

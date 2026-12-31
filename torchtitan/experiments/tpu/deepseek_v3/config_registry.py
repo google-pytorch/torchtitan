@@ -949,8 +949,11 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
     saved regions on ``4`` sequences/core ``gbs2048`` to avoid adding HBM
     buffers on the larger microbatch).
   - Forward and backward weight prefetch one scan step early, including
-    functionalized ``*_copy`` view chains and ``>= 1 MiB`` 1-D weight gathers
-    (required so cross-layer carry prefetches all 10 MoE / 7 dense weights).
+    functionalized ``*_copy`` view chains, ``>= 1 MiB`` 1-D weight gathers
+    (required so cross-layer carry prefetches all 10 MoE / 7 dense weights),
+    and ``max_async_overlap_allow_kor=True`` on ``<= 2`` sequences/core
+    (``gbs1024``) only (kept ``False`` on ``gbs2048`` to avoid OOM from earlier
+    weight-buffer overlap with peak activations).
   - Replicated 1-D per-layer norms (``scan_replicate_1d_params``) with their
     FP32 grad all-reduce hoisted outside the scan loop.
   - Recomputed backward MoE pipeline ties dropped, microbatch weight gradients
@@ -1030,6 +1033,7 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
   config.compile.scan_backward_ep_prefetch = True
   config.compile.fuse_tgmm_v2_dw_accum = is_small_batch
+  config.compile.max_async_overlap_allow_kor = is_small_batch
   config.compile.scan_fuse_fp32_grad_accum = True
   config.compile.scan_replicate_1d_params = True
   config.compile.scan_moe_cross_layer = True

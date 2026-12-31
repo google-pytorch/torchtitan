@@ -1,6 +1,7 @@
 from unittest import mock
 
 from absl.testing import absltest
+from jax._src.lib import hlo as _hlo
 import jax.extend.xla as jex_xla
 
 from torchtitan.experiments.tpu.graph_trainer.config import (
@@ -1084,6 +1085,118 @@ class MaybeRegisterTest(absltest.TestCase):
         self.assertLess(pos["wqa_ag_start"], pos["wqb_ag_start"])
         self.assertLess(pos["wqb_ag_start"], pos["wo_ag_start"])
         self.assertLess(pos["wo_ag_start"], pos["moe_gmm1"])
+
+
+_SPLIT_INT64_PREFETCH_HLO = """
+HloModule split_int64_prefetch, is_scheduled=true
+
+%slice_row (stack: bf16[4,8,16], idx: s32[]) -> bf16[8,16] {
+  %stack = bf16[4,8,16]{2,1,0} parameter(0)
+  %idx = s32[] parameter(1)
+  %zero = s32[] constant(0)
+  %slice = bf16[1,8,16]{2,1,0} dynamic-slice(%stack, %idx, %zero, %zero), dynamic_slice_sizes={1,8,16}
+  ROOT %row = bf16[8,16]{1,0} bitcast(%slice)
+}
+
+%ag_comp (x: bf16[8,16]) -> bf16[16,16] {
+  %x = bf16[8,16]{1,0} parameter(0)
+  ROOT %ag = bf16[16,16]{1,0} all-gather(%x), channel_id=1, replica_groups={{0,1}}, dimensions={0}, use_global_device_ids=true
+}
+
+%loop_body (state: (bf16[16,16], bf16[16,16], bf16[4,8,16], u32[], u32[])) -> (bf16[16,16], bf16[16,16], bf16[4,8,16], u32[], u32[]) {
+  %state = (bf16[16,16]{1,0}, bf16[16,16]{1,0}, bf16[4,8,16]{2,1,0}, u32[], u32[]) parameter(0)
+  %act = bf16[16,16]{1,0} get-tuple-element(%state), index=0
+  %cur_w = bf16[16,16]{1,0} get-tuple-element(%state), index=1
+  %dot = bf16[16,16]{1,0} dot(%act, %cur_w), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  %w_stack = bf16[4,8,16]{2,1,0} get-tuple-element(%state), index=2
+  %row_hi = u32[] get-tuple-element(%state), index=3
+  %row_lo = u32[] get-tuple-element(%state), index=4
+  %one = u32[] constant(1)
+  %zero_u32 = u32[] constant(0)
+  %max_lo = u32[] constant(3)
+  %next_lo = u32[] add(%row_lo, %one)
+  %carry = pred[] compare(%next_lo, %row_lo), direction=LT
+  %next_hi = u32[] select(%carry, %one, %zero_u32)
+  %hi_lt = pred[] compare(%zero_u32, %next_hi), direction=LT
+  %hi_eq = pred[] compare(%zero_u32, %next_hi), direction=EQ
+  %lo_lt = pred[] compare(%max_lo, %next_lo), direction=LT
+  %eq_and_lt = pred[] and(%hi_eq, %lo_lt)
+  %clamp_or = pred[] or(%hi_lt, %eq_and_lt)
+  %clamped_lo = u32[] select(%clamp_or, %max_lo, %next_lo)
+  %next_idx = s32[] convert(%clamped_lo)
+  %next_shard = bf16[8,16]{1,0} fusion(%w_stack, %next_idx), kind=kLoop, calls=%slice_row
+  %ag_start = ((bf16[8,16]{1,0}), bf16[16,16]{1,0}) async-start(%next_shard), async_execution_thread="sparsecore", calls=%ag_comp, backend_config={"core_ids":["1"]}
+  %ag_done = bf16[16,16]{1,0} async-done(%ag_start), async_execution_thread="sparsecore"
+  ROOT %out = (bf16[16,16]{1,0}, bf16[16,16]{1,0}, bf16[4,8,16]{2,1,0}, u32[], u32[]) tuple(%dot, %ag_done, %w_stack, %next_hi, %next_lo)
+}
+
+%loop_cond (state: (bf16[16,16], bf16[16,16], bf16[4,8,16], u32[], u32[])) -> pred[] {
+  %state = (bf16[16,16]{1,0}, bf16[16,16]{1,0}, bf16[4,8,16]{2,1,0}, u32[], u32[]) parameter(0)
+  %row_lo = u32[] get-tuple-element(%state), index=4
+  %limit = u32[] constant(4)
+  ROOT %lt = pred[] compare(%row_lo, %limit), direction=LT
+}
+
+ENTRY %main (init: (bf16[16,16], bf16[16,16], bf16[4,8,16], u32[], u32[])) -> (bf16[16,16], bf16[16,16], bf16[4,8,16], u32[], u32[]) {
+  %init = (bf16[16,16]{1,0}, bf16[16,16]{1,0}, bf16[4,8,16]{2,1,0}, u32[], u32[]) parameter(0)
+  ROOT %loop = (bf16[16,16]{1,0}, bf16[16,16]{1,0}, bf16[4,8,16]{2,1,0}, u32[], u32[]) while(%init), condition=%loop_cond, body=%loop_body
+}
+"""
+
+
+class SplitInt64PrefetchHoistTest(absltest.TestCase):
+
+  def _reschedule_loop_body(self, **kwargs):
+    module = _hlo.hlo_module_from_text(_SPLIT_INT64_PREFETCH_HLO)
+    results = {
+        name: (graph, res)
+        for name, graph, res in mao.transform_module(module, **kwargs)
+    }
+    self.assertIn("loop_body", results)
+    return results["loop_body"]
+
+  def test_default_blocks_prefetched_all_gather_at_clamp_or(self):
+    self.assertNotIn("kOr", mao._DATA_FORMATTING_OPCODES)
+    _, result = self._reschedule_loop_body()
+    order = list(result.order)
+    self.assertNotIn("clamp_or", result.start_bundles["ag_start"])
+    self.assertEqual(result.start_probes["ag_start"].blocker, "clamp_or")
+    self.assertLess(order.index("dot"), order.index("ag_start"))
+
+  def test_allow_kor_hoists_prefetched_all_gather_across_clamp_or(self):
+    _, result = self._reschedule_loop_body(allow_kor=True)
+    order = list(result.order)
+    self.assertIn("clamp_or", result.start_bundles["ag_start"])
+    self.assertIsNone(result.start_probes["ag_start"].blocker)
+    self.assertLess(order.index("clamp_or"), order.index("dot"))
+    self.assertLess(order.index("ag_start"), order.index("dot"))
+    self.assertGreater(order.index("ag_done"), order.index("dot"))
+
+  def test_maybe_register_forwards_allow_kor(self):
+    for allow_kor in (False, True):
+      cfg = TpuGraphTrainerCompileConfig(
+          max_async_overlap=True, max_async_overlap_allow_kor=allow_kor
+      )
+      with mock.patch.object(
+          jex_xla, "register_hlo_module_transformation"
+      ) as register:
+        post_sched_pass.maybe_register(cfg)
+      transform = register.call_args.args[0]
+      module = mock.Mock(name="step_mod")
+      module.name = "step_mod"
+      res = mock.Mock(pairs=(mock.Mock(),))
+      with mock.patch(
+          "jax._src.lib.hlo.HloModule.from_serialized_hlo_module_proto",
+          return_value=module,
+      ), mock.patch.object(
+          mao, "async_issuing_body_names", return_value={"b"}
+      ), mock.patch.object(
+          mao, "transform_module", return_value=[("b", None, res)]
+      ) as tm, mock.patch.object(
+          mao, "restamp_send_recv_aggregation", return_value=b"ok"
+      ):
+        self.assertEqual(transform(b""), b"ok")
+      tm.assert_called_once_with(module, allow_kor=allow_kor)
 
 
 if __name__ == "__main__":

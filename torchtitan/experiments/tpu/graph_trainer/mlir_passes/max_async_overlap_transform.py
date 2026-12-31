@@ -134,7 +134,6 @@ _DATA_FORMATTING_OPCODES = frozenset(
         "kAnd",
         "kCompare",
         "kMultiply",
-        "kOr",
         "kPartitionId",
         "kReduceWindow",
         "kSelect",
@@ -1688,6 +1687,7 @@ def _fusion_is_data_formatting(
     instruction_text: str,
     computations_by_name: Mapping[str, "_hlo.HloComputation"],
     cache: dict[str, bool],
+    data_formatting_opcodes: frozenset[str] = _DATA_FORMATTING_OPCODES,
 ) -> bool:
   """Returns True if a fusion's body contains only data-formatting ops.
 
@@ -1713,13 +1713,18 @@ def _fusion_is_data_formatting(
   # Fused computations cannot be recursive, but seed the cache anyway so a
   # malformed module cannot spin here.
   cache[callee] = False
-  allowed = _DATA_FORMATTING_OPCODES | _FUSION_INTERNAL_EXTRA_OPCODES
+  allowed = data_formatting_opcodes | _FUSION_INTERNAL_EXTRA_OPCODES
   result = True
   for inner in computation.instructions():
     opcode = inner.opcode.name
     if opcode in allowed:
       continue
-    if opcode == "kFusion" and _fusion_is_data_formatting(inner.to_string(), computations_by_name, cache):
+    if opcode == "kFusion" and _fusion_is_data_formatting(
+        inner.to_string(),
+        computations_by_name,
+        cache,
+        data_formatting_opcodes,
+    ):
       continue
     if opcode == "kCustomCall" and _custom_call_is_data_formatting(inner.to_string()):
       continue
@@ -2025,6 +2030,7 @@ def _build_graph(
     async_bodies: Collection[str] = (),
     *,
     is_while_body: bool = False,
+    data_formatting_opcodes: frozenset[str] = _DATA_FORMATTING_OPCODES,
 ) -> ScheduleGraph:
   """Builds a `ScheduleGraph` from a scheduled instruction sequence.
 
@@ -2055,9 +2061,11 @@ def _build_graph(
     inst_texts[inst.name] = text
     control_preds[inst.name] = _parse_control_predecessors(text)
     opcode = inst.opcode.name
-    if opcode in _DATA_FORMATTING_OPCODES:
+    if opcode in data_formatting_opcodes:
       data_formatting.append(inst.name)
-    elif opcode == "kFusion" and _fusion_is_data_formatting(text, computations_by_name, fusion_cache):
+    elif opcode == "kFusion" and _fusion_is_data_formatting(
+        text, computations_by_name, fusion_cache, data_formatting_opcodes
+    ):
       data_formatting.append(inst.name)
     elif opcode == "kCustomCall" and _custom_call_is_data_formatting(text):
       data_formatting.append(inst.name)
@@ -2189,6 +2197,8 @@ def default_computation_filter(
 def transform_module(
     module: "_hlo.HloModule",
     computation_filter: Callable[["_hlo.HloModule"], Callable[["_hlo.HloComputation"], bool]] | None = None,
+    *,
+    allow_kor: bool = False,
 ) -> list[tuple[str, ScheduleGraph, RescheduleResult]]:
   """Rewrites the schedule of every selected computation in `module`.
 
@@ -2212,6 +2222,11 @@ def transform_module(
   computations_by_name = {c.name: c for c in module.computations()}
   while_bodies = while_body_names(module)
   async_bodies = async_issuing_body_names(module)
+  data_formatting_opcodes = (
+      _DATA_FORMATTING_OPCODES | frozenset({"kOr"})
+      if allow_kor
+      else _DATA_FORMATTING_OPCODES
+  )
   fusion_cache: dict[str, bool] = {}
   results: list[tuple[str, ScheduleGraph, RescheduleResult]] = []
 
@@ -2231,6 +2246,7 @@ def transform_module(
         fusion_cache,
         async_bodies,
         is_while_body=(computation.name in while_bodies),
+        data_formatting_opcodes=data_formatting_opcodes,
     )
     result = reschedule(graph)
     validate_order(graph, result.order)
@@ -2327,7 +2343,9 @@ def restamp_send_recv_aggregation(serialized_hlo: bytes, computation_names: Iter
   return proto.SerializeToString()
 
 
-def max_async_overlap_transform(serialized_hlo: bytes) -> bytes:
+def max_async_overlap_transform(
+    serialized_hlo: bytes, *, allow_kor: bool = False
+) -> bytes:
   """XLA post-scheduler transformation pass.
 
   Bubbles async starts as early as possible and async dones as late as possible
@@ -2342,7 +2360,7 @@ def max_async_overlap_transform(serialized_hlo: bytes) -> bytes:
   """
   from_proto = getattr(_hlo.HloModule, "from_serialized_hlo_module_proto")
   module: _hlo.HloModule = from_proto(serialized_hlo)
-  results = transform_module(module)
+  results = transform_module(module, allow_kor=allow_kor)
   return restamp_send_recv_aggregation(
       module.as_serialized_hlo_module_proto(),
       [name for name, _, _ in results],
@@ -2356,7 +2374,12 @@ def _blocker_label(graph: ScheduleGraph, blocker: str | None) -> str:
   return f"{blocker} ({graph.opcodes.get(blocker, '?')})"
 
 
-def debug_report(serialized_hlo: bytes, max_bundle_members: int = 6) -> str:
+def debug_report(
+    serialized_hlo: bytes,
+    max_bundle_members: int = 6,
+    *,
+    allow_kor: bool = False,
+) -> str:
   """Returns a human-readable trace of what the transform did.
 
   Args:
@@ -2368,7 +2391,7 @@ def debug_report(serialized_hlo: bytes, max_bundle_members: int = 6) -> str:
   """
   from_proto = getattr(_hlo.HloModule, "from_serialized_hlo_module_proto")
   module: _hlo.HloModule = from_proto(serialized_hlo)
-  results = transform_module(module)
+  results = transform_module(module, allow_kor=allow_kor)
 
   lines: list[str] = []
   for name, graph, result in results:

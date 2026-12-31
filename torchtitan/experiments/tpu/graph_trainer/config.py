@@ -491,6 +491,12 @@ class TpuGraphTrainerCompileConfig(GraphTrainerCompileConfig):
   # With the above: only modules whose name contains one of these substrings.
   # Empty: every such module.
   max_async_overlap_modules: tuple[str, ...] = ()
+  # With ``max_async_overlap``: allow ``kOr`` in the data-formatting closure so
+  # prefetched scan weight all-gathers can hoist across split-u32 64-bit index
+  # clamping (compare/and/or/select). Off by default because hoisting prefetched
+  # weight all-gathers earlier extends live weight-buffer overlap with peak
+  # activations and can OOM tight-HBM configs (e.g. 4 sequences/core 671B).
+  max_async_overlap_allow_kor: bool = False
   # ``components`` to restore when ``enable`` is set; maintained by
   # ``sync_compile_components``, not a user option.
   enabled_components: list[str] | None = None

@@ -5,6 +5,7 @@ from unittest import mock
 
 import pytest
 import torch
+import torch.fx.traceback as fx_traceback
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from torchtitan.experiments.graph_trainer.make_fx_tracer import (
@@ -16,6 +17,7 @@ from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
     TpuLocalDispatchMetadata,
     TpuRaggedDispatchMetadata,
+    TpuRoEDispatchMetadata,
     TpuRoutedExperts,
     TpuTokenDispatcherConverter,
     _clone_repeated_tensors,
@@ -1076,6 +1078,105 @@ def _row_scaled_routed_experts(num_experts=3, top_k=2, dim=4, hidden=6):
       ),
       scale_before_down_proj=True,
   ).build()
+
+
+def _roe_metadata(rows, *, overflow=None):
+  return TpuRoEDispatchMetadata(
+      token_indices_experts_sorted_N=torch.arange(rows),
+      valid_count=torch.tensor(rows),
+      dropped_count=torch.tensor(0),
+      row_scale_R=torch.ones(rows),
+      overflow=overflow,
+      num_global_tokens=rows // 2,
+      scores_flat_M=torch.ones(rows),
+      window_slot_order_cap=torch.arange(rows),
+      start_count_2=torch.tensor([0, rows]),
+      src_rows=torch.arange(rows),
+      tokens=torch.arange(rows),
+      blocks=torch.arange(2),
+      gather_block_size=256,
+      reduce_block_size=128,
+      zero_pad_tail=False,
+      tokens_3d=True,
+  )
+
+
+@pytest.mark.parametrize(
+    "flag,overflow,fused",
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, mock.sentinel.ovf, False),
+    ],
+)
+def test_unpipelined_ep_honors_roe_bf16_fused_bwd_gather(flag, overflow, fused):
+  # The unpipelined EP forward must pass `bf16_combine` to the experts and
+  # reduce-scatter their combined partial, as the staged pipeline does.
+  rows, dim = 64, 256
+  routed = TpuRoutedExperts.Config(
+      inner_experts=GroupedExperts.Config(
+          dim=dim, hidden_dim=128, num_experts=4
+      ),
+      token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+          num_experts=4, top_k=2
+      ),
+      scale_before_down_proj=True,
+      roe_bf16_fused_bwd_gather=flag,
+  ).build()
+  routed.inner_experts.use_gmm_v2 = True
+  routed.inner_experts.expert_hidden_dim = lambda experts_params=None: 128
+  metadata = _roe_metadata(rows, overflow=overflow)
+  experts_out = torch.randn(rows, dim)
+  x = torch.randn(rows // 2, dim)
+  dispatcher = routed.token_dispatcher
+  rs_tags = []
+  with (
+      mock.patch.object(
+          routed, "_supports_fused_bwd_gather_or_warn", return_value=True
+      ),
+      mock.patch.object(
+          dispatcher,
+          "dispatch",
+          return_value=(torch.randn(rows, dim), torch.tensor([rows]), metadata),
+      ),
+      mock.patch.object(
+          GroupedExperts, "forward", return_value=experts_out
+      ) as experts,
+      mock.patch.object(
+          dispatcher,
+          "combine_roe_rs",
+          side_effect=lambda *_: (
+              rs_tags.append(fx_traceback.current_meta.get("custom", {}))
+              or mock.sentinel.rs
+          ),
+      ) as rs,
+      mock.patch.object(
+          dispatcher, "combine", return_value=mock.sentinel.combined
+      ) as combine,
+  ):
+    out, got_metadata = routed._ep_dispatch_experts_combine(
+        x,
+        torch.ones(rows // 2, 2),
+        torch.zeros(rows // 2, 2),
+        torch.tensor([rows]),
+    )
+
+  assert got_metadata is metadata
+  bf16_combine = experts.call_args.kwargs.get("bf16_combine")
+  if fused:
+    assert out is mock.sentinel.rs
+    rs.assert_called_once_with(experts_out, x)
+    # Tagged as the EP combine, like the `combine` it replaces.
+    assert [tags.get("EP") for tags in rs_tags] == ["combine"]
+    combine.assert_not_called()
+    assert bf16_combine.num_out_tokens == rows // 2
+    assert bf16_combine.top_k == 2
+    assert bf16_combine.reduce_block_size == 128
+    assert bf16_combine.token_indices is metadata.token_indices_experts_sorted_N
+  else:
+    assert out is mock.sentinel.combined
+    assert bf16_combine is None
+    rs.assert_not_called()
 
 
 def _parallel_dims_with_ep(has_ep):

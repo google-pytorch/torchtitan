@@ -53,6 +53,7 @@ def use_expert_parallel(
     router_vpu_gather: bool | None = None,
     quantize_token_all_gather: bool | None = None,
     roe_bf16_fused_bwd_gather: bool | None = None,
+    roe_gmm_token_layout: bool | None = None,
 ) -> None:
   """Configures a MoE model config for expert parallelism on TPU.
 
@@ -135,6 +136,9 @@ def use_expert_parallel(
       (``TpuRoutedExperts.Config.roe_bf16_fused_bwd_gather``). Requires
       ``scale_before_down_proj=True`` and ``use_gmm_v2=True`` on
       ``TpuGroupedExperts``; raises ``ValueError`` otherwise.
+    roe_gmm_token_layout: Optional override for writing the dropless chunked
+      ``gmm_v2`` path's W2 / dX GMM outputs in the gather-reduce's 3-D token
+      layout (``TpuRoutedExperts.Config.roe_gmm_token_layout``).
   """
   if ep_degree > 1 and router_vpu_gather is not None:
     for _, router, parent, field_name in list(
@@ -186,6 +190,8 @@ def use_expert_parallel(
         ep_experts.pack_routing_all_gather = pack_routing_all_gather
       if roe_bf16_fused_bwd_gather is not None:
         ep_experts.roe_bf16_fused_bwd_gather = roe_bf16_fused_bwd_gather
+      if roe_gmm_token_layout is not None:
+        ep_experts.roe_gmm_token_layout = roe_gmm_token_layout
       # Routing weights before W2 pass `row_scale_R`, which only the Pallas
       # grouped matmuls accept (stock `GroupedExperts` has no such argument).
       # Fail at config time, not in the first forward, and leave the kernel
@@ -332,6 +338,7 @@ def use_expert_parallel_from_config(model_config, config) -> None:
       roe_bf16_fused_bwd_gather=getattr(
           tpu_cfg, "ep_roe_bf16_fused_bwd_gather", None
       ),
+      roe_gmm_token_layout=getattr(tpu_cfg, "ep_roe_gmm_token_layout", None),
   )
 
 

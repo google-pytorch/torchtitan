@@ -2920,6 +2920,9 @@ class TpuRoutedExperts(RoutedExperts):
     accumulate_chunk_weight_grads_fp32: bool = True
     pack_routing_all_gather: bool = False
     roe_bf16_fused_bwd_gather: bool = False
+    # Chunked `gmm_v2` RoE only: the W2 / dX GMMs write the gather-reduce's
+    # 3-D token layout, so no repack copy (`gmm_v2_swiglu_chunked_combine_mlp`).
+    roe_gmm_token_layout: bool = False
 
   def __init__(self, config: Config):
     super().__init__(config)
@@ -2964,6 +2967,7 @@ class TpuRoutedExperts(RoutedExperts):
     )
     self.pack_routing_all_gather = config.pack_routing_all_gather
     self.roe_bf16_fused_bwd_gather = config.roe_bf16_fused_bwd_gather
+    self.roe_gmm_token_layout = config.roe_gmm_token_layout
     self._warned_chunk_snap: set[tuple[int, int]] = set()
     self._warned_fused_bwd_gather_fallback: set[
         tuple[int, int, int, int | None]
@@ -2972,6 +2976,16 @@ class TpuRoutedExperts(RoutedExperts):
     if self.roe_bf16_fused_bwd_gather and not self.scale_before_down_proj:
       raise ValueError(
           "roe_bf16_fused_bwd_gather requires scale_before_down_proj=True"
+      )
+    if self.roe_gmm_token_layout and not (
+        self.scale_before_down_proj
+        and getattr(self.token_dispatcher, "ep_overflow_mode", "") == "chunked"
+        and getattr(self.inner_experts, "use_gmm_v2", False)
+    ):
+      raise ValueError(
+          "roe_gmm_token_layout only changes the dropless chunked gmm_v2 RoE"
+          " path; it needs scale_before_down_proj=True,"
+          " ep_overflow_mode='chunked' and use_gmm_v2=True"
       )
     if not self.scale_before_down_proj:
       return
@@ -3592,6 +3606,7 @@ class TpuRoutedExperts(RoutedExperts):
           ),
           fp32_dw_acc=self.accumulate_chunk_weight_grads_fp32,
           use_fused_bwd_gather=use_fused_bwd_gather,
+          gmm_token_layout=self.roe_gmm_token_layout,
           tilings=getattr(self.inner_experts, "gmm_v2_tilings", None),
       )
     return partial_GD, metadata

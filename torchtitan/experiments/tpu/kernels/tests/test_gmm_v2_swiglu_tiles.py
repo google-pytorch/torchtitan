@@ -1,13 +1,16 @@
 """CPU tests for TPU7x tile selection and config wiring of gmm_v2/tgmm_v2 SwiGLU."""
 
 from dataclasses import dataclass
+import types
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax.numpy as jnp
+import torch
 
 from torchtitan.experiments.tpu.components import expert_parallel
+from torchtitan.experiments.tpu.components import grouped_experts
 from torchtitan.experiments.tpu.components.grouped_experts import (
     GmmV2SwigluTilings,
     TpuGroupedExperts,
@@ -732,6 +735,59 @@ class ResolveTilesTest(parameterized.TestCase):
       self.assertFalse(routed._supports_fused_bwd_gather_or_warn(256, 64, 256))
     self.assertLen(cm.output, 1)
     self.assertIn("falling back to unfused gmm_v2 backward", cm.output[0])
+
+  def test_fused_bwd_gather_check_traces_with_fullgraph(self):
+    routed = TpuRoutedExperts.Config(
+        inner_experts=TpuGroupedExperts.Config(
+            dim=7168,
+            hidden_dim=2048,
+            num_experts=4,
+            use_pallas_grouped_mm=True,
+            use_gmm_v2=True,
+        ),
+        token_dispatcher=TpuAllToAllTokenDispatcher.Config(
+            num_experts=4,
+            top_k=2,
+        ),
+        scale_before_down_proj=True,
+        roe_bf16_fused_bwd_gather=True,
+    ).build()
+    # Like the real pybind query, Dynamo cannot trace this one.
+    tpu_info = torch._dynamo.disable(
+        lambda: types.SimpleNamespace(vmem_capacity_bytes=64 * 1024**2)
+    )
+
+    def check(x):
+      supported = routed._supports_fused_bwd_gather_or_warn(4096, 2048, 7168)
+      return x + 1 if supported else x
+
+    torch._dynamo.reset()
+    with mock.patch.object(bf16_bwd_gather.pltpu, "get_tpu_info", tpu_info):
+      out = torch.compile(check, fullgraph=True, backend="eager")(
+          torch.zeros(1)
+      )
+    torch._dynamo.reset()
+    self.assertEqual(out.item(), 1.0)
+
+  def test_grouped_experts_bf16_gather_limit_traces_with_fullgraph(self):
+    tpu_info = torch._dynamo.disable(
+        lambda: types.SimpleNamespace(vmem_capacity_bytes=64 * 1024**2)
+    )
+
+    def check(x):
+      limit = grouped_experts.fused_bwd_gather_vmem_limit()
+      supported = bf16_bwd_gather.supports_bf16_bwd_gather(
+          4096, 2048, 7168, vmem_limit_bytes=limit
+      )
+      return x + 1 if supported else x
+
+    torch._dynamo.reset()
+    with mock.patch.object(bf16_bwd_gather.pltpu, "get_tpu_info", tpu_info):
+      out = torch.compile(check, fullgraph=True, backend="eager")(
+          torch.zeros(1)
+      )
+    torch._dynamo.reset()
+    self.assertEqual(out.item(), 1.0)
 
 
 if __name__ == "__main__":

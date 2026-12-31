@@ -3459,12 +3459,14 @@ class TpuRoutedExperts(RoutedExperts):
       self, size_m: int, size_f: int, size_d: int
   ) -> bool:
     """Checks ``linear_bwd_dgrad_bf16`` support and warns once on fallback."""
+    from torchtitan.experiments.tpu.components.grouped_experts import (  # pylint: disable=g-import-not-at-top
+        fused_bwd_gather_vmem_limit,
+    )
     from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
-        _default_vmem_limit_bytes,
         supports_bf16_bwd_gather,
     )
 
-    vmem_limit = _default_vmem_limit_bytes()
+    vmem_limit = fused_bwd_gather_vmem_limit()
     if supports_bf16_bwd_gather(
         size_m, size_f, size_d, vmem_limit_bytes=vmem_limit
     ):

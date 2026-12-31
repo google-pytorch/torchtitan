@@ -105,6 +105,20 @@ def _native_weight_sharding(
     return replace(config, state_shardings=state_shardings)
 
 
+@torch._dynamo.assume_constant_result
+def fused_bwd_gather_vmem_limit() -> int | None:
+    """The fused backward gather's VMEM budget, a constant to Dynamo.
+
+    It asks the TPU through a pybind call (``pltpu.get_tpu_info``), which
+    Dynamo cannot trace.
+    """
+    from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
+        _default_vmem_limit_bytes,
+    )
+
+    return _default_vmem_limit_bytes()
+
+
 class RoeFusedCombine(NamedTuple):
     """Metadata for BF16 RoE fused combine + backward gather (`roe_bf16_fused_bwd_gather`)."""
 
@@ -828,7 +842,10 @@ class TpuGroupedExperts(GroupedExperts):
                 )
 
                 if not supports_bf16_bwd_gather(
-                    x_RD.shape[0], w2_EKN.shape[1], x_RD.shape[1]
+                    x_RD.shape[0],
+                    w2_EKN.shape[1],
+                    x_RD.shape[1],
+                    vmem_limit_bytes=fused_bwd_gather_vmem_limit(),
                 ):
                     raise ValueError(
                         "BF16 fused backward gather does not support shape"
@@ -1202,6 +1219,7 @@ __all__ = [
     "RoeFusedCombine",
     "TpuGroupedExperts",
     "TpuGroupedExpertsConverter",
+    "fused_bwd_gather_vmem_limit",
     "grouped_linears_to_tpu_experts",
     "paired_grouped_mm_fused_dinput",
 ]

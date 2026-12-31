@@ -94,9 +94,11 @@ class Bf16GatherGateConfig:
   max_rows: int = 1024
   w_buffers: int = 2
   x_buffers: int = 1
+  out_buffers: int = 2
   row_bucket: int = 256
   dot_m_step: int = 256
   tile_k: int = 1024
+  dot_k: int = 0
   split: str = "min_tail"
   min_tail: int = 512
   relayout_mode: str = "vmem_2d"
@@ -249,11 +251,14 @@ class _StaticConfig:
   row_bucket: int
   dot_m_step: int
   buckets: tuple[int, ...]
+  tail_buckets_1024: tuple[int, ...]
   w_buffers: int
   x_buffers: int
+  out_buffers: int
   tile_k: int
   tile_d0: int
   num_k: int
+  dot_k: int
   idx_window: int
   max_win_start: int
   split: str
@@ -314,17 +319,19 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
   tile_k = st.tile_k
   tile_d0 = st.tile_d0
   w_buffers = st.w_buffers
+  out_buffers = st.out_buffers
 
   # meta_ref layout:
   # [0]: num_visits
-  # [1]: out_pending_0 (rows in flight on panel oslot 0)
-  # [2]: out_pending_1 (rows in flight on panel oslot 1)
-  # [3]: wslot_base (starting w_buf slot for current visit when num_panels % wb != 0)
-  # [4]: x_out_pending (rows in flight from x2d_buf -> x_out_hbm)
+  # [1]: wslot_base (starting w_buf slot for current visit when num_panels % wb != 0)
+  # [2]: x_out_pending (rows in flight from x2d_buf -> x_out_hbm)
+  # [3]: oslot_base (starting out slot for current visit when num_panels % ob != 0)
+  # [4 .. 4 + out_buffers - 1]: out_pending (rows in flight per panel oslot)
   num_visits_i = 0
-  opending_i = 1
-  wbase_i = 3
-  xpending_i = 4
+  wbase_i = 1
+  xpending_i = 2
+  obase_i = 3
+  opending_i = 4
 
   def _window(g):
     row = start_ref[0] + v2m_ref[g]
@@ -456,10 +463,11 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
         min_tail=st.min_tail,
     )
     meta_ref[num_visits_i] = num_v0
-    meta_ref[opending_i + 0] = jnp.int32(0)
-    meta_ref[opending_i + 1] = jnp.int32(0)
     meta_ref[wbase_i] = jnp.int32(0)
     meta_ref[xpending_i] = jnp.int32(0)
+    meta_ref[obase_i] = jnp.int32(0)
+    for ob_i in range(out_buffers):
+      meta_ref[opending_i + ob_i] = jnp.int32(0)
     # Always await visit-0 index prefetch even when `num_v0 == 0` (all experts empty).
     _idx_copy(0, 0).wait()
 
@@ -579,6 +587,7 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
 
     # 4. Panel loop across `num_panels = F // panel_n` full-K weight panels.
     wbase = meta_ref[wbase_i]
+    obase = meta_ref[obase_i]
     col_step = min(pn, _MXU_COLS)
     keep_prev = lax.broadcasted_iota(jnp.int32, (_SUBLANE, pn), 0) < lo
     base_k_slot = x_slot * num_k
@@ -586,12 +595,24 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
     bucket_idx = jnp.int32(0)
     for b in st.buckets[:-1]:
       bucket_idx = bucket_idx + jnp.where(hi > b, jnp.int32(1), jnp.int32(0))
-    bucket_idx_1024 = jnp.where(hi > 1280, jnp.int32(1), jnp.int32(0))
+    bucket_idx_1024 = jnp.int32(0)
+    for b in st.tail_buckets_1024[:-1]:
+      bucket_idx_1024 = bucket_idx_1024 + jnp.where(
+          hi > 1024 + b, jnp.int32(1), jnp.int32(0)
+      )
 
     @pl.loop(0, num_panels)
     @jax.named_scope("panel")
     def _(p):
-      oslot = p % 2
+      orem = p % out_buffers
+      if num_panels % out_buffers == 0:
+        oslot = orem
+      else:
+        oslot = jnp.where(
+            obase + orem >= out_buffers,
+            obase + orem - out_buffers,
+            obase + orem,
+        )
       rem = p % w_buffers
       pf_rem = (p + w_buffers - 1) % w_buffers
       if num_panels % w_buffers == 0:
@@ -657,18 +678,36 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
 
             for c0 in range(0, pn, col_step):
               cs = slice(c0, c0 + col_step)
-              acc0 = lax.dot_general(
-                  lhs_m,
-                  w_buf[cur_wslot, 0, :, cs],
-                  (((1,), (0,)), ((), ())),
-                  preferred_element_type=jnp.float32,
-              )
-              acc1 = lax.dot_general(
-                  lhs_m,
-                  w_buf[cur_wslot, 1, :, cs],
-                  (((1,), (0,)), ((), ())),
-                  preferred_element_type=jnp.float32,
-              )
+              if st.dot_k == 0 or st.dot_k >= size_k:
+                acc0 = lax.dot_general(
+                    lhs_m,
+                    w_buf[cur_wslot, 0, :, cs],
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                acc1 = lax.dot_general(
+                    lhs_m,
+                    w_buf[cur_wslot, 1, :, cs],
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+              else:
+                acc0 = jnp.zeros((ms, col_step), jnp.float32)
+                acc1 = jnp.zeros((ms, col_step), jnp.float32)
+                for k0 in range(0, size_k, st.dot_k):
+                  ks_dot = slice(k0, k0 + st.dot_k)
+                  acc0 = acc0 + lax.dot_general(
+                      lhs_m[:, ks_dot],
+                      w_buf[cur_wslot, 0, ks_dot, cs],
+                      (((1,), (0,)), ((), ())),
+                      preferred_element_type=jnp.float32,
+                  )
+                  acc1 = acc1 + lax.dot_general(
+                      lhs_m[:, ks_dot],
+                      w_buf[cur_wslot, 1, ks_dot, cs],
+                      (((1,), (0,)), ((), ())),
+                      preferred_element_type=jnp.float32,
+                  )
               if is_fwd:
                 assert act_buf is not None and c_tile is not None
                 # Match tokamax gmm_v2_fusible(fuse_act="silu", f32) * row_scale:
@@ -693,10 +732,7 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
               for b in st.buckets
           ],
       )
-      if max_rows > 1024:
-        tail_buckets_1024 = tuple(
-            range(st.row_bucket, min(max_rows - 1024, 512) + 1, st.row_bucket)
-        )
+      if st.tail_buckets_1024:
 
         @pl.when(hi > 1024)
         def _():
@@ -704,7 +740,7 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
               bucket_idx_1024,
               [
                   functools.partial(_compute_range, base_m=1024, span_m=b)
-                  for b in tail_buckets_1024
+                  for b in st.tail_buckets_1024
               ],
           )
 
@@ -789,12 +825,19 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
           wbase + step_rem - w_buffers,
           wbase + step_rem,
       )
+    if num_panels % out_buffers != 0:
+      ostep_rem = num_panels % out_buffers
+      meta_ref[obase_i] = jnp.where(
+          obase + ostep_rem >= out_buffers,
+          obase + ostep_rem - out_buffers,
+          obase + ostep_rem,
+      )
 
   @pl.when(v == pl.num_programs(0) - 1)
   @jax.named_scope("epilogue")
   def _epilogue():
-    _wait_panel_out(0)
-    _wait_panel_out(1)
+    for ob_i in range(out_buffers):
+      _wait_panel_out(ob_i)
     _wait_x_out()
 
 
@@ -845,6 +888,10 @@ def _launch_bf16_gather_gate(
     )
   if cfg.x_buffers not in (1, 2):
     raise ValueError(f"x_buffers ({cfg.x_buffers}) must be 1 or 2.")
+  if cfg.out_buffers < 2 or cfg.out_buffers > min(4, num_panels):
+    raise ValueError(
+        f"out_buffers ({cfg.out_buffers}) must be in [2, {min(4, num_panels)}]."
+    )
   if cfg.split not in ("greedy", "even", "min_tail", "policy"):
     raise ValueError(f"Unsupported split {cfg.split!r}.")
   if cfg.relayout_mode not in ("vmem_2d", "direct_concat"):
@@ -855,8 +902,8 @@ def _launch_bf16_gather_gate(
     raise ValueError(f"size_m ({size_m}) must be positive.")
 
   max_rows = min(cfg.max_rows, _align_to(size_m, _SUBLANE))
-  if max_rows > 1536:
-    raise ValueError(f"max_rows ({max_rows}) must be <= 1536 in BF16.")
+  if max_rows > 2048:
+    raise ValueError(f"max_rows ({max_rows}) must be <= 2048 in BF16.")
   row_bucket = math.gcd(max_rows, cfg.row_bucket)
   if max_rows % _SUBLANE != 0 or row_bucket % _SUBLANE != 0:
     raise ValueError(
@@ -865,6 +912,11 @@ def _launch_bf16_gather_gate(
     )
   primary_max = min(max_rows, 1024)
   buckets = tuple(range(row_bucket, primary_max + 1, row_bucket))
+  tail_buckets_1024 = (
+      tuple(range(row_bucket, max_rows - 1024 + 1, row_bucket))
+      if max_rows > 1024
+      else ()
+  )
 
   tile_k = min(cfg.tile_k, size_k)
   tile_d0 = tile_k // LANES
@@ -874,6 +926,9 @@ def _launch_bf16_gather_gate(
       tile_d0, full_d0=size_k // LANES, pack=relayout.packing(x_all_3d.dtype)
   )
   num_k = size_k // tile_k
+  dot_k = cfg.dot_k
+  if dot_k != 0 and (size_k % dot_k != 0 or dot_k % LANES != 0):
+    raise ValueError(f"dot_k ({dot_k}) must divide size_k ({size_k}) and be a multiple of {LANES}.")
   use_vmem_2d = cfg.relayout_mode == "vmem_2d"
 
   padded_size_m = _align_to(size_m, _SUBLANE)
@@ -918,11 +973,14 @@ def _launch_bf16_gather_gate(
       row_bucket=row_bucket,
       dot_m_step=cfg.dot_m_step,
       buckets=buckets,
+      tail_buckets_1024=tail_buckets_1024,
       w_buffers=cfg.w_buffers,
       x_buffers=cfg.x_buffers,
+      out_buffers=cfg.out_buffers,
       tile_k=tile_k,
       tile_d0=tile_d0,
       num_k=num_k,
+      dot_k=dot_k,
       idx_window=idx_window,
       max_win_start=max_win_start,
       split=cfg.split,
@@ -932,7 +990,7 @@ def _launch_bf16_gather_gate(
 
   dma = pltpu.SemaphoreType.DMA
   scratch_shapes: list[Any] = [
-      pltpu.SMEM((8,), jnp.int32),  # meta_ref
+      pltpu.SMEM((16,), jnp.int32),  # meta_ref
       pltpu.SMEM((max_v + 1,), jnp.int32),  # v2m_ref
       pltpu.SMEM((max_v + 1,), jnp.int32),  # v2e_ref
       pltpu.SMEM((2 * idx_window,), jnp.int32),  # idx_smem
@@ -952,14 +1010,14 @@ def _launch_bf16_gather_gate(
     scratch_shapes.extend([
         pltpu.VMEM((2, max_rows, 1), jnp.float32),  # coef_buf
         dma((2,)),  # coef_sem
-        pltpu.VMEM((2, max_rows, panel_n), jnp.bfloat16),  # act_buf
-        dma((2,)),  # act_sem
+        pltpu.VMEM((cfg.out_buffers, max_rows, panel_n), jnp.bfloat16),  # act_buf
+        dma((cfg.out_buffers,)),  # act_sem
         pltpu.VMEM((num_panels, _SUBLANE, panel_n), jnp.bfloat16),  # partial_act
     ])
   if emit_bank:
     scratch_shapes.extend([
-        pltpu.VMEM((2, 2, max_rows, panel_n), jnp.bfloat16),  # bank_buf
-        dma((2, 2)),  # bank_sem
+        pltpu.VMEM((cfg.out_buffers, 2, max_rows, panel_n), jnp.bfloat16),  # bank_buf
+        dma((cfg.out_buffers, 2)),  # bank_sem
         pltpu.VMEM(
             (num_panels, 2, _SUBLANE, panel_n), jnp.bfloat16
         ),  # partial_bank

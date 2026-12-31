@@ -208,9 +208,11 @@ def _is_valid_tile_k(tile_k: int, size_d: int) -> bool:
   rows_per_tok = tile_d0 // 2
   return (
       tile_d0 % 2 == 0
-      and (tile_d0 % 8 == 0 or tile_k == size_d)
       and rows_per_tok > 0
-      and (rows_per_tok % 8 == 0 or 8 % rows_per_tok == 0)
+      and (
+          tile_d0 % 8 == 0
+          or (tile_k == size_d and 8 % rows_per_tok == 0)
+      )
   )
 
 

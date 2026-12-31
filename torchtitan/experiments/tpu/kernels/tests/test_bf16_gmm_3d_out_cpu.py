@@ -36,7 +36,7 @@ class Bf16Gmm3dOutCpuTest(parameterized.TestCase):
       tm_w2, tn_w2, br_w2, wb_w2 = bf16_gmm_3d_out._resolve_3d_tiles(
           65536, 2048, 7168, transpose_rhs=False
       )
-      self.assertEqual((tm_w2, tn_w2, br_w2, wb_w2), (1024, 2048, 256, 2))
+      self.assertEqual((tm_w2, tn_w2, br_w2, wb_w2), (768, 3072, 256, 2))
       pad_w2 = tm_w2 + 16
       vmem_w2 = (
           2 * pad_w2 * 2048 * 2

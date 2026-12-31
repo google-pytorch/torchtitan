@@ -661,24 +661,22 @@ def _call_bf16_gather_gate_fwd(
     *,
     cap: int,
 ) -> jax.Array:
-  """Calls ``bf16_gather_gate_swiglu_fwd`` with TPU7x-tuned ``pn=512, direct_concat``."""
+  """Calls ``bf16_gather_gate_swiglu_fwd`` with TPU7x-tuned ``pn=256, xb=2, tk=7168, mr=1536, direct_concat``."""
   from torchtitan.experiments.tpu.kernels.bf16_gather_gate_gmm import (  # pylint: disable=g-import-not-at-top
       Bf16GatherGateConfig,
       bf16_gather_gate_swiglu_fwd,
   )
 
+  size_k = w13.shape[1]
   half_n = w13.shape[2] // 2
-  if half_n >= 1024 and half_n % 512 == 0:
-    pn = 512
-  elif half_n >= 512 and half_n % 256 == 0:
-    pn = 256
-  else:
-    pn = 128
+  pn = 256 if (half_n >= 512 and half_n % 256 == 0) else 128
+  use_dsv3_tiles = _is_tpu7x_or_newer() and size_k == 7168 and pn == 256
   cfg = Bf16GatherGateConfig(
       panel_n=pn,
-      max_rows=1024,
+      max_rows=(1536 if (use_dsv3_tiles and cap >= 1536) else 1024),
       w_buffers=2,
-      x_buffers=1,
+      x_buffers=(2 if use_dsv3_tiles else 1),
+      tile_k=(7168 if use_dsv3_tiles else 1024),
       row_bucket=256,
       split="min_tail",
       min_tail=512,
@@ -705,21 +703,24 @@ def _call_bf16_gather_gate_remat_and_x(
     *,
     cap: int,
 ) -> tuple[jax.Array, jax.Array]:
-  """Calls ``bf16_gather_gate_remat_and_x`` with TPU7x-tuned ``pn=256, vmem_2d``."""
+  """Calls ``bf16_gather_gate_remat_and_x`` with TPU7x-tuned ``pn=256, mr=1536, tk=7168, greedy, vmem_2d``."""
   from torchtitan.experiments.tpu.kernels.bf16_gather_gate_gmm import (  # pylint: disable=g-import-not-at-top
       Bf16GatherGateConfig,
       bf16_gather_gate_remat_and_x,
   )
 
+  size_k = w13.shape[1]
   half_n = w13.shape[2] // 2
   pn = 256 if (half_n >= 512 and half_n % 256 == 0) else 128
+  use_dsv3_tiles = _is_tpu7x_or_newer() and size_k == 7168 and pn == 256 and cap >= 1536
   cfg = Bf16GatherGateConfig(
       panel_n=pn,
-      max_rows=1024,
+      max_rows=(1536 if use_dsv3_tiles else 1024),
       w_buffers=2,
       x_buffers=1,
+      tile_k=(7168 if (size_k == 7168 and _is_tpu7x_or_newer()) else 1024),
       row_bucket=256,
-      split="min_tail",
+      split=("greedy" if use_dsv3_tiles else "min_tail"),
       min_tail=512,
       relayout_mode="vmem_2d",
   )
@@ -735,6 +736,23 @@ def _call_bf16_gather_gate_remat_and_x(
   )
   assert isinstance(res, tuple)
   return res
+
+
+def _resolve_bf16_dgrad_tiles(size_m: int, d_model: int, f_dim: int) -> Any:
+  """Selects TPU7x-tuned `Bf16DgradTiles` for DeepSeek-V3 W2 dgrad (`D=7168, F=2048`)."""
+  if _is_tpu7x_or_newer() and d_model == 7168 and f_dim == 2048 and size_m >= 1024:
+    from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
+        Bf16DgradTiles,
+    )
+
+    return Bf16DgradTiles(
+        tile_rows=288,
+        bucket_rows=288,
+        tile_n=1024,
+        tile_k=7168,
+        stream_w=True,
+    )
+  return None
 
 
 def _can_use_bf16_gmm_3d_out(
@@ -1284,7 +1302,7 @@ def _gmm_v2_swiglu_combine_bwd(
       w2,
       group_sizes,
       pre_act_r2f,
-      row_scale,
+      row_scale,      tiles=_resolve_bf16_dgrad_tiles(size_m, d_model, f_dim),
   )
   dx = _call_gmm_v2(
       dgate_up_r2f,
@@ -1546,7 +1564,7 @@ def _gmm_v2_swiglu_fused_bwd_gather_impl(
       w2,
       group_sizes,
       pre_act_r2f,
-      row_scale,
+      row_scale,      tiles=_resolve_bf16_dgrad_tiles(size_m, d_model, f_dim),
   )
   if dx_out_3d and _can_use_bf16_gmm_3d_out(
       dgate_up_r2f, w13, d_model, transpose_rhs=True

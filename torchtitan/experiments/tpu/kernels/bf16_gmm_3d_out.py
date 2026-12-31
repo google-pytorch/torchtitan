@@ -67,7 +67,7 @@ def _resolve_3d_tiles(
   #   VMEM, 3 buckets) -> 7.32-7.57 ms vs 8.53-9.08 ms gmm_v2+repack.
   if size_d == 7168 and size_m >= 1024 and vmem_cap >= 60 * 1024 * 1024:
     if not transpose_rhs and size_k == 2048:
-      return 1024, 2048, 256, 2
+      return 768, 3072, 256, 2
     if transpose_rhs and size_k == 4096:
       return 512, 2048, 256, 2
 

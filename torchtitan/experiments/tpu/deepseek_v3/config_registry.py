@@ -927,10 +927,15 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
     (``num_k=1``) DeepSeek-V3 TPU7x tiles and fused BF16 RoE forward/backward
     gathers (``ep_roe_bf16_fused_fwd_gather``, ``ep_roe_bf16_fused_bwd_gather``).
   - Lineage-aligned dropless Ring-of-Experts (``ep_capacity_factor=2.0``,
-    ``ep_overflow_mode="chunked"``, ``ep_chunk_dw_fp32=True``), accumulating
-    expert weight gradients in FP32 across chunk 0 and overflow tail windows.
-  - Splash-attention LPT microbatch balancing (``balance_attention_window=256``)
-    and ``TT_MLA_SPLASH_FWD_BLOCK=512``.
+    ``ep_overflow_mode="chunked"``), using single-launch 2-microbatch FP32
+    ``bf16_tgmm_2mb_f32`` + FP32 overflow-tail ``dW`` accumulation
+    (``fuse_tgmm_v2_dw_accum=True``, ``ep_chunk_dw_fp32=False``) on ``<= 2``
+    sequences/core (``gbs1024``) and ``ep_chunk_dw_fp32=True``
+    (``fuse_tgmm_v2_dw_accum=False``) on ``4`` sequences/core (``gbs2048``).
+  - Splash-attention LPT microbatch balancing (``balance_attention_window=256``),
+    ``TT_MLA_SPLASH_FWD_BLOCK=512`` / ``TT_MLA_SPLASH_BWD_BLOCK=512``,
+    ``PallasCrossEntropyLoss`` ``fwd_block_sizes=(2048, 1024, 2048)``, and
+    ``xla_tpu_enable_sparse_core_reduce_scatter_padding=true``.
   - SparseCore pins: EP token all-gathers and EP reduce-scatters on SC0;
     expert-FSDP and 512-way dense weight all-gathers and expert weight-gradient
     reduce-scatters on SC1, plus ``"fsdp_rs"`` splitting deferred 512-way dense
@@ -966,7 +971,10 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   tpu = config.tpu_config
   tpu.ep_capacity_factor = 2.0
   tpu.ep_overflow_mode = "chunked"
-  tpu.ep_chunk_dw_fp32 = True
+  # When fuse_tgmm_v2_dw_accum is active (<= 2 sequences/core), bf16_tgmm_2mb_f32
+  # accumulates dW13/dW2 across both microbatches in FP32 VMEM and outputs FP32
+  # directly; keep ep_chunk_dw_fp32=False so FX matches the bf16 -> cast(f32) chain.
+  tpu.ep_chunk_dw_fp32 = not is_small_batch
   tpu.ep_roe_bf16_fused_bwd_gather = True
   tpu.ep_roe_bf16_fused_fwd_gather = True
   tpu.log_required_ep_capacity_factor = False
@@ -1021,6 +1029,7 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.compile.scan_backward_drop_pipeline_ties = True
   config.compile.scan_backward_drop_pipeline_ties_fence_gather_inputs = True
   config.compile.scan_backward_ep_prefetch = True
+  config.compile.fuse_tgmm_v2_dw_accum = is_small_batch
   config.compile.scan_fuse_fp32_grad_accum = True
   config.compile.scan_replicate_1d_params = True
   config.compile.scan_moe_cross_layer = True

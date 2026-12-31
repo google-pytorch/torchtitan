@@ -2111,6 +2111,581 @@ def _gmm_v2_swiglu_chunked_combine_bwd(
   )
 
 
+def _gmm_v2_swiglu_fused_bwd_dgrad_only_impl(
+    grad_partial_3d: jax.Array,
+    tok_ids: jax.Array,
+    start: jax.Array | int,
+    x: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    group_sizes: jax.Array,
+    row_scale: jax.Array,
+    *,
+    tile_spec: str = "",
+    dx_out_3d: bool = False,
+    pre_act_r2f: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Fused BF16 backward dgrad without `tgmm_v2` `dW` launches."""
+  from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
+      linear_bwd_dgrad_bf16,
+  )
+
+  size_m, d_model = x.shape
+  f_dim = w2.shape[1]
+  _, w13_remat, _, _, w13_dgrad, _, _ = _resolve_tiles(
+      size_m, d_model, f_dim, tile_spec
+  )
+  if pre_act_r2f is None:
+    pre_act_r2f = _call_gmm_v2(
+        x,
+        w13,
+        group_sizes,
+        tile_info=w13_remat,
+        preferred_element_type=x.dtype,
+    )
+  dgate_up_r2f, d_row_scale_m1, hidden_rf, dout_2d = linear_bwd_dgrad_bf16(
+      grad_partial_3d,
+      tok_ids,
+      start,
+      w2,
+      group_sizes,
+      pre_act_r2f,
+      row_scale,
+      tiles=_resolve_bf16_dgrad_tiles(size_m, d_model, f_dim),
+  )
+  if dx_out_3d and _can_use_bf16_gmm_3d_out(
+      dgate_up_r2f, w13, d_model, transpose_rhs=True
+  ):
+    from torchtitan.experiments.tpu.kernels.bf16_gmm_3d_out import (  # pylint: disable=g-import-not-at-top
+        bf16_gmm_3d_out,
+    )
+
+    dx = bf16_gmm_3d_out(
+        dgate_up_r2f, w13, group_sizes, transpose_rhs=True
+    )
+  else:
+    dx = _call_gmm_v2(
+        dgate_up_r2f,
+        w13,
+        group_sizes,
+        transpose_rhs=True,
+        tile_info=w13_dgrad,
+        preferred_element_type=grad_partial_3d.dtype,
+    )
+  d_row_scale = d_row_scale_m1.reshape(row_scale.shape).astype(row_scale.dtype)
+  return dx, d_row_scale, dgate_up_r2f, hidden_rf, dout_2d
+
+
+def _chunked_combine_dgrad_and_ovf_dw_impl(
+    grad_partial_GD: jax.Array,
+    x_all_GD: jax.Array,
+    scores_flat_M: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    local_group_sizes_e: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    window_slot_order_cap: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    window_scores_cap: jax.Array,
+    slot_order_M: jax.Array,
+    unclamped_group_sizes_e: jax.Array,
+    overflow_start_count_2: jax.Array,
+    scores_sorted_M: jax.Array,
+    cap: int,
+    tail_cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int,
+    reduce_block_size: int,
+    zero_pad_tail: bool,
+    use_window_scores: bool,
+    use_sorted_scores: bool,
+    fp32_dw_acc: bool,
+    use_fused_bwd_gather: bool,
+    use_fused_fwd_gather: bool,
+    tile_spec: str,
+    *,
+    dw13_ovf_init: jax.Array | None = None,
+    dw2_ovf_init: jax.Array | None = None,
+    has_ovf_init: jax.Array | None = None,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  """Dropless RoE activation/score backward exporting chunk-0 operands + FP32 overflow tail `dW`."""
+  del fp32_dw_acc
+  from torchtitan.experiments.tpu.kernels.ragged_gather_tc import (  # pylint: disable=g-import-not-at-top
+      RaggedGatherReduceMetadata,
+      _repack_2d_to_3d_valid_tc,
+      _roe_gather_2d_impl,
+      ragged_gather_reduce_tc,
+  )
+
+  x_out_3d = x_all_GD.ndim == 3
+  if x_out_3d:
+    _, dim0, dim1 = x_all_GD.shape
+    d_model = dim0 * dim1
+    x_all_3d = x_all_GD
+  else:
+    d_model = x_all_GD.shape[1]
+    x_all_3d = x_all_GD.reshape(num_out_tokens, d_model // 128, 128)
+  if grad_partial_GD.ndim == 3:
+    grad_partial_3d = grad_partial_GD
+  else:
+    grad_partial_3d = grad_partial_GD.reshape(num_out_tokens, d_model // 128, 128)
+
+  count_0 = start_count_2[1]
+  if use_fused_fwd_gather and _can_use_bf16_gather_gate(x_all_3d, w13, cap):
+    pre_act_0, x_0 = _call_bf16_gather_gate_remat_and_x(
+        x_all_3d,
+        token_ids_sorted_cap,
+        start_count_2[0],
+        w13,
+        local_group_sizes_e,
+        cap=cap,
+    )
+  else:
+    pre_act_0 = None
+    x_0 = _roe_gather_2d_impl(
+        x_all_3d,
+        token_ids_sorted_cap,
+        start_count_2[0],
+        count_0,
+        cap=cap,
+        gather_block_size=gather_block_size,
+        zero_pad_tail=zero_pad_tail,
+    )
+  row_scale_0 = _chunk0_row_scales(
+      scores_flat_M,
+      window_slot_order_cap,
+      window_scores_cap,
+      count_0,
+      cap=cap,
+      use_window_scores=use_window_scores,
+  )
+  dx_0_rows, d_row_scale_0, dgate_up_0, hidden_0, dout_0 = (
+      _gmm_v2_swiglu_fused_bwd_dgrad_only_impl(
+          grad_partial_3d,
+          token_ids_sorted_cap,
+          start_count_2[0],
+          x_0,
+          w13,
+          w2,
+          local_group_sizes_e,
+          row_scale_0,
+          tile_spec=tile_spec,
+          dx_out_3d=True,
+          pre_act_r2f=pre_act_0,
+      )
+  )
+  meta_0 = RaggedGatherReduceMetadata(
+      src_rows=src_rows,
+      tokens=tokens,
+      blocks=blocks,
+      block_size=reduce_block_size,
+      num_indices=token_ids_sorted_cap.shape[0],
+  )
+  dx_0_in_3d = (
+      dx_0_rows
+      if dx_0_rows.ndim == 3
+      else _repack_2d_to_3d_valid_tc(dx_0_rows, count_0)
+  )
+  dx_0_3d = ragged_gather_reduce_tc(
+      dx_0_in_3d,
+      meta_0,
+      num_out_tokens=num_out_tokens,
+      top_k=top_k,
+      weights=None,
+  )
+  dx_0 = dx_0_3d if x_out_3d else dx_0_3d.reshape(num_out_tokens, d_model)
+
+  m = scores_flat_M.shape[0]
+  if cap > 0 and m > 0:
+    iota_cap = jnp.arange(cap, dtype=jnp.int32)
+    valid_cap = iota_cap < count_0
+    dw_valid_0 = jnp.where(valid_cap, d_row_scale_0.astype(jnp.float32), 0.0)
+    slot_r_0 = jnp.clip(window_slot_order_cap, 0, m - 1)
+    scatter_idx_0 = jnp.where(valid_cap, slot_r_0, m + iota_cap)
+    d_scores_0 = (
+        jnp.zeros((m + cap,), dtype=jnp.float32)
+        .at[scatter_idx_0]
+        .set(dw_valid_0, unique_indices=True)[:m]
+    )
+  else:
+    d_scores_0 = jnp.zeros((m,), dtype=jnp.float32)
+
+  from torchtitan.experiments.tpu.kernels.bf16_bwd_gather import (  # pylint: disable=g-import-not-at-top
+      supports_bf16_bwd_gather,
+  )
+
+  tail_gather_block = min(gather_block_size, tail_cap)
+  use_fused_tail = use_fused_bwd_gather and supports_bf16_bwd_gather(
+      tail_cap, w2.shape[1], d_model
+  )
+  start_abs = overflow_start_count_2[0].astype(jnp.int32)
+  count_total = overflow_start_count_2[1].astype(jnp.int32)
+  slot_pad = jnp.pad(slot_order_M.astype(jnp.int32), (0, tail_cap))
+  scores_sorted_pad = (
+      jnp.pad(scores_sorted_M.astype(jnp.float32), (0, tail_cap))
+      if use_sorted_scores
+      else None
+  )
+  scores_f32 = None if use_sorted_scores else scores_flat_M.astype(jnp.float32)
+  dw13_init = (
+      jnp.zeros_like(w13, dtype=jnp.float32)
+      if dw13_ovf_init is None
+      else dw13_ovf_init.astype(jnp.float32)
+  )
+  dw2_init = (
+      jnp.zeros_like(w2, dtype=jnp.float32)
+      if dw2_ovf_init is None
+      else dw2_ovf_init.astype(jnp.float32)
+  )
+  prev_has_ovf = (
+      jnp.zeros((1,), dtype=jnp.int32)
+      if has_ovf_init is None
+      else has_ovf_init.astype(jnp.int32).reshape((1,))
+  )
+  cur_has_ovf = (count_total > cap).astype(jnp.int32).reshape((1,))
+
+  def _dgrad_ovf_body(carry):
+    start, dx_acc, ds_acc, dw13_acc, dw2_acc = carry
+    slots, valid, tok, gs, n_valid = _overflow_window_tables(
+        slot_pad,
+        unclamped_group_sizes_e,
+        count_total,
+        start,
+        start_offset=start_abs,
+        cap=tail_cap,
+        top_k=top_k,
+    )
+    x_w = _roe_gather_2d_impl(
+        x_all_3d,
+        tok,
+        jnp.int32(0),
+        n_valid,
+        cap=tail_cap,
+        gather_block_size=tail_gather_block,
+        zero_pad_tail=zero_pad_tail,
+    )
+    if m > 0:
+      if use_sorted_scores:
+        assert scores_sorted_pad is not None
+        w_rows = jnp.where(
+            valid,
+            jax.lax.dynamic_slice_in_dim(
+                scores_sorted_pad, start_abs + start, tail_cap, axis=0
+            ),
+            0.0,
+        )
+      else:
+        assert scores_f32 is not None
+        w_rows = jnp.where(
+            valid, scores_f32[jnp.where(valid, jnp.clip(slots, 0, m - 1), 0)], 0.0
+        )
+    else:
+      w_rows = jnp.zeros((tail_cap,), dtype=jnp.float32)
+    if use_fused_tail:
+      dx_w, dw13_acc, dw2_acc, d_w_rows = (
+          _gmm_v2_swiglu_fused_bwd_gather_impl(
+              grad_partial_3d,
+              tok,
+              jnp.int32(0),
+              x_w,
+              w13,
+              w2,
+              gs,
+              w_rows,
+              tile_spec=tile_spec,
+              dw13_partial_sum=dw13_acc,
+              dw2_partial_sum=dw2_acc,
+              dw_dtype=jnp.float32,
+          )
+      )
+    else:
+      dout_w = _roe_gather_2d_impl(
+          grad_partial_3d,
+          tok,
+          jnp.int32(0),
+          n_valid,
+          cap=tail_cap,
+          gather_block_size=tail_gather_block,
+          zero_pad_tail=False,
+      )
+      dx_w, dw13_acc, dw2_acc, d_w_rows = _gmm_v2_swiglu_bwd_impl(
+          dout_w,
+          x_w,
+          w13,
+          w2,
+          gs,
+          w_rows,
+          tile_spec=tile_spec,
+          dw13_accum=dw13_acc,
+          dw2_partial_sum=dw2_acc,
+          dw_dtype=jnp.float32,
+      )
+    assert d_w_rows is not None
+    dst_tok = jnp.where(valid, tok, num_out_tokens)
+    dx_acc = dx_acc.at[dst_tok].add(
+        dx_w.astype(dx_acc.dtype).reshape((tail_cap,) + dx_acc.shape[1:]),
+        mode="drop",
+    )
+    if m > 0:
+      dst_slot = jnp.where(valid, jnp.clip(slots, 0, m - 1), m)
+      ds_acc = ds_acc.at[dst_slot].add(
+          jnp.where(valid, d_w_rows.astype(jnp.float32), 0.0), mode="drop"
+      )
+    return start + tail_cap, dx_acc, ds_acc, dw13_acc, dw2_acc
+
+  _, dx_out, ds_out, dw13_ovf_out, dw2_ovf_out = jax.lax.while_loop(
+      lambda c: c[0] < count_total,
+      _dgrad_ovf_body,
+      (jnp.int32(cap), dx_0, d_scores_0, dw13_init, dw2_init),
+  )
+  has_ovf_out = jnp.maximum(prev_has_ovf, cur_has_ovf)
+  return (
+      dx_out.astype(x_all_GD.dtype),
+      ds_out.astype(scores_flat_M.dtype),
+      x_0.astype(jnp.bfloat16),
+      dgate_up_0.astype(jnp.bfloat16),
+      hidden_0.astype(jnp.bfloat16),
+      dout_0.astype(jnp.bfloat16),
+      dw13_ovf_out.astype(jnp.float32),
+      dw2_ovf_out.astype(jnp.float32),
+      has_ovf_out.astype(jnp.int32),
+  )
+
+
+@pallas.jax_op("tt_experts::gmm_v2_swiglu_chunked_combine_dgrad_only_bwd")
+def _gmm_v2_swiglu_chunked_combine_dgrad_only_bwd(
+    grad_partial_GD: jax.Array,
+    x_all_GD: jax.Array,
+    scores_flat_M: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    local_group_sizes_e: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    window_slot_order_cap: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    window_scores_cap: jax.Array,
+    slot_order_M: jax.Array,
+    unclamped_group_sizes_e: jax.Array,
+    overflow_start_count_2: jax.Array,
+    scores_sorted_M: jax.Array,
+    cap: int,
+    tail_cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int,
+    reduce_block_size: int,
+    zero_pad_tail: bool,
+    use_window_scores: bool,
+    use_sorted_scores: bool,
+    fp32_dw_acc: bool,
+    use_fused_bwd_gather: bool,
+    use_fused_fwd_gather: bool,
+    tile_spec: str,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _chunked_combine_dgrad_and_ovf_dw_impl(
+      grad_partial_GD,
+      x_all_GD,
+      scores_flat_M,
+      w13,
+      w2,
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      src_rows,
+      tokens,
+      blocks,
+      window_scores_cap,
+      slot_order_M,
+      unclamped_group_sizes_e,
+      overflow_start_count_2,
+      scores_sorted_M,
+      cap,
+      tail_cap,
+      num_out_tokens,
+      top_k,
+      gather_block_size,
+      reduce_block_size,
+      zero_pad_tail,
+      use_window_scores,
+      use_sorted_scores,
+      fp32_dw_acc,
+      use_fused_bwd_gather,
+      use_fused_fwd_gather,
+      tile_spec,
+  )
+
+
+@pallas.jax_op(
+    "tt_experts::gmm_v2_swiglu_chunked_combine_dgrad_only_bwd_ovf_accum"
+)
+def _gmm_v2_swiglu_chunked_combine_dgrad_only_bwd_ovf_accum(
+    grad_partial_GD: jax.Array,
+    x_all_GD: jax.Array,
+    scores_flat_M: jax.Array,
+    w13: jax.Array,
+    w2: jax.Array,
+    local_group_sizes_e: jax.Array,
+    token_ids_sorted_cap: jax.Array,
+    window_slot_order_cap: jax.Array,
+    start_count_2: jax.Array,
+    src_rows: jax.Array,
+    tokens: jax.Array,
+    blocks: jax.Array,
+    window_scores_cap: jax.Array,
+    slot_order_M: jax.Array,
+    unclamped_group_sizes_e: jax.Array,
+    overflow_start_count_2: jax.Array,
+    scores_sorted_M: jax.Array,
+    cap: int,
+    tail_cap: int,
+    num_out_tokens: int,
+    top_k: int,
+    gather_block_size: int,
+    reduce_block_size: int,
+    zero_pad_tail: bool,
+    use_window_scores: bool,
+    use_sorted_scores: bool,
+    fp32_dw_acc: bool,
+    use_fused_bwd_gather: bool,
+    use_fused_fwd_gather: bool,
+    tile_spec: str,
+    dw13_ovf_init: jax.Array,
+    dw2_ovf_init: jax.Array,
+    has_ovf_init: jax.Array,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+  return _chunked_combine_dgrad_and_ovf_dw_impl(
+      grad_partial_GD,
+      x_all_GD,
+      scores_flat_M,
+      w13,
+      w2,
+      local_group_sizes_e,
+      token_ids_sorted_cap,
+      window_slot_order_cap,
+      start_count_2,
+      src_rows,
+      tokens,
+      blocks,
+      window_scores_cap,
+      slot_order_M,
+      unclamped_group_sizes_e,
+      overflow_start_count_2,
+      scores_sorted_M,
+      cap,
+      tail_cap,
+      num_out_tokens,
+      top_k,
+      gather_block_size,
+      reduce_block_size,
+      zero_pad_tail,
+      use_window_scores,
+      use_sorted_scores,
+      fp32_dw_acc,
+      use_fused_bwd_gather,
+      use_fused_fwd_gather,
+      tile_spec,
+      dw13_ovf_init=dw13_ovf_init,
+      dw2_ovf_init=dw2_ovf_init,
+      has_ovf_init=has_ovf_init,
+  )
+
+
+def _bf16_tgmm_2mb_f32_fenced_impl(
+    lhs_0: jax.Array,
+    rhs_0: jax.Array,
+    gs_0: jax.Array,
+    lhs_1: jax.Array,
+    rhs_1: jax.Array,
+    gs_1: jax.Array,
+    dw_ovf: jax.Array,
+    has_ovf: jax.Array,
+    fence_anchor: jax.Array,
+) -> jax.Array:
+  """Single-launch 2-MB BF16->FP32 TGMM fenced after attention backward, plus FP32 overflow tail `dW`."""
+  from torchtitan.experiments.tpu.kernels.bf16_tgmm_2mb import (  # pylint: disable=g-import-not-at-top
+      bf16_tgmm_2mb_f32,
+  )
+
+  _, gs_0_fenced = jax.lax.optimization_barrier((fence_anchor, gs_0))
+  dw_chunk0 = bf16_tgmm_2mb_f32(
+      lhs_0,
+      rhs_0,
+      gs_0_fenced,
+      lhs_1,
+      rhs_1,
+      gs_1,
+  )
+  return jax.lax.cond(
+      jnp.any(has_ovf > 0),
+      lambda d: d + dw_ovf.astype(jnp.float32),
+      lambda d: d,
+      dw_chunk0,
+  )
+
+
+@pallas.jax_op("tt_experts::bf16_tgmm_2mb_f32_fenced")
+def _bf16_tgmm_2mb_f32_fenced(
+    lhs_0: jax.Array,
+    rhs_0: jax.Array,
+    gs_0: jax.Array,
+    lhs_1: jax.Array,
+    rhs_1: jax.Array,
+    gs_1: jax.Array,
+    dw_ovf: jax.Array,
+    has_ovf: jax.Array,
+    fence_anchor: jax.Array,
+) -> jax.Array:
+  return _bf16_tgmm_2mb_f32_fenced_impl(
+      lhs_0,
+      rhs_0,
+      gs_0,
+      lhs_1,
+      rhs_1,
+      gs_1,
+      dw_ovf,
+      has_ovf,
+      fence_anchor,
+  )
+
+
 def _setup_chunked_combine_context(ctx, inputs, output):
   del output
   (

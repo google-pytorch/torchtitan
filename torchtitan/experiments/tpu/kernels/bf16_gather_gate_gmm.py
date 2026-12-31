@@ -102,6 +102,8 @@ class Bf16GatherGateConfig:
   split: str = "min_tail"
   min_tail: int = 512
   relayout_mode: str = "vmem_2d"
+  use_1desc_wait: bool = True
+  xb1_prefetch_p: int = 0
   vmem_limit_bytes: int | None = None
 
 
@@ -264,6 +266,8 @@ class _StaticConfig:
   split: str
   min_tail: int
   relayout_mode: str
+  use_1desc_wait: bool = True
+  xb1_prefetch_p: int = 0
 
 
 def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
@@ -378,13 +382,20 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
   def _wait_rows(g, slot):
     """Waits for visit `g`'s gathered rows in `gbuf` slot `slot`."""
     n = v2m_ref[g + 1] - v2m_ref[g]
-    for b in reversed(range(max_rows.bit_length())):
-      size = 1 << b
+    if st.use_1desc_wait:
 
-      @pl.when((n & size) != 0)
-      def _(size=size):
-        rows = gbuf.at[pl.ds(slot * num_k, num_k), pl.ds(0, size)]
+      @pl.when(n > 0)
+      def _():
+        rows = gbuf.at[pl.ds(slot * num_k, num_k), pl.ds(0, n)]
         pltpu.make_async_copy(rows, rows, row_sem.at[slot]).wait()
+    else:
+      for b in reversed(range(max_rows.bit_length())):
+        size = 1 << b
+
+        @pl.when((n & size) != 0)
+        def _(size=size):
+          rows = gbuf.at[pl.ds(slot * num_k, num_k), pl.ds(0, size)]
+          pltpu.make_async_copy(rows, rows, row_sem.at[slot]).wait()
 
   def _coef_copy(g, slot):
     assert coef_hbm is not None and coef_buf is not None and coef_sem is not None
@@ -642,8 +653,9 @@ def _bf16_ws_gate_kernel(*refs, st: _StaticConfig):
         _start_w(pf_e, pf_p, pf_wslot)
 
       if st.x_buffers == 1 and use_vmem_2d:
+        pf_p = min(st.xb1_prefetch_p, max(0, num_panels - 1))
 
-        @pl.when(jnp.logical_and(p == 1, v + 1 < num_visits))
+        @pl.when(jnp.logical_and(p == pf_p, v + 1 < num_visits))
         @jax.named_scope("prefetch_x_xb1")
         def _():
           _start_rows(v + 1, jnp.int32(0))
@@ -986,6 +998,8 @@ def _launch_bf16_gather_gate(
       split=cfg.split,
       min_tail=cfg.min_tail,
       relayout_mode=cfg.relayout_mode,
+      use_1desc_wait=cfg.use_1desc_wait,
+      xb1_prefetch_p=cfg.xb1_prefetch_p,
   )
 
   dma = pltpu.SemaphoreType.DMA

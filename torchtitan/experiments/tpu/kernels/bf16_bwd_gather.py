@@ -11,21 +11,27 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused BF16 W2 backward: dY row gather + W2 dgrad + FP32 SwiGLU backward.
+"""Fused BF16 gathered W2 dgrad + FP32 SwiGLU * row_scale backward on Pallas TPU.
 
 Replaces five separate BF16 ops / HBM round-trips in the MoE expert backward:
-  1. `ragged_gather_tc_2d(grad_y)` -> `[M, D]` bf16
-  2. `pre_act[:, :F]` and `pre_act[:, F:]` HBM slices
-  3. `gmm_v2(dout, w2^T)` + SwiGLU backward -> `(d_gate, d_up, d_row_scale)`
-  4. `jnp.concatenate([d_gate, d_up], axis=-1)` -> `[M, 2F]` bf16
+  1. `dy_ag[indices[start : start + M]]` token gather (`[N, D//128, 128] -> [M, D]`),
+  2. 3D -> 2D lineage relayout of gathered `dY` (also emitted as `dy_out [M, D]`
+     for `tgmm_v2` `dW2 = hidden^T @ dy_out`),
+  3. Grouped `d_hidden = dy_out @ W2^T` (`[M, D] @ [E, F, D]^T -> [M, F]`, FP32 acc),
+  4. FP32 SwiGLU * `row_scale` backward producing `d_gate_up [M, 2F]` (BF16) and
+     `d_row_scale [M, 1]` (FP32), and
   5. SwiGLU recomputation inside `tgmm_v2` for `dW2` (by also emitting
      `hidden = bf16(silu(gate) * up * row_scale)` `[M, F]`).
 
-Because a BF16 `[F, D]` expert weight (28 MiB for F=2048, D=7168) cannot be
-double-buffered in TPU7x's 64 MiB VMEM alongside the activation tiles,
-`stream_w=True` keeps one `[F, D]` weight buffer in VMEM and streams the next
-expert's `[tile_n, D]` row blocks in asynchronously as the current expert's
-last tile finishes each block.
+TPU7x 1-buffer `vmem_2d` panel-streamed schedule
+(`tile_rows=512, bucket_rows=256, tile_n=1024, tile_k=7168, prefetch_p=0`):
+  - Single-buffers 3D gather `gbuf [1, 512, 56, 128]` (`7.0 MiB`) and 2D
+    relayout `x2d_buf [512, 7168]` (`7.0 MiB`), streaming `dy_out` immediately
+    after relayout and prefetching visit `gm + 1`'s scattered 3D rows at panel
+    `p = 0` across 100% (`2/2` panels) of visit `gm`'s MXU compute.
+  - Panel-loops `@pl.loop(0, F // tile_n)` with double-buffered panel outputs
+    (`ggo_buf`, `hid_buf`) and `128`-row strip-mined FP32 SwiGLU backward,
+    doubling `512`-row `W2` MXU reuse while fitting `~56.9 MiB << 63.94 MiB` VMEM.
 
 All arithmetic matches `_gmm_v2_swiglu_bwd_impl` (BF16 GEMM with FP32
 accumulation and FP32 SwiGLU + row_scale backward, zero FP8 quantization).
@@ -50,6 +56,7 @@ LANES = 128
 _SUBLANE = 32  # Row alignment of the 2D outputs.
 _IDX_ALIGN = 128  # Alignment of dynamic 1D int32 HBM slices.
 _ISSUE_UNROLL = 16  # Row gather DMAs issued per loop iteration.
+_MXU_COLS = 256  # TPU7x MXU column width.
 
 
 def _cdiv(a, b):
@@ -58,6 +65,31 @@ def _cdiv(a, b):
 
 def _floor_align(x: jax.Array) -> jax.Array:
   return (x // _SUBLANE) * _SUBLANE
+
+
+def _load_3d_chunk_as_2d(ref: Any, m0: int, tm: int, tile_d0: int) -> jax.Array:
+  """Loads tokens `[m0, m0 + tm)` from VMEM `[tile_rows, tile_d0, 128]` as 2D."""
+  pack = relayout.packing(ref.dtype)
+  rows_per_tok = tile_d0 // pack
+  x2d = ref.bitcast(jnp.uint32).reshape(-1, LANES)
+  stride = pack * rows_per_tok
+  base_row = m0 * rows_per_tok
+  cols: list[jax.Array] = []
+  for c in range(0, tile_d0, pack):
+    words = [
+        x2d[
+            pl.ds(
+                base_row + r * rows_per_tok + c // pack,
+                tm // pack,
+                stride=stride,
+            ),
+            :,
+        ]
+        for r in range(pack)
+    ]
+    for out in relayout._transpose_words(words):  # pylint: disable=protected-access
+      cols.append(pltpu.bitcast(out, ref.dtype))
+  return jnp.concatenate(cols, axis=-1)
 
 
 def max_tiles(num_experts: int, size_m: int, tile_rows: int) -> int:
@@ -88,12 +120,7 @@ def _fill_tiles(
     expert_first: Any = None,
     expert_count: Any = None,
 ) -> tuple[jax.Array, jax.Array]:
-  """Fills SMEM tables of the expert-aligned row tiles.
-
-  Tile j of expert e (rows [o, o + n)) covers rows [max(o, a + j * tile_rows),
-  min(o + n, a + (j + 1) * tile_rows)) with a = o rounded down to 32, so tiles
-  only start unaligned at expert boundaries.
-  """
+  """Fills SMEM tables of the expert-aligned row tiles (`_floor_align(cur) + tile_rows`)."""
   gm_to_m[0] = 0
 
   def fill_expert(e, carry):
@@ -138,26 +165,17 @@ def _fill_tiles(
 
 @dataclasses.dataclass(frozen=True)
 class Bf16DgradTiles:
-  """Tile sizes of `linear_bwd_dgrad_bf16`.
+  """Tile sizes of `linear_bwd_dgrad_bf16`."""
 
-  Attributes:
-    tile_rows: Rows per tile (multiple of 32 and of `bucket_rows`).
-    bucket_rows: Granularity of partial-tile compute buckets.
-    tile_n: Output columns of `d_hidden` (out of F) per matmul, SwiGLU bwd, and
-      weight-streaming block. Must divide F and be a multiple of 128.
-    tile_k: Gathered columns (out of D) per relayout block; `tile_k // 128` must
-      be a multiple of 8, or `tile_k == D`.
-    dot_k: Optional K-blocking inside the `dot_general` loop (0 = full D).
-    stream_w: Keep one `[F, D]` weight buffer in VMEM and stream the next
-      expert's `[tile_n, D]` blocks asynchronously on the expert's last tile.
-  """
-
-  tile_rows: int = 256
+  tile_rows: int = 512
   bucket_rows: int = 256
   tile_n: int = 1024
-  tile_k: int = 1024
+  tile_k: int = 7168
   dot_k: int = 0
   stream_w: bool = True
+  prefetch_p: int = 0
+  relayout_step: int = 256
+  swiglu_step: int = 128
 
 
 DEFAULT_BF16_DGRAD_TILES = Bf16DgradTiles()
@@ -176,28 +194,41 @@ def estimate_bf16_dgrad_vmem_bytes(
     size_d: int,
     tiles: Bf16DgradTiles,
 ) -> int:
-  """Estimates VMEM scratch bytes allocated by ``linear_bwd_dgrad_bf16``."""
+  """Estimates VMEM scratch bytes allocated by 1-buffer panel-streamed ``linear_bwd_dgrad_bf16``."""
   tile_rows = tiles.tile_rows
+  tile_n = (
+      math.gcd(min(tiles.tile_n, size_f), size_f)
+      if tiles.tile_n > 0
+      else size_f
+  )
   num_w_bufs = 1 if tiles.stream_w else 2
   bf16_bytes = 2
   f32_bytes = 4
-  gbuf = 2 * tile_rows * size_d * bf16_bytes
+  gbuf = tile_rows * size_d * bf16_bytes
   w_buf = num_w_bufs * size_f * size_d * bf16_bytes
   bank_buf = 2 * tile_rows * (2 * size_f) * bf16_bytes
   coef_buf = 2 * tile_rows * LANES * f32_bytes
-  ggo_buf = 2 * tile_rows * (2 * size_f) * bf16_bytes
+  ggo_buf = 2 * 2 * tile_rows * tile_n * bf16_bytes
+  partial_ggo = 2 * _SUBLANE * size_f * bf16_bytes
+  hid_buf = 2 * tile_rows * tile_n * bf16_bytes
+  partial_hid = _SUBLANE * size_f * bf16_bytes
   gc_buf = 2 * tile_rows * LANES * f32_bytes
-  hidden_buf = 2 * tile_rows * size_f * bf16_bytes
-  x2d_buf = 2 * tile_rows * size_d * bf16_bytes
+  partial_gc = _SUBLANE * LANES * f32_bytes
+  x2d_buf = tile_rows * size_d * bf16_bytes
+  partial_dy = _SUBLANE * size_d * bf16_bytes
   return (
       gbuf
       + w_buf
       + bank_buf
       + coef_buf
       + ggo_buf
+      + partial_ggo
+      + hid_buf
+      + partial_hid
       + gc_buf
-      + hidden_buf
+      + partial_gc
       + x2d_buf
+      + partial_dy
   )
 
 
@@ -256,6 +287,11 @@ def resolve_bf16_dgrad_tiles(
     return None
 
   tile_k = min(base.tile_k, size_d)
+  if auto_tiles and not _is_valid_tile_k(tile_k, size_d):
+    for cand_k in (size_d, 1024):
+      if _is_valid_tile_k(cand_k, size_d):
+        tile_k = cand_k
+        break
   if not _is_valid_tile_k(tile_k, size_d):
     return None
 
@@ -334,27 +370,26 @@ class _Bf16DgradStatic:
   row_blocks: int
   block_d0: int
   stream_w: bool
+  prefetch_p: int
+  relayout_step: int
+  swiglu_step: int
 
 
 def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
-  """Kernel body over grid `(max(num_tiles, 1),)`."""
+  """1-buffer `vmem_2d` panel-streamed kernel body over `(max(num_tiles, 1),)`."""
   (
-      # Scalar prefetch.
       gs_ref,
       start_ref,
-      # Inputs.
       idx_hbm,
       dy_hbm,
       w_hbm,
       bank_hbm,
       coef_hbm,
-      # Outputs.
       ggo_hbm,
       gc_hbm,
       hidden_hbm,
       dy_out_hbm,
-      # Scratch.
-      num_ref,
+      meta_ref,
       gm_to_m,
       gm_to_expert,
       gm_to_wload,
@@ -369,10 +404,17 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
       coef_buf,
       in_sem,
       ggo_buf,
+      ggo_sem,
+      partial_ggo,
+      hid_buf,
+      hid_sem,
+      partial_hid,
       gc_buf,
-      hidden_buf,
+      gc_sem,
+      partial_gc,
       x2d_buf,
-      out_sem,
+      dy_sem,
+      partial_dy,
   ) = refs
 
   gm = pl.program_id(0)
@@ -381,23 +423,32 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
   tile_k = st.tile_k
   tile_d0 = tile_k // LANES
   size_f = st.size_f
-  num_w_blocks = size_f // st.tile_n
+  num_panels = size_f // st.tile_n
+  relayout_m = math.gcd(st.relayout_step, st.bucket_rows)
+  swiglu_m = math.gcd(st.swiglu_step, st.bucket_rows)
+  col_step = min(_MXU_COLS, st.tile_n)
+
+  num_gm_i = 0
+  num_wl_i = 1
+  ppend_i = 2
+  dypend_i = 4
+  gcpend_i = 5
 
   def _window(g):
     row = start_ref[0] + gm_to_m[g]
     win = jnp.minimum(row // _IDX_ALIGN * _IDX_ALIGN, st.max_win_start)
     return win, row - win
 
-  def _idx_copy(g, wslot):
+  def _idx_copy(g, islot):
     win, _ = _window(g)
     return pltpu.make_async_copy(
         idx_hbm.at[pl.ds(pl.multiple_of(win, _IDX_ALIGN), st.idx_window)],
-        idx_smem.at[pl.ds(wslot * st.idx_window, st.idx_window)],
-        idx_sem.at[wslot],
+        idx_smem.at[pl.ds(islot * st.idx_window, st.idx_window)],
+        idx_sem.at[islot],
     )
 
-  def _start_rows(g, slot):
-    """Starts the row DMAs of tile g into gbuf slot, from index window g % 2."""
+  def _start_rows(g):
+    """Starts 16-way unrolled 3D row gather DMAs of visit `g` into `gbuf`."""
     m_s = gm_to_m[g]
     n = gm_to_m[g + 1] - m_s
     _, win_off = _window(g)
@@ -407,8 +458,8 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
     def _copy(src, dst):
       pltpu.make_async_copy(
           dy_hbm.at[pl.ds(src * st.row_blocks, st.row_blocks)],
-          gbuf.at[pl.ds(slot * st.row_blocks, st.row_blocks), pl.ds(dst, 1)],
-          row_sem.at[slot],
+          gbuf.at[pl.ds(0, st.row_blocks), pl.ds(dst, 1)],
+          row_sem.at[0],
       ).start()
 
     unroll = _ISSUE_UNROLL
@@ -425,23 +476,23 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
     def _(i):
       _copy(idx_smem[base + i], dst0 + i)
 
-  def _wait_rows(g, slot):
-    """Waits for the row DMAs of tile g into gbuf slot."""
+  def _wait_rows(g):
+    """Single dynamic-descriptor wait for visit `g`'s gathered 3D rows."""
     n = gm_to_m[g + 1] - gm_to_m[g]
-    for b in reversed(range(tile_rows.bit_length())):
-      size = 1 << b
 
-      @pl.when((n & size) != 0)
-      def _(size=size):
-        rows = gbuf.at[pl.ds(slot * st.row_blocks, st.row_blocks), pl.ds(0, size)]
-        pltpu.make_async_copy(rows, rows, row_sem.at[slot]).wait()
+    @pl.when(n > 0)
+    def _():
+      rows = gbuf.at[pl.ds(0, st.row_blocks), pl.ds(0, n)]
+      pltpu.make_async_copy(rows, rows, row_sem.at[0]).wait()
 
   in_pairs = ((bank_hbm, bank_buf), (coef_hbm, coef_buf))
 
   def _in_copies(g, slot):
     m_s = gm_to_m[g]
     a_s = pl.multiple_of(_floor_align(m_s), _SUBLANE)
-    fetch = pl.multiple_of(_cdiv(gm_to_m[g + 1] - a_s, _SUBLANE) * _SUBLANE, _SUBLANE)
+    fetch = pl.multiple_of(
+        _cdiv(gm_to_m[g + 1] - a_s, _SUBLANE) * _SUBLANE, _SUBLANE
+    )
     return tuple(
         pltpu.make_async_copy(
             hbm.at[pl.ds(a_s, fetch)],
@@ -452,61 +503,54 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
     )
 
   def _w_copy(e, wslot):
+    row = pl.multiple_of(e * size_f, size_f)
     return pltpu.make_async_copy(
-        w_hbm.at[pl.ds(pl.multiple_of(e * size_f, size_f), size_f)],
+        w_hbm.at[pl.ds(row, size_f)],
         w_buf.at[wslot],
         w_sem.at[wslot],
     )
 
-  def _w_block_copy(e, b):
-    row = pl.multiple_of(e * size_f + b * st.tile_n, st.tile_n)
+  def _w_block_copy(e, p):
+    row = pl.multiple_of(e * size_f + p * st.tile_n, st.tile_n)
     return pltpu.make_async_copy(
         w_hbm.at[pl.ds(row, st.tile_n)],
-        w_buf.at[0, pl.ds(b * st.tile_n, st.tile_n)],
-        w_sem.at[b],
+        w_buf.at[0, pl.ds(p * st.tile_n, st.tile_n)],
+        w_sem.at[p],
     )
 
-  out_pairs = (
-      (ggo_buf, ggo_hbm),
-      (gc_buf, gc_hbm),
-      (hidden_buf, hidden_hbm),
-      (x2d_buf, dy_out_hbm),
-  )
-
-  def _out_copies(g, slot):
-    m_s = gm_to_m[g]
-    m_e = gm_to_m[g + 1]
-    a_s = pl.multiple_of(_floor_align(m_s), _SUBLANE)
-    is_last = g == num_ref[0] - 1
-    end = jnp.where(is_last, _cdiv(m_e, _SUBLANE) * _SUBLANE, _floor_align(m_e))
-    n = pl.multiple_of(end - a_s, _SUBLANE)
-    copies = [
-        pltpu.make_async_copy(
-            buf.at[slot, pl.ds(0, n)],
-            hbm.at[pl.ds(a_s, n)],
-            out_sem.at[slot, j],
-        )
-        for j, (buf, hbm) in enumerate(out_pairs)
-    ]
-    return copies, n
-
-  def _start_outs(g, slot):
-    copies, n = _out_copies(g, slot)
+  def _wait_panel_out(oslot):
+    n = pl.multiple_of(meta_ref[ppend_i + oslot], _SUBLANE)
 
     @pl.when(n > 0)
     def _():
-      for c in copies:
-        c.start()
+      g0 = ggo_buf.at[oslot, 0, pl.ds(0, n)]
+      g1 = ggo_buf.at[oslot, 1, pl.ds(0, n)]
+      hb = hid_buf.at[oslot, pl.ds(0, n)]
+      pltpu.make_async_copy(g0, g0, ggo_sem.at[oslot, 0]).wait()
+      pltpu.make_async_copy(g1, g1, ggo_sem.at[oslot, 1]).wait()
+      pltpu.make_async_copy(hb, hb, hid_sem.at[oslot]).wait()
+      meta_ref[ppend_i + oslot] = jnp.int32(0)
 
-  def _wait_outs(g, slot):
-    copies, n = _out_copies(g, slot)
+  def _wait_dy_out():
+    n = pl.multiple_of(meta_ref[dypend_i], _SUBLANE)
 
     @pl.when(n > 0)
     def _():
-      for c in copies:
-        c.wait()
+      xb = x2d_buf.at[pl.ds(0, n), :]
+      pltpu.make_async_copy(xb, xb, dy_sem.at[0]).wait()
+      meta_ref[dypend_i] = jnp.int32(0)
+
+  def _wait_gc_out(gslot):
+    ng = pl.multiple_of(meta_ref[gcpend_i + gslot], _SUBLANE)
+
+    @pl.when(ng > 0)
+    def _():
+      gb = gc_buf.at[gslot, pl.ds(0, ng), :]
+      pltpu.make_async_copy(gb, gb, gc_sem.at[gslot]).wait()
+      meta_ref[gcpend_i + gslot] = jnp.int32(0)
 
   @pl.when(gm == 0)
+  @jax.named_scope("prologue")
   def _prologue():
     num_gm0, num_wload0 = _fill_tiles(
         gs_ref,
@@ -517,21 +561,23 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
         gm_to_wload=gm_to_wload,
         wload_to_expert=wload_to_expert,
     )
-    num_ref[0] = num_gm0
-    num_ref[1] = num_wload0
+    meta_ref[num_gm_i] = num_gm0
+    meta_ref[num_wl_i] = num_wload0
+    for k in range(2, 8):
+      meta_ref[k] = jnp.int32(0)
 
     @pl.when(num_gm0 > 0)
     def _():
       e0 = wload_to_expert[0]
       if st.stream_w:
-        for b in range(num_w_blocks):
-          _w_block_copy(e0, b).start()
+        for p in range(num_panels):
+          _w_block_copy(e0, p).start()
       else:
         _w_copy(e0, 0).start()
       idx_c = _idx_copy(0, 0)
       idx_c.start()
       idx_c.wait()
-      _start_rows(0, 0)
+      _start_rows(0)
       for c in _in_copies(0, 0):
         c.start()
 
@@ -539,10 +585,11 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
       def _():
         _idx_copy(1, 1).start()
 
-  num_gm = num_ref[0]
-  num_wload = num_ref[1]
+  num_gm = meta_ref[num_gm_i]
+  num_wload = meta_ref[num_wl_i]
 
   @pl.when(gm < num_gm)
+  @jax.named_scope("visit")
   def _step():
     slot = gm % 2
     m_s = gm_to_m[gm]
@@ -553,14 +600,28 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
     prev_gm = jnp.maximum(gm - 1, 0)
     is_new_expert = jnp.logical_or(gm == 0, e != gm_to_expert[prev_gm])
     has_next = gm + 1 < num_gm
-    next_gm = jnp.minimum(gm + 1, num_gm - 1)
     stream_next_w = jnp.logical_and(
-        jnp.logical_and(has_next, gm_to_expert[next_gm] != e),
+        jnp.logical_or(jnp.logical_not(has_next), gm_to_wload[gm + 1] != wload),
         wload + 1 < num_wload,
     )
 
+    a_s = _floor_align(m_s)
+    lo = m_s - a_s
+    hi = m_e - a_s
+    is_last_visit = gm == num_gm - 1
+    end_aligned = jnp.where(
+        is_last_visit, _cdiv(m_e, _SUBLANE) * _SUBLANE, _floor_align(m_e)
+    )
+    write_rows = end_aligned - a_s
+    has_lo = lo > 0
+    has_tail_partial = (hi % _SUBLANE) != 0
+    last_blk = pl.multiple_of((hi // _SUBLANE) * _SUBLANE, _SUBLANE)
+    has_write = write_rows > 0
+    n_write = pl.multiple_of(write_rows, _SUBLANE)
+    out_row0 = pl.multiple_of(a_s, _SUBLANE)
+
     with jax.named_scope("wait_in"):
-      _wait_rows(gm, slot)
+      _wait_rows(gm)
       for c in _in_copies(gm, slot):
         c.wait()
       if not st.stream_w:
@@ -574,10 +635,9 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
             _w_copy(wload_to_expert[wload + 1], 1 - wslot).start()
 
     @pl.when(has_next)
-    @jax.named_scope("prefetch")
+    @jax.named_scope("prefetch_in")
     def _():
       _idx_copy(gm + 1, 1 - slot).wait()
-      _start_rows(gm + 1, 1 - slot)
       for c in _in_copies(gm + 1, 1 - slot):
         c.start()
 
@@ -585,108 +645,229 @@ def _bf16_dgrad_kernel(*refs, st: _Bf16DgradStatic):
       def _():
         _idx_copy(gm + 2, slot).start()
 
-    @pl.when(gm >= 2)
-    def _():
-      _wait_outs(gm - 2, slot)
+    _wait_dy_out()
+    _wait_gc_out(slot)
 
-    a_s = _floor_align(m_s)
-    lo = m_s - a_s
-    hi = m_e - a_s
+    with jax.named_scope("relayout"):
+      for m0 in range(0, tile_rows, relayout_m):
 
-    def _compute(bucket_m: int):
-      # 1. Relayout gathered 3D bf16 rows into x2d_buf[slot] (also DMAed out
-      #    as dy_out_hbm for tgmm_w2).
-      with jax.named_scope("relayout"):
-        for k in range(num_k):
-          cols = slice(k * tile_k, (k + 1) * tile_k)
-          x2d_buf[slot, :bucket_m, cols] = relayout.load_3d_as_2d(
-              gbuf.at[slot * num_k + k], bucket_m, tile_d0
+        @pl.when(hi > m0)
+        def _(m0=m0):
+          r_iota = m0 + lax.broadcasted_iota(jnp.int32, (relayout_m, 1), 0)
+          valid_r = (
+              jnp.logical_and(lo <= r_iota, r_iota < hi)
+              if m0 == 0
+              else (r_iota < hi)
           )
-
-      # 2. BF16 W2 dgrad (FP32 accum) + FP32 SwiGLU * row_scale backward +
-      #    emit hidden_bf16, tile_n columns at a time.
-      coef = coef_buf[slot, :bucket_m, :]
-      dcoef = jnp.zeros((bucket_m, 1), jnp.float32)
-      for b in range(num_w_blocks):
-        n0 = b * st.tile_n
-        n1 = n0 + st.tile_n
-        if st.stream_w:
-
-          @pl.when(is_new_expert)
-          def _wait_w_blk():
-            _w_block_copy(e, b).wait()
-
-        with jax.named_scope("dact"):
-          if st.dot_k == 0 or st.dot_k >= st.size_d:
-            d_hidden = lax.dot_general(
-                x2d_buf[slot, :bucket_m, :],
-                w_buf[wslot, n0:n1, :],
-                (((1,), (1,)), ((), ())),
-                preferred_element_type=jnp.float32,
+          for k in range(num_k):
+            cols = slice(k * tile_k, (k + 1) * tile_k)
+            chunk_2d = _load_3d_chunk_as_2d(gbuf.at[k], m0, relayout_m, tile_d0)
+            x2d_buf[m0 : m0 + relayout_m, cols] = jnp.where(
+                valid_r, chunk_2d, jnp.zeros_like(chunk_2d)
             )
-          else:
-            d_hidden = jnp.zeros((bucket_m, st.tile_n), jnp.float32)
-            for k0 in range(0, st.size_d, st.dot_k):
-              k1 = k0 + st.dot_k
-              d_hidden = d_hidden + lax.dot_general(
-                  x2d_buf[slot, :bucket_m, k0:k1],
-                  w_buf[wslot, n0:n1, k0:k1],
+
+    keep_prev_dy = lax.broadcasted_iota(jnp.int32, (_SUBLANE, tile_k), 0) < lo
+
+    @pl.when(has_lo)
+    def _():
+      for k in range(num_k):
+        ks = slice(k * tile_k, (k + 1) * tile_k)
+        x2d_buf[:_SUBLANE, ks] = jnp.where(
+            keep_prev_dy, partial_dy[:, ks], x2d_buf[:_SUBLANE, ks]
+        )
+
+    @pl.when(has_tail_partial)
+    def _():
+      for k in range(num_k):
+        ks = slice(k * tile_k, (k + 1) * tile_k)
+        partial_dy[:, ks] = x2d_buf[pl.ds(last_blk, _SUBLANE), ks]
+
+    @pl.when(has_write)
+    def _():
+      pltpu.make_async_copy(
+          x2d_buf.at[pl.ds(0, n_write), :],
+          dy_out_hbm.at[pl.ds(out_row0, n_write), :],
+          dy_sem.at[0],
+      ).start()
+      meta_ref[dypend_i] = n_write
+
+    gc_buf[slot, :, :] = jnp.zeros((tile_rows, 1), jnp.float32)
+    num_buckets = tile_rows // st.bucket_rows
+    bucket_idx = jnp.maximum(0, (hi - 1) // st.bucket_rows)
+    keep_prev_pn = (
+        lax.broadcasted_iota(jnp.int32, (_SUBLANE, st.tile_n), 0) < lo
+    )
+    pf_p = min(st.prefetch_p, max(0, num_panels - 1))
+
+    @pl.loop(0, num_panels)
+    @jax.named_scope("panel")
+    def _(p):
+      oslot = (gm * num_panels + p) % 2
+      c0 = pl.multiple_of(p * st.tile_n, st.tile_n)
+      c1 = pl.multiple_of(size_f + p * st.tile_n, st.tile_n)
+
+      @pl.when(jnp.logical_and(p == pf_p, has_next))
+      @jax.named_scope("prefetch_rows")
+      def _():
+        _start_rows(gm + 1)
+
+      if st.stream_w:
+
+        @pl.when(is_new_expert)
+        def _wait_w_blk():
+          _w_block_copy(e, p).wait()
+
+      _wait_panel_out(oslot)
+
+      def _compute_bucket(bucket_m: int):
+        lhs_m = x2d_buf[:bucket_m, :]
+        for sub in range(0, st.tile_n, col_step):
+          cs_sub = slice(sub, sub + col_step)
+          w_sub_col = pl.multiple_of(c0 + sub, col_step)
+          with jax.named_scope("dact"):
+            if st.dot_k == 0 or st.dot_k >= st.size_d:
+              dh_sub = lax.dot_general(
+                  lhs_m,
+                  w_buf[wslot, pl.ds(w_sub_col, col_step), :],
                   (((1,), (1,)), ((), ())),
                   preferred_element_type=jnp.float32,
               )
+            else:
+              dh_sub = jnp.zeros((bucket_m, col_step), jnp.float32)
+              for k0 in range(0, st.size_d, st.dot_k):
+                k1 = k0 + st.dot_k
+                dh_sub = dh_sub + lax.dot_general(
+                    lhs_m[:, k0:k1],
+                    w_buf[wslot, pl.ds(w_sub_col, col_step), k0:k1],
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
 
-        if st.stream_w:
+          with jax.named_scope("swiglu_bwd"):
+            for sm0 in range(0, bucket_m, swiglu_m):
+              rs_m = slice(sm0, sm0 + swiglu_m)
+              r_iota = sm0 + lax.broadcasted_iota(jnp.int32, (swiglu_m, 1), 0)
+              valid_m = (
+                  jnp.logical_and(lo <= r_iota, r_iota < hi)
+                  if sm0 == 0
+                  else (r_iota < hi)
+              )
+              dh_s = jnp.where(valid_m, dh_sub[rs_m, :], 0.0)
+              cf = jnp.where(valid_m, coef_buf[slot, rs_m, :], 0.0)
+              gate = jnp.where(
+                  valid_m,
+                  bank_buf[slot, rs_m, pl.ds(c0 + sub, col_step)].astype(
+                      jnp.float32
+                  ),
+                  0.0,
+              )
+              up = jnp.where(
+                  valid_m,
+                  bank_buf[slot, rs_m, pl.ds(c1 + sub, col_step)].astype(
+                      jnp.float32
+                  ),
+                  0.0,
+              )
+              sig = jax.lax.logistic(gate)
+              silu = gate * sig
+              act = silu * up
+              gc_buf[slot, rs_m, :] = gc_buf[slot, rs_m, :] + jnp.sum(
+                  act * dh_s, axis=1, keepdims=True
+              )
+              dhs = dh_s * cf
+              ggo_buf[oslot, 0, rs_m, cs_sub] = (
+                  dhs * up * sig * (1.0 + gate * (1.0 - sig))
+              ).astype(jnp.bfloat16)
+              ggo_buf[oslot, 1, rs_m, cs_sub] = (dhs * silu).astype(
+                  jnp.bfloat16
+              )
+              hid_buf[oslot, rs_m, cs_sub] = (act * cf).astype(jnp.bfloat16)
 
-          @pl.when(stream_next_w)
-          def _start_w_blk():
-            _w_block_copy(wload_to_expert[wload + 1], b).start()
+      if num_buckets == 1:
+        _compute_bucket(tile_rows)
+      else:
+        lax.switch(
+            bucket_idx,
+            [
+                functools.partial(
+                    _compute_bucket, bucket_m=st.bucket_rows * (i + 1)
+                )
+                for i in range(num_buckets)
+            ],
+        )
 
-        with jax.named_scope("swiglu_bwd"):
-          gate = bank_buf[slot, :bucket_m, n0:n1].astype(jnp.float32)
-          up = bank_buf[slot, :bucket_m, size_f + n0 : size_f + n1].astype(jnp.float32)
-          sig = jax.lax.logistic(gate)
-          silu = gate * sig
-          act = silu * up
-          dcoef = dcoef + jnp.sum(act * d_hidden, axis=1, keepdims=True)
-          dhs = d_hidden * coef
-          ggo_buf[slot, :bucket_m, n0:n1] = (
-              dhs * up * sig * (1.0 + gate * (1.0 - sig))
-          ).astype(jnp.bfloat16)
-          ggo_buf[slot, :bucket_m, size_f + n0 : size_f + n1] = (
-              dhs * silu
-          ).astype(jnp.bfloat16)
-          hidden_buf[slot, :bucket_m, n0:n1] = (act * coef).astype(jnp.bfloat16)
+      if st.stream_w:
 
-      gc_buf[slot, :bucket_m, :] = dcoef
+        @pl.when(stream_next_w)
+        def _start_w_blk():
+          _w_block_copy(wload_to_expert[wload + 1], p).start()
 
-    num_buckets = tile_rows // st.bucket_rows
-    bucket_idx = jnp.maximum(0, (hi - 1) // st.bucket_rows)
-    lax.switch(
-        bucket_idx,
-        [functools.partial(_compute, bucket_m=st.bucket_rows * (i + 1)) for i in range(num_buckets)],
-    )
+      @pl.when(has_lo)
+      def _():
+        ggo_buf[oslot, 0, :_SUBLANE, :] = jnp.where(
+            keep_prev_pn, partial_ggo[p, 0], ggo_buf[oslot, 0, :_SUBLANE, :]
+        )
+        ggo_buf[oslot, 1, :_SUBLANE, :] = jnp.where(
+            keep_prev_pn, partial_ggo[p, 1], ggo_buf[oslot, 1, :_SUBLANE, :]
+        )
+        hid_buf[oslot, :_SUBLANE, :] = jnp.where(
+            keep_prev_pn, partial_hid[p], hid_buf[oslot, :_SUBLANE, :]
+        )
 
-    @pl.when(jnp.logical_and(gm > 0, lo > 0))
-    @jax.named_scope("merge")
+      @pl.when(has_tail_partial)
+      def _():
+        partial_ggo[p, 0] = ggo_buf[oslot, 0, pl.ds(last_blk, _SUBLANE), :]
+        partial_ggo[p, 1] = ggo_buf[oslot, 1, pl.ds(last_blk, _SUBLANE), :]
+        partial_hid[p] = hid_buf[oslot, pl.ds(last_blk, _SUBLANE), :]
+
+      @pl.when(has_write)
+      def _():
+        pltpu.make_async_copy(
+            ggo_buf.at[oslot, 0, pl.ds(0, n_write), :],
+            ggo_hbm.at[pl.ds(out_row0, n_write), pl.ds(c0, st.tile_n)],
+            ggo_sem.at[oslot, 0],
+        ).start()
+        pltpu.make_async_copy(
+            ggo_buf.at[oslot, 1, pl.ds(0, n_write), :],
+            ggo_hbm.at[pl.ds(out_row0, n_write), pl.ds(c1, st.tile_n)],
+            ggo_sem.at[oslot, 1],
+        ).start()
+        pltpu.make_async_copy(
+            hid_buf.at[oslot, pl.ds(0, n_write), :],
+            hidden_hbm.at[pl.ds(out_row0, n_write), pl.ds(c0, st.tile_n)],
+            hid_sem.at[oslot],
+        ).start()
+        meta_ref[ppend_i + oslot] = n_write
+
+    keep_prev_gc = lax.broadcasted_iota(jnp.int32, (_SUBLANE, 1), 0) < lo
+
+    @pl.when(has_lo)
     def _():
-      blk = pl.multiple_of(a_s - _floor_align(gm_to_m[prev_gm]), _SUBLANE)
-      for buf, _ in out_pairs:
-        cur = buf[slot, :_SUBLANE, :]
-        prev = buf[1 - slot, pl.ds(blk, _SUBLANE), :]
-        r = lax.broadcasted_iota(jnp.int32, cur.shape, 0)
-        buf[slot, :_SUBLANE, :] = jnp.where(r < lo, prev, cur)
+      gc_buf[slot, :_SUBLANE, :] = jnp.where(
+          keep_prev_gc, partial_gc[:, :], gc_buf[slot, :_SUBLANE, :]
+      )
 
-    _start_outs(gm, slot)
+    @pl.when(has_tail_partial)
+    def _():
+      partial_gc[:, :] = gc_buf[slot, pl.ds(last_blk, _SUBLANE), :]
+
+    @pl.when(has_write)
+    def _():
+      pltpu.make_async_copy(
+          gc_buf.at[slot, pl.ds(0, n_write), :],
+          gc_hbm.at[pl.ds(out_row0, n_write), :],
+          gc_sem.at[slot],
+      ).start()
+      meta_ref[gcpend_i + slot] = n_write
 
   @pl.when(gm == pl.num_programs(0) - 1)
+  @jax.named_scope("epilogue")
   def _epilogue():
-    @pl.when(num_gm > 0)
-    def _():
-      _wait_outs(num_gm - 1, (num_gm - 1) % 2)
-
-      @pl.when(num_gm > 1)
-      def _():
-        _wait_outs(num_gm - 2, num_gm % 2)
+    _wait_panel_out(0)
+    _wait_panel_out(1)
+    _wait_dy_out()
+    _wait_gc_out(0)
+    _wait_gc_out(1)
 
 
 def linear_bwd_dgrad_bf16(
@@ -701,23 +882,7 @@ def linear_bwd_dgrad_bf16(
     tiles: Bf16DgradTiles | None = None,
     vmem_limit_bytes: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-  """Fused BF16 gathered W2 dgrad + FP32 SwiGLU * row_scale backward.
-
-  Args:
-    dy_ag: `[N, D // 128, 128]` bf16 cotangent of the top-k combined output.
-    indices: `[num_indices]` int32 token id of each sorted slot.
-    start: Sorted slot offset of row 0.
-    w2: `[E, F, D]` bf16 W2 weights.
-    group_sizes: `[E]` int32 routed rows per expert.
-    gate_up: `[M, 2F]` bf16 W1/W3 pre-activation `[gate | up]`.
-    row_scale: `[M]` or `[M, 1]` f32 routing weights.
-    tiles: Optional tile sizes (`DEFAULT_BF16_DGRAD_TILES` by default).
-    vmem_limit_bytes: Optional Pallas VMEM limit.
-
-  Returns:
-    `(d_gate_up [M, 2F] bf16, d_row_scale [M, 1] f32, hidden [M, F] bf16,
-      dy_out [M, D] bf16)`. Rows past `sum(group_sizes)` are undefined.
-  """
+  """Fused BF16 gathered W2 dgrad + FP32 SwiGLU * row_scale backward."""
   num_experts, size_f, size_d = w2.shape
   size_m = gate_up.shape[0]
   if tiles is None:
@@ -773,6 +938,7 @@ def linear_bwd_dgrad_bf16(
   tile_n = math.gcd(min(tiles.tile_n, size_f), size_f)
   if size_f % tile_n or tile_n % LANES:
     raise ValueError(f"Unsupported tile_n {tile_n} for F {size_f}.")
+  num_panels = size_f // tile_n
   dot_k = tiles.dot_k
   if dot_k != 0 and (size_d % dot_k or dot_k % LANES):
     raise ValueError(f"Unsupported dot_k {dot_k} for D {size_d}.")
@@ -800,43 +966,59 @@ def linear_bwd_dgrad_bf16(
 
   indices = indices.astype(jnp.int32)
   num_indices = indices.shape[0]
-  indices = jnp.pad(indices, (0, max(-num_indices % _IDX_ALIGN, idx_window - num_indices)))
+  indices = jnp.pad(
+      indices, (0, max(-num_indices % _IDX_ALIGN, idx_window - num_indices))
+  )
   max_win_start = indices.shape[0] - idx_window
   dy_view = dy_ag.reshape(-1, 1, block_d0, LANES)
   w_flat = w2.reshape(num_experts * size_f, size_d)
   gs = group_sizes.astype(jnp.int32)
   scalars = (gs, jnp.asarray(start, jnp.int32).reshape(1))
   grid_gm = jnp.maximum(num_tiles(gs, tile_rows), 1)
-  mat = jax.typeof(dy_ag).manual_axis_type
+  mat = getattr(jax.typeof(dy_ag), "manual_axis_type", None)
   out_shape = (
-      jax.ShapeDtypeStruct((size_m, 2 * size_f), jnp.bfloat16, manual_axis_type=mat),
+      jax.ShapeDtypeStruct(
+          (size_m, 2 * size_f), jnp.bfloat16, manual_axis_type=mat
+      ),
       jax.ShapeDtypeStruct((size_m, 1), jnp.float32, manual_axis_type=mat),
-      jax.ShapeDtypeStruct((size_m, size_f), jnp.bfloat16, manual_axis_type=mat),
-      jax.ShapeDtypeStruct((size_m, size_d), jnp.bfloat16, manual_axis_type=mat),
+      jax.ShapeDtypeStruct(
+          (size_m, size_f), jnp.bfloat16, manual_axis_type=mat
+      ),
+      jax.ShapeDtypeStruct(
+          (size_m, size_d), jnp.bfloat16, manual_axis_type=mat
+      ),
   )
   hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+  dma = pltpu.SemaphoreType.DMA
   num_w_bufs = 1 if tiles.stream_w else 2
-  num_w_sems = (size_f // tile_n) if tiles.stream_w else 2
+  num_w_sems = num_panels if tiles.stream_w else 2
   scratch_shapes = [
-      pltpu.SMEM((2,), jnp.int32),  # num_ref
+      pltpu.SMEM((8,), jnp.int32),  # meta_ref
       pltpu.SMEM((max_gm + 1,), jnp.int32),  # gm_to_m
       pltpu.SMEM((max_gm,), jnp.int32),  # gm_to_expert
       pltpu.SMEM((max_gm,), jnp.int32),  # gm_to_wload
       pltpu.SMEM((num_experts,), jnp.int32),  # wload_to_expert
       pltpu.SMEM((2 * idx_window,), jnp.int32),  # idx_smem
-      pltpu.SemaphoreType.DMA((2,)),  # idx_sem
-      pltpu.VMEM((2 * row_blocks, tile_rows, block_d0, LANES), jnp.bfloat16),  # gbuf
-      pltpu.SemaphoreType.DMA((2,)),  # row_sem
+      dma((2,)),  # idx_sem
+      pltpu.VMEM((row_blocks, tile_rows, block_d0, LANES), jnp.bfloat16),  # gbuf
+      dma((1,)),  # row_sem
       pltpu.VMEM((num_w_bufs, size_f, size_d), jnp.bfloat16),  # w_buf
-      pltpu.SemaphoreType.DMA((num_w_sems,)),  # w_sem
+      dma((num_w_sems,)),  # w_sem
       pltpu.VMEM((2, tile_rows, 2 * size_f), jnp.bfloat16),  # bank_buf
       pltpu.VMEM((2, tile_rows, 1), jnp.float32),  # coef_buf
-      pltpu.SemaphoreType.DMA((2, 2)),  # in_sem
-      pltpu.VMEM((2, tile_rows, 2 * size_f), jnp.bfloat16),  # ggo_buf
+      dma((2, 2)),  # in_sem
+      pltpu.VMEM((2, 2, tile_rows, tile_n), jnp.bfloat16),  # ggo_buf
+      dma((2, 2)),  # ggo_sem
+      pltpu.VMEM((num_panels, 2, _SUBLANE, tile_n), jnp.bfloat16),  # partial_ggo
+      pltpu.VMEM((2, tile_rows, tile_n), jnp.bfloat16),  # hid_buf
+      dma((2,)),  # hid_sem
+      pltpu.VMEM((num_panels, _SUBLANE, tile_n), jnp.bfloat16),  # partial_hid
       pltpu.VMEM((2, tile_rows, 1), jnp.float32),  # gc_buf
-      pltpu.VMEM((2, tile_rows, size_f), jnp.bfloat16),  # hidden_buf
-      pltpu.VMEM((2, tile_rows, size_d), jnp.bfloat16),  # x2d_buf
-      pltpu.SemaphoreType.DMA((2, 4)),  # out_sem
+      dma((2,)),  # gc_sem
+      pltpu.VMEM((_SUBLANE, 1), jnp.float32),  # partial_gc
+      pltpu.VMEM((tile_rows, size_d), jnp.bfloat16),  # x2d_buf
+      dma((1,)),  # dy_sem
+      pltpu.VMEM((_SUBLANE, size_d), jnp.bfloat16),  # partial_dy
   ]
   inputs = [
       indices,
@@ -860,6 +1042,9 @@ def linear_bwd_dgrad_bf16(
       row_blocks=row_blocks,
       block_d0=block_d0,
       stream_w=tiles.stream_w,
+      prefetch_p=tiles.prefetch_p,
+      relayout_step=tiles.relayout_step,
+      swiglu_step=tiles.swiglu_step,
   )
   flops = 2 * size_m * size_d * size_f
   bytes_accessed = (

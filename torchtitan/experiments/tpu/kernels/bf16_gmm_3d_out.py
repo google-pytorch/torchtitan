@@ -390,8 +390,12 @@ def bf16_gmm_3d_out(
       else rhs.reshape(num_experts * size_k, size_d)
   )
   gs = group_sizes.astype(jnp.int32)
-  mat = jax.typeof(lhs).manual_axis_type
+  mat = getattr(jax.typeof(lhs), "manual_axis_type", None)
   vmem_limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.90)
+  flops = 2 * size_m * size_k * size_d
+  bytes_accessed = (
+      size_m * (size_k + size_d) * 2 + num_experts * size_k * size_d * 2
+  )
 
   return pl.pallas_call(
       _kernel,
@@ -423,6 +427,12 @@ def bf16_gmm_3d_out(
       compiler_params=pltpu.CompilerParams(
           dimension_semantics=("arbitrary", "arbitrary"),
           vmem_limit_bytes=vmem_limit,
+          disable_bounds_checks=True,
+      ),
+      cost_estimate=pl.CostEstimate(
+          flops=flops,
+          bytes_accessed=bytes_accessed,
+          transcendentals=0,
       ),
       name=(
           f"bf16_gmm_3d_out-g_{num_experts}-m_{size_m}-k_{size_k}-d_{size_d}"

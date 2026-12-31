@@ -2259,9 +2259,20 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
                 scan_offload=("layer_input", "layer_output"),
                 scan_offload_min_bytes=1,
             ),
+            loss=(
+                dataclasses.replace(
+                    parent.loss,
+                    fwd_block_sizes=(2048, 1024, 2048),
+                )
+                if isinstance(parent.loss, PallasCrossEntropyLoss.Config)
+                else parent.loss
+            ),
             env_vars=tpu_flags.merge_flags(
                 parent.env_vars,
-                {"TT_MLA_SPLASH_FWD_BLOCK": "512"},
+                {
+                    "TT_MLA_SPLASH_FWD_BLOCK": "512",
+                    "TT_MLA_SPLASH_BWD_BLOCK": "512",
+                },
             ),
             libtpu_init_flags=tpu_flags.merge_flags(
                 parent.libtpu_init_flags,

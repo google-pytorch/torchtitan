@@ -1040,9 +1040,14 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   )
   config.compile.scan_offload = ("layer_input", "layer_output")
   config.compile.scan_offload_min_bytes = 1
+  if isinstance(config.loss, PallasCrossEntropyLoss.Config):
+    config.loss.fwd_block_sizes = (2048, 1024, 2048)
   config.env_vars = tpu_flags.merge_flags(
       config.env_vars,
-      {"TT_MLA_SPLASH_FWD_BLOCK": "512"},
+      {
+          "TT_MLA_SPLASH_FWD_BLOCK": "512",
+          "TT_MLA_SPLASH_BWD_BLOCK": "512",
+      },
   )
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,

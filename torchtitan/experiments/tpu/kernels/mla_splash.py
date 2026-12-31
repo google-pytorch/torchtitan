@@ -877,15 +877,22 @@ def forward_tiles(s, heads, dr, *, max_block=None):
   )
 
 
-def backward_tiles(s, heads, dr, itemsize=2):
+def backward_tiles(s, heads, dr, itemsize=2, *, max_block=None):
   """``(block_q, block_kv, heads_per_step, split)`` for ``mla_splash_bwd``.
 
-  The fused backward at 4 heads x 1024 / 512 when it fits, else at 2 heads x
+  The fused backward at 4 heads x 1024 / 512 when it fits (capped by
+  ``max_block`` or ``TT_MLA_SPLASH_BWD_BLOCK`` when set), else at 2 heads x
   1024 / 1024, else the split backward at 4 heads x 1024 / 1024 (the fastest
   of each on TPU7x for S 2K-32K, H 128).
   """
+  if max_block is None:
+    env_blk = os.environ.get("TT_MLA_SPLASH_BWD_BLOCK", "")
+    max_block = int(env_blk) if env_blk else 1024
   cap = _vmem_capacity_bytes() or _DEFAULT_VMEM_BYTES
-  for most, bq, bkv in ((4, 1024, 512), (2, 1024, 1024)):
+  for most, bq, bkv in (
+      (4, min(1024, max_block), min(512, max_block)),
+      (2, min(1024, max_block), min(1024, max_block)),
+  ):
     try:
       hp = _heads_per_step(heads, dr, most)
     except ValueError:  # Cannot pack q, e.g. 2 heads at Dr 32 / 96.
@@ -894,7 +901,8 @@ def backward_tiles(s, heads, dr, itemsize=2):
     if (_fused_bwd_vmem_bytes(s, bq, bkv, hp, dr, itemsize)
         <= _FUSED_BWD_VMEM_BUDGET * cap):
       return bq, bkv, hp, False
-  return (_fit_block(s, 1024), _fit_block(s, 1024),
+  return (_fit_block(s, min(1024, max_block)),
+          _fit_block(s, min(1024, max_block)),
           _heads_per_step(heads, dr, 4), True)
 
 

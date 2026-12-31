@@ -681,6 +681,7 @@ def _call_bf16_gather_gate_fwd(
       split="min_tail",
       min_tail=512,
       relayout_mode="direct_concat",
+      use_1desc_wait=False,
   )
   return bf16_gather_gate_swiglu_fwd(
       x_all_3d,
@@ -723,6 +724,8 @@ def _call_bf16_gather_gate_remat_and_x(
       split=("greedy" if use_dsv3_tiles else "min_tail"),
       min_tail=512,
       relayout_mode="vmem_2d",
+      use_1desc_wait=True,
+      xb1_prefetch_p=1,
   )
   res = bf16_gather_gate_remat_and_x(
       x_all_3d,
@@ -746,11 +749,14 @@ def _resolve_bf16_dgrad_tiles(size_m: int, d_model: int, f_dim: int) -> Any:
     )
 
     return Bf16DgradTiles(
-        tile_rows=288,
-        bucket_rows=288,
+        tile_rows=512,
+        bucket_rows=256,
         tile_n=1024,
         tile_k=7168,
         stream_w=True,
+        prefetch_p=0,
+        relayout_step=256,
+        swiglu_step=128,
     )
   return None
 

@@ -625,12 +625,12 @@ class ResolveTilesTest(parameterized.TestCase):
         )
     )
 
-    # Generic non-DeepSeek widths: small D=256/512 and arbitrary D%1024==0.
+    # Generic non-DeepSeek widths: small D=256/512 and full-row D%1024==0.
     for size_m, size_f, size_d, exp_tk, exp_tn in (
         (256, 128, 256, 256, 128),
         (256, 256, 512, 512, 256),
-        (128, 1536, 3072, 1024, 512),
-        (256, 1024, 5120, 1024, 1024),
+        (128, 1536, 3072, 3072, 512),
+        (256, 1024, 5120, 5120, 1024),
     ):
       res = bf16_bwd_gather.resolve_bf16_dgrad_tiles(
           size_m, size_f, size_d, vmem_limit_bytes=vmem_64m_limit
@@ -653,13 +653,13 @@ class ResolveTilesTest(parameterized.TestCase):
           msg=bad,
       )
 
-    # VMEM auto-halving: F=3072, D=7168 (42 MiB w_buf) overflows at tile_rows=256
-    # (70.5 MiB) but fits cleanly by auto-halving tile_rows -> 128 (56.25 MiB).
+    # VMEM auto-halving: F=3072, D=7168 (42 MiB w_buf) overflows at tile_rows=512
+    # (~76.0 MiB) under 1-buffer vmem_2d and fits by auto-halving tile_rows -> 256 (~59.0 MiB).
     mid = bf16_bwd_gather.resolve_bf16_dgrad_tiles(
         4096, 3072, 7168, vmem_limit_bytes=vmem_64m_limit
     )
     self.assertIsNotNone(mid)
-    self.assertEqual(mid.tile_rows, 128)
+    self.assertEqual(mid.tile_rows, 256)
     self.assertLessEqual(
         bf16_bwd_gather.estimate_bf16_dgrad_vmem_bytes(3072, 7168, mid),
         vmem_64m_limit,
@@ -676,7 +676,7 @@ class ResolveTilesTest(parameterized.TestCase):
         4096, 4096, 8192, vmem_limit_bytes=vmem_128m_limit
     )
     self.assertIsNotNone(big)
-    self.assertEqual(big.tile_rows, 256)
+    self.assertEqual(big.tile_rows, 512)
 
   def test_grouped_experts_expert_hidden_dim(self):
     native = TpuGroupedExperts.Config(

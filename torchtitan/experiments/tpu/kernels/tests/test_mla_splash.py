@@ -339,6 +339,11 @@ class MlaSplashTest(parameterized.TestCase):
         mla_splash, "_vmem_capacity_bytes", return_value=64 << 20):
       self.assertEqual(mla_splash.backward_tiles(4096, 128, 64),
                        (1024, 512, 4, False))
+      self.assertEqual(mla_splash.backward_tiles(4096, 128, 64, max_block=512),
+                       (512, 512, 4, False))
+      with mock.patch.dict("os.environ", {"TT_MLA_SPLASH_BWD_BLOCK": "512"}):
+        self.assertEqual(mla_splash.backward_tiles(4096, 128, 64),
+                         (512, 512, 4, False))
       self.assertEqual(mla_splash.backward_tiles(8192, 128, 64),
                        (1024, 1024, 2, False))
       self.assertEqual(mla_splash.backward_tiles(16384, 128, 64),

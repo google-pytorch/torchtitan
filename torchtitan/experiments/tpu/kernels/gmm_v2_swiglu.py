@@ -516,11 +516,13 @@ class _TokenLayoutOutSpec:
     size_m, size_n = raw_out_type.shape
     sublane, tile_n = cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n
     lanes = pltpu.get_tpu_info().num_lanes
-    if size_n % tile_n or tile_n % lanes:
+    if size_n % tile_n or tile_n % lanes or size_m % sublane:
       raise ValueError(
           f"gmm_v2 3-D token-layout output needs tile_n ({tile_n}) to divide"
-          f" N ({size_n}) and be a multiple of {lanes}; pick w2_fwd /"
-          " w13_dgrad tiles in gmm_v2_tilings that do."
+          f" N ({size_n}) and be a multiple of {lanes}, and M ({size_m}) to be a"
+          f" multiple of {sublane}; pick w2_fwd / w13_dgrad tiles in"
+          " gmm_v2_tilings (and a capacity) that do, or turn"
+          " ep_roe_gmm_token_layout off."
       )
     block_rows = tile_n // lanes
     out_init = tokamax_gmm_v2.FusedOutRefs((

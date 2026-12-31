@@ -1935,15 +1935,31 @@ class GmmV2SwigluTest(base_device_test.BaseAcceleratorDeviceTest):
       ("unaligned_groups", [100, 0, 333, 400], False, (256, 256, 256)),
       ("one_row_groups", [1, 15, 17, 991], False, (256, 256, 512)),
       ("transpose_rhs", [100, 0, 333, 400], True, (256, 256, 256)),
+      # The DeepSeek-V3 bf16 recipe's W2 forward and dX tiles at D = 7168
+      # (`_DSV3_BF16_GMM_V2_TILINGS` w2_fwd, w13_dgrad): 28 and 14 lane rows.
+      (
+          "recipe_w2_fwd",
+          [700, 0, 413, 300],
+          False,
+          (768, 2048, 3584),
+          (1536, 2048, 7168),
+      ),
+      (
+          "recipe_w13_dgrad",
+          [300, 211, 0, 500],
+          False,
+          (512, 4096, 1792),
+          (1024, 4096, 7168),
+      ),
   )
   def test_token_layout_gmm_matches_2d_gmm_bitwise(
-      self, group_sizes, transpose_rhs, tiles
+      self, group_sizes, transpose_rhs, tiles, sizes=(1024, 256, 512)
   ):
     """The 3-D token-layout store holds the 2-D gmm_v2 output's bits."""
     self._require_tpu()
     device = self.accelerator_device
     torch.manual_seed(3)
-    size_m, size_k, size_n = 1024, 256, 512
+    size_m, size_k, size_n = sizes
     lhs = torch.randn(size_m, size_k, dtype=torch.bfloat16).to(device)
     rhs_shape = (4, size_n, size_k) if transpose_rhs else (4, size_k, size_n)
     rhs = (torch.randn(rhs_shape, dtype=torch.bfloat16) * 0.1).to(device)

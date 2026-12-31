@@ -1293,14 +1293,13 @@ def _gmm_v2_swiglu_combine_bwd(
       size_m, d_model, f_dim, tile_spec
   )
 
-  if pre_act_r2f is None:
-    pre_act_r2f = _call_gmm_v2(
-        x,
-        w13,
-        group_sizes,
-        tile_info=w13_remat,
-        preferred_element_type=x.dtype,
-    )
+  pre_act_r2f = _call_gmm_v2(
+      x,
+      w13,
+      group_sizes,
+      tile_info=w13_remat,
+      preferred_element_type=x.dtype,
+  )
   dgate_up_r2f, d_row_scale_m1, hidden_rf, dout_2d = linear_bwd_dgrad_bf16(
       grad_y,
       token_indices,
@@ -1308,7 +1307,8 @@ def _gmm_v2_swiglu_combine_bwd(
       w2,
       group_sizes,
       pre_act_r2f,
-      row_scale,      tiles=_resolve_bf16_dgrad_tiles(size_m, d_model, f_dim),
+      row_scale,
+      tiles=_resolve_bf16_dgrad_tiles(size_m, d_model, f_dim),
   )
   dx = _call_gmm_v2(
       dgate_up_r2f,

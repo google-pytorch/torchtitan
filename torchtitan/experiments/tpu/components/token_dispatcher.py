@@ -3573,8 +3573,8 @@ class TpuRoutedExperts(RoutedExperts):
           and metadata.tokens_3d
           and metadata.overflow.cap >= 32
           and metadata.overflow.cap % 32 == 0
-          and hidden_dim >= 1024
-          and hidden_dim % 1024 == 0
+          and x_TD.shape[1] >= 1024
+          and x_TD.shape[1] % 1024 == 0
           and w2_EFD.shape[1] >= 256
           and w2_EFD.shape[1] % 128 == 0
       )

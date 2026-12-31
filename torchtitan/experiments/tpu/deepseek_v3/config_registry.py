@@ -1014,7 +1014,7 @@ def _with_bf16_levers(config: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
   config.compile.scan_offload_min_bytes = 1
   config.env_vars = tpu_flags.merge_flags(
       config.env_vars,
-      {"TT_MLA_SPLASH_FWD_BLOCK": "512"},
+      {"TT_MLA_SPLASH_FWD_BLOCK": "1024"},
   )
   config.libtpu_init_flags = tpu_flags.merge_flags(
       config.libtpu_init_flags,

@@ -2200,7 +2200,7 @@ class TpuGraphTrainerConfigTest(parameterized.TestCase):
             ),
             env_vars=tpu_flags.merge_flags(
                 parent.env_vars,
-                {"TT_MLA_SPLASH_FWD_BLOCK": "512"},
+                {"TT_MLA_SPLASH_FWD_BLOCK": "1024"},
             ),
             libtpu_init_flags=tpu_flags.merge_flags(
                 parent.libtpu_init_flags,

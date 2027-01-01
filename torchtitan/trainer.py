@@ -6,11 +6,12 @@
 
 import copy
 import dataclasses
+import functools
 import json
 import logging
 import os as os
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -115,6 +116,22 @@ def prepare_model_config(
         global_batch_size=global_batch_size,
         seq_len=max_context_length,
     )
+
+
+def _get_trace_step() -> tuple[int | None, int | None, tuple[str, ...]]:
+    """The structured-trace step, relative step and step tags now in effect."""
+    return sl.get_step(), sl.get_relative_step(), sl.get_step_tags()
+
+
+def _set_trace_step(
+    step: int | None, relative_step: int | None, tags: tuple[str, ...]
+) -> None:
+    """Restores a state returned by ``_get_trace_step``."""
+    if step is None:  # No step was set (train_step called outside train()).
+        return
+    sl.set_step(step, relative_step=relative_step)
+    for tag in tags:
+        sl.add_step_tag(tag)
 
 
 class Trainer(Configurable):
@@ -457,7 +474,43 @@ class Trainer(Configurable):
         if not should_log:
             return
 
-        accumulated_loss = forward_backward_result.loss
+        log_metrics = functools.partial(
+            self._log_step_metrics,
+            step=engine.num_completed_steps,
+            ntokens_seen=engine.ntokens_seen,
+            accumulated_loss=forward_backward_result.loss,
+            global_valid_tokens=global_valid_tokens,
+            local_valid_tokens=local_valid_tokens,
+            grad_norm=grad_norm,
+            lr_metrics=lr_metrics,
+        )
+        if (
+            self.config.metrics.defer_log_sync
+            and engine.num_completed_steps < self.config.training.steps
+        ):
+            self._defer_metrics_log(log_metrics)
+        else:
+            log_metrics()
+
+    def _log_step_metrics(
+        self,
+        *,
+        step: int,
+        ntokens_seen: int,
+        accumulated_loss: torch.Tensor,
+        global_valid_tokens: torch.Tensor,
+        local_valid_tokens: int,
+        grad_norm: torch.Tensor,
+        lr_metrics: dict[str, Any],
+    ) -> None:
+        """Reads one step's metrics back from the device and logs them.
+
+        ``step`` and ``ntokens_seen`` are passed in because, with
+        ``metrics.defer_log_sync``, the next step's input prep has already
+        advanced the engine's counters when this runs.
+        """
+        engine = self.engine
+        parallelism_context = engine.parallelism_context
 
         with sl.log_trace_span("collect_dist_metrics"):
             sl.log_trace_scalar({"global_valid_tokens": int(global_valid_tokens)})
@@ -482,7 +535,7 @@ class Trainer(Configurable):
                     dist_utils.dist_max(local_avg_loss, loss_mesh),
                     dist_utils.dist_sum(
                         torch.tensor(
-                            engine.ntokens_seen,
+                            ntokens_seen,
                             dtype=torch.int64,
                             device=engine.device,
                         ),
@@ -491,7 +544,7 @@ class Trainer(Configurable):
                 )
             else:
                 global_avg_loss = global_max_loss = float(accumulated_loss.item())
-                global_ntokens_seen = engine.ntokens_seen
+                global_ntokens_seen = ntokens_seen
 
         extra_metrics = {
             "n_tokens_seen": global_ntokens_seen,
@@ -500,12 +553,51 @@ class Trainer(Configurable):
         }
         extra_metrics.update(get_moe_load_balancing_metrics(engine.model_parts))
         self.metrics_processor.log(
-            engine.num_completed_steps,
+            step,
             global_avg_loss,
             global_max_loss,
             float(grad_norm.item()),
             extra_metrics=extra_metrics,
         )
+
+    def _defer_metrics_log(self, log_metrics: Callable[[], None]) -> None:
+        """Holds ``log_metrics`` until the next step's inputs are prepared.
+
+        ``TrainingEngine.forward_backward`` runs it as ``pre_launch_hook``: after
+        host input prep, before the step's compute is queued. Its device reads
+        then wait only for the logged step, so host prep overlaps device compute.
+        The next step's batch fetch has already added its tokens and load time
+        to the metrics counters; they are set aside around the call so the logged
+        step reports only its own.
+        """
+        # An engine whose forward_backward skips pre_launch_hook flushes here.
+        self._flush_metrics_log()
+        metrics_processor = self.metrics_processor
+        ntokens = metrics_processor.ntokens_since_last_log
+        nloads = len(metrics_processor.data_loading_times)
+        trace_step = _get_trace_step()
+
+        def flush() -> None:
+            self.engine.pre_launch_hook = None
+            next_ntokens = metrics_processor.ntokens_since_last_log - ntokens
+            next_loads = metrics_processor.data_loading_times[nloads:]
+            next_trace_step = _get_trace_step()
+            metrics_processor.ntokens_since_last_log = ntokens
+            del metrics_processor.data_loading_times[nloads:]
+            # Trace records (e.g. global_valid_tokens) carry the logged step.
+            _set_trace_step(*trace_step)
+            log_metrics()
+            _set_trace_step(*next_trace_step)
+            metrics_processor.ntokens_since_last_log += next_ntokens
+            metrics_processor.data_loading_times.extend(next_loads)
+
+        self.engine.pre_launch_hook = flush
+
+    def _flush_metrics_log(self) -> None:
+        """Logs a deferred step now (before checkpoint, validation, or exit)."""
+        pre_launch_hook = getattr(self.engine, "pre_launch_hook", None)
+        if pre_launch_hook is not None:
+            pre_launch_hook()
 
     @record
     def train(self):
@@ -536,15 +628,20 @@ class Trainer(Configurable):
                         logger.warning("Ran out of data; last step was canceled.")
                         break
 
-                    engine.save_checkpoint(
-                        last_step=(engine.num_completed_steps == config.training.steps)
-                    )
+                    last_step = engine.num_completed_steps == config.training.steps
+                    checkpointer = getattr(engine, "checkpointer", None)
+                    if checkpointer is not None and checkpointer._should_save(
+                        engine.num_completed_steps, last_step=last_step
+                    ):
+                        self._flush_metrics_log()
+                    engine.save_checkpoint(last_step=last_step)
 
                     # Run validation if validator is available
                     if (
                         self.config.validator is not None
                         and self.validator.should_validate(engine.num_completed_steps)
                     ):
+                        self._flush_metrics_log()
                         self.validator.validate(
                             engine.model_parts, engine.num_completed_steps
                         )
@@ -566,6 +663,8 @@ class Trainer(Configurable):
                             ),
                             parallelism_context=engine.parallelism_context,
                         )
+            # A run that ends early (data exhausted) still logs its last step.
+            self._flush_metrics_log()
         finally:
             # The entry point also calls close() for checkpoint and graph
             # cleanup; close the profiler here so direct train() callers get

@@ -40,6 +40,7 @@ class TestInvalidLoss(unittest.TestCase):
         trainer.preprocess_inputs_kwargs = {}
         trainer.config = MagicMock()
         trainer.config.training.disable_cuda_graphs = True
+        trainer.config.metrics.defer_log_sync = False
         trainer.sdc_replayer = None
         trainer.device = torch.device("cpu")
         trainer.num_completed_steps = 1

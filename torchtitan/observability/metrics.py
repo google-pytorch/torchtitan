@@ -314,6 +314,13 @@ class MetricsProcessor(Configurable):
         log_freq: int = 10
         """How often to log metrics to TensorBoard, in iterations"""
 
+        defer_log_sync: bool = False
+        """Log a step's metrics at the next step, after its inputs are prepared and
+        before its compute is launched. The metrics read back from the device then
+        wait only for the logged step, and host input prep overlaps device compute.
+        Logged values are unchanged; checkpoint, validation and the last step flush
+        first."""
+
         enable_moe_routing: bool = False
         """Whether to collect MoE routing counts and normalized auxiliary loss"""
 

@@ -216,6 +216,7 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         self.sdc_replayer = None
         self.preprocess_inputs_kwargs: dict[str, Any] = {}
         self.loss_metrics = {}
+        self.pre_launch_hook: Callable[[], None] | None = None
         self._initialize_distributed_runtime()
 
     def _initialize_distributed_runtime(self) -> None:
@@ -503,6 +504,12 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
         preprocessed_microbatch_groups = self._preprocess_microbatch_groups(
             microbatch_groups
         )
+        # Runs deferred work (the previous step's metrics readback) after host
+        # input prep and before this step's compute is queued. getattr: engines
+        # built without __init__ (unit tests) have no hook.
+        pre_launch_hook = getattr(self, "pre_launch_hook", None)
+        if pre_launch_hook is not None:
+            pre_launch_hook()
 
         if self.sdc_replayer is not None:
             result = self.sdc_replayer.run_fwd_bwd(

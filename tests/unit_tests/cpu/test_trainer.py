@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from torchtitan.components.data.loader import DataloaderExhaustedError
 from torchtitan.components.data.types import (
     TokenizedTrainingMicrobatch,
     TrainingMicrobatch,
@@ -21,6 +22,7 @@ from torchtitan.components.optim import Optim
 from torchtitan.distributed.cuda_graph import wrap_with_cuda_graph
 from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
+from torchtitan.observability import structured_logger as sl
 from torchtitan.observability.metrics import compute_training_performance_metrics
 from torchtitan.observability.sdc_replayer import SDCReplayMismatch
 from torchtitan.trainer import Trainer
@@ -84,13 +86,15 @@ def _training_loop(trainer: TrainingEngine) -> SimpleNamespace:
     if not hasattr(trainer, "optim_step"):
         trainer.optim_step = lambda: TrainingEngine.optim_step(trainer)
 
-    return SimpleNamespace(
+    loop = SimpleNamespace(
         engine=trainer,
         config=trainer.config,
         gradient_accumulation_steps=trainer.gradient_accumulation_steps,
         num_pp_microbatches=trainer.num_pp_microbatches,
         metrics_processor=trainer.metrics_processor,
     )
+    loop._log_step_metrics = partial(Trainer._log_step_metrics, loop)
+    return loop
 
 
 def test_microbatch_generator_preserves_labels() -> None:
@@ -716,6 +720,7 @@ def test_trainer_accumulates_reused_cuda_graph_losses():
         SimpleNamespace(
             config=SimpleNamespace(
                 training=SimpleNamespace(disable_cuda_graphs=False),
+                metrics=SimpleNamespace(defer_log_sync=False),
             ),
             optim=SimpleNamespace(
                 zero_grad=MagicMock(),
@@ -1355,3 +1360,201 @@ def test_training_engine_allows_config_without_metrics():
             )
 
     mock_moe_metrics.assert_called_once_with([fake_model], False)
+
+
+def test_forward_backward_runs_pre_launch_hook_between_prep_and_launch() -> None:
+    order: list[str] = []
+    engine = object.__new__(TrainingEngine)
+    engine.config = SimpleNamespace(training=SimpleNamespace(disable_cuda_graphs=True))
+    engine.device = torch.device("cpu")
+    engine.gc_handler = SimpleNamespace(run=MagicMock())
+    engine.optim = SimpleNamespace(zero_grad=MagicMock())
+    engine.sdc_replayer = None
+    engine.num_completed_steps = 0
+    engine._preprocess_microbatch_groups = lambda groups: order.append("prep") or []
+    engine.pre_launch_hook = lambda: order.append("hook")
+    engine._run_forward_backward = lambda *args: (
+        order.append("launch") or ForwardBackwardResult(torch.tensor(1.0), [])
+    )
+
+    TrainingEngine.forward_backward(
+        engine, microbatch_groups=[[_batch()]], global_valid_tokens=1
+    )
+
+    assert order == ["prep", "hook", "launch"]
+
+
+def _metrics_trainer(defer: bool, steps: int) -> tuple[SimpleNamespace, list]:
+    """A train_step harness whose fake metrics processor records each log call
+    with the token count it saw, and whose engine runs pre_launch_hook the way
+    TrainingEngine.forward_backward does (after prep, before launch)."""
+    logged: list = []
+    losses = iter(float(i) for i in range(1, 100))
+
+    def log(step, loss, max_loss, grad_norm, *, extra_metrics):
+        logged.append((step, loss, grad_norm, mp.ntokens_since_last_log))
+        mp.ntokens_since_last_log = 0
+        mp.data_loading_times.clear()
+
+    mp = SimpleNamespace(
+        should_log=MagicMock(return_value=True),
+        log=log,
+        ntokens_since_last_log=0,
+        data_loading_times=[],
+    )
+
+    def forward_backward(*, microbatch_groups, global_valid_tokens):
+        if engine.pre_launch_hook is not None:
+            engine.pre_launch_hook()
+        return ForwardBackwardResult(torch.tensor(next(losses)), [])
+
+    def optim_step():
+        engine.num_completed_steps += 1
+        return torch.tensor(10.0 * engine.num_completed_steps)
+
+    engine = SimpleNamespace(
+        parallelism_context=SimpleNamespace(dp_enabled=False, dp_cp_enabled=False),
+        device=torch.device("cpu"),
+        forward_backward=forward_backward,
+        optim=SimpleNamespace(
+            lr_schedulers=SimpleNamespace(get_metrics=MagicMock(return_value={}))
+        ),
+        optim_step=optim_step,
+        model_parts=[],
+        num_completed_steps=0,
+        ntokens_seen=0,
+        pre_launch_hook=None,
+    )
+    trainer = SimpleNamespace(
+        engine=engine,
+        config=SimpleNamespace(
+            metrics=SimpleNamespace(defer_log_sync=defer),
+            training=SimpleNamespace(steps=steps),
+        ),
+        gradient_accumulation_steps=1,
+        num_pp_microbatches=1,
+        metrics_processor=mp,
+    )
+    trainer._log_step_metrics = partial(Trainer._log_step_metrics, trainer)
+    trainer._defer_metrics_log = partial(Trainer._defer_metrics_log, trainer)
+    trainer._flush_metrics_log = partial(Trainer._flush_metrics_log, trainer)
+    return trainer, logged
+
+
+def _counting_batches(mp: SimpleNamespace):
+    """Like Trainer.microbatch_generator: counts tokens as each batch is fetched."""
+    while True:
+        mp.ntokens_since_last_log += 7
+        mp.data_loading_times.append(0.5)
+        yield _batch()
+
+
+@patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={})
+@patch("torchtitan.trainer.get_moe_load_balancing_metrics", return_value={})
+def test_deferred_metrics_log_same_values_one_step_late(*_mocks) -> None:
+    base, base_logged = _metrics_trainer(defer=False, steps=3)
+    data = _counting_batches(base.metrics_processor)
+    for _ in range(3):
+        Trainer.train_step(base, data)
+
+    cand, cand_logged = _metrics_trainer(defer=True, steps=3)
+    data = _counting_batches(cand.metrics_processor)
+    Trainer.train_step(cand, data)
+    assert cand_logged == []  # step 1 waits for step 2's prep
+    Trainer.train_step(cand, data)
+    assert cand_logged == base_logged[:1]
+    Trainer.train_step(cand, data)  # last step: flushes step 2, logs step 3 now
+
+    assert base_logged == [(1, 1.0, 10.0, 7), (2, 2.0, 20.0, 7), (3, 3.0, 30.0, 7)]
+    assert cand_logged == base_logged
+    assert cand.engine.pre_launch_hook is None
+
+
+@patch("torchtitan.trainer.collect_aux_loss_metrics", return_value={})
+@patch("torchtitan.trainer.get_moe_load_balancing_metrics", return_value={})
+def test_deferred_metrics_log_traces_under_its_own_step(*_mocks) -> None:
+    trainer, _ = _metrics_trainer(defer=True, steps=3)
+    data = _counting_batches(trainer.metrics_processor)
+    traced_steps: list = []
+
+    def log_trace_scalar(scalars, **_):
+        if "global_valid_tokens" in scalars:
+            traced_steps.append(sl.get_step())
+
+    try:
+        with patch.object(sl, "log_trace_scalar", side_effect=log_trace_scalar):
+            sl.set_step(1)
+            Trainer.train_step(trainer, data)
+            sl.set_step(2)
+            sl.add_step_tag("gc")
+            Trainer.train_step(trainer, data)  # logs step 1 during step 2
+        assert traced_steps == [1]
+        assert sl.get_step() == 2
+        assert sl.get_step_tags() == ("gc",)
+    finally:
+        sl.clear_step_tags()
+
+
+@patch("torchtitan.trainer.torch.distributed.get_rank", return_value=1)
+@patch("torchtitan.trainer.sl")
+def test_deferred_metrics_flush_before_validation_checkpoint_and_exit(*_mocks) -> None:
+    events: list[str] = []
+    steps = 4
+
+    def train_step(data_iterator):
+        step = engine.num_completed_steps + 1
+        if step == 4:
+            raise DataloaderExhaustedError()
+        engine.num_completed_steps = step
+        engine.pre_launch_hook = lambda: (
+            events.append(f"log{step}"),
+            setattr(engine, "pre_launch_hook", None),
+        )
+
+    engine = SimpleNamespace(
+        num_completed_steps=0,
+        pre_launch_hook=None,
+        device=torch.device("cpu"),
+        model_parts=[],
+        load_checkpoint=MagicMock(),
+        start_profiler=MagicMock(),
+        step_profiler=MagicMock(),
+        close_profiler=MagicMock(),
+        checkpointer=SimpleNamespace(
+            _should_save=lambda step, last_step=False: step == 2
+        ),
+        save_checkpoint=lambda last_step=False: events.append(
+            f"save{engine.num_completed_steps}"
+        ),
+    )
+    validator = SimpleNamespace(
+        should_validate=lambda step: step == 1,
+        validate=lambda parts, step: events.append(f"validate{step}"),
+    )
+    trainer = SimpleNamespace(
+        engine=engine,
+        config=SimpleNamespace(
+            training=SimpleNamespace(steps=steps), validator=object()
+        ),
+        validator=validator,
+        dataloader=[],
+        microbatch_generator=lambda loader: iter(()),
+        train_step=train_step,
+    )
+    trainer.should_continue_training = partial(
+        Trainer.should_continue_training, trainer
+    )
+    trainer._flush_metrics_log = partial(Trainer._flush_metrics_log, trainer)
+
+    Trainer.train.__wrapped__(trainer)
+
+    # save_checkpoint is a no-op when not due; the fake records every call.
+    assert events == [
+        "save1",
+        "log1",
+        "validate1",  # validation due at step 1
+        "log2",
+        "save2",  # checkpoint due at step 2
+        "save3",
+        "log3",  # data ran out in step 4: the loop exit flushes step 3
+    ]

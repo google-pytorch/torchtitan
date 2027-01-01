@@ -41,6 +41,8 @@ from torchtitan.experiments.tpu.components.packed_sdpa import use_packed_documen
 from torchtitan.experiments.tpu.components.remat_regions import (
     ATTENTION_INDEXER_MASK,
     ATTENTION_INNER_ATTENTION,
+    MOE_ROE_ROUTING,
+    MOE_ROUTING,
 )
 from torchtitan.experiments.tpu.components.token_dispatcher import (
     TpuAllToAllTokenDispatcher,
@@ -2390,18 +2392,31 @@ def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_32k_cp8_bshare4_bf16() -> (
   )
 
 
+def _save_moe_routing(cfg: TpuGraphTrainer.Config) -> TpuGraphTrainer.Config:
+  """Save the MoE router's top-k/sort results instead of recomputing them in the backward.
+
+  61L 4x8x8 128K CP8: -0.34% step time, peak HBM unchanged (75.54 GiB).
+  """
+  cfg.compile.save_regions = tuple(cfg.compile.save_regions) + tuple(
+      r for r in (MOE_ROUTING, MOE_ROE_ROUTING) if r not in cfg.compile.save_regions
+  )
+  return cfg
+
+
 def deepseek_v32_671b_fsdp_scan_ep16_4x8x8_128k_cp8_absorbed_bf16() -> (
     TpuGraphTrainer.Config
 ):
   """61L 671B on 4x8x8: 128K CP=8 EP=16 pure BF16+FP32, 16K tok/core (1 seq/DP), Exact."""
-  return _with_v32_absorbed_ep_scan_bf16_stack(
-      num_ranks=512,
-      seqs_per_dp_rank=1,
-      seq_len=131072,
-      ep_degree=16,
-      cp_degree=8,
-      index_share_block_size=1,
-      cp_headtail_stripes=8,
+  return _save_moe_routing(
+      _with_v32_absorbed_ep_scan_bf16_stack(
+          num_ranks=512,
+          seqs_per_dp_rank=1,
+          seq_len=131072,
+          ep_degree=16,
+          cp_degree=8,
+          index_share_block_size=1,
+          cp_headtail_stripes=8,
+      )
   )
 
 
@@ -2423,16 +2438,18 @@ def deepseek_v32_671b_l5_scan_ep16_4x8x8_128k_cp8_absorbed_bf16() -> (
     TpuGraphTrainer.Config
 ):
   """5L (1 dense + 4 MoE) depth proxy of ``..._128k_cp8_absorbed_bf16`` on the same 4x8x8 mesh."""
-  return _with_v32_absorbed_ep_scan_bf16_stack(
-      num_ranks=512,
-      seqs_per_dp_rank=1,
-      seq_len=131072,
-      ep_degree=16,
-      cp_degree=8,
-      num_dense_layers=1,
-      num_moe_layers=4,
-      index_share_block_size=1,
-      cp_headtail_stripes=8,
+  return _save_moe_routing(
+      _with_v32_absorbed_ep_scan_bf16_stack(
+          num_ranks=512,
+          seqs_per_dp_rank=1,
+          seq_len=131072,
+          ep_degree=16,
+          cp_degree=8,
+          num_dense_layers=1,
+          num_moe_layers=4,
+          index_share_block_size=1,
+          cp_headtail_stripes=8,
+      )
   )
 
 
